@@ -865,94 +865,89 @@ class AmazonSmartSyncService
 
             if ($isBroken) {
                 Cache::put("{$tenant}_detail_view_repair_cooldown_{$product->id}", true, now()->addMinutes(10));
-
-                $oldStock = (int) ($product->stock_quantity ?? 0);
-                $oldPrice = (float) ($product->price ?? 0);
-                $inferred = $this->inferExistingMarkup($product, (float) $config['default_markup_percent']);
-                $markupType = $inferred['type'] === 'fixed' ? 'fixed' : 'percentage';
-                $pct = $markupType === 'percentage' ? (float) $inferred['value'] : 0.0;
-                $fixed = $markupType === 'fixed' ? (float) $inferred['value'] : 0.0;
-
-                try {
-                    app(\Amazon\Services\AmazonImportService::class)->importAmazonProduct(
-                        (string) $product->amazon_asin,
-                        $pct,
-                        $product->category_id ? (int) $product->category_id : null,
-                        (int) $config['default_stock'],
-                        (string) ($product->status ?: 'published'),
-                        $markupType,
-                        $fixed
-                    );
-                    $this->recordApiRequests(1);
-                    $product->refresh();
-
-                    InventorySyncLog::create([
-                        'product_id' => $product->id,
-                        'product_name' => $product->name,
-                        'supplier' => 'amazon',
-                        'supplier_id' => (string) $product->amazon_asin,
-                        'status' => 'success',
-                        'changes_detected' => true,
-                        'old_stock' => $oldStock,
-                        'new_stock' => (int) ($product->stock_quantity ?? 0),
-                        'old_price' => $oldPrice,
-                        'new_price' => (float) ($product->price ?? 0),
-                        'details' => [
-                            'engine' => 'amazon_detail_view_repair',
-                            'trigger' => 'detail_view',
-                            'repaired' => true,
-                        ],
-                    ]);
-
-                    Cache::put("{$tenant}_detail_view_sync_recent_{$product->id}", true, now()->addHours(self::DETAIL_VIEW_COOLDOWN_HOURS));
-
-                    return [
-                        'synced' => true,
-                        'repaired' => true,
-                        'supplier' => 'amazon',
-                        'product_id' => $product->id,
-                        'changes_detected' => true,
-                        'error' => null,
-                    ];
-                } catch (Exception $e) {
-                    $this->logSyncError($product, $e->getMessage(), 'detail_view_repair', [
-                        'trigger' => 'detail_view',
-                        'repaired' => true,
-                    ]);
-                    return [
-                        'synced' => false,
-                        'repaired' => false,
-                        'supplier' => 'amazon',
-                        'product_id' => $product->id,
-                        'changes_detected' => false,
-                        'error' => $e->getMessage(),
-                    ];
-                }
             }
 
-            $product->loadMissing('variants');
-            $result = $this->syncSingleProductWithProvider($product, $config, [
-                'trigger' => 'detail_view',
-                'repaired' => false,
-            ]);
-            $product->refresh();
-
-            if (($result['status'] ?? '') === 'success') {
+            $syncRes = $this->syncViaDirectImport($product, $config, $isBroken, 'detail_view');
+            if ($syncRes['synced']) {
                 Cache::put("{$tenant}_detail_view_sync_recent_{$product->id}", true, now()->addHours(self::DETAIL_VIEW_COOLDOWN_HOURS));
-            } else {
+            } elseif (!$isBroken) {
                 Cache::put("{$tenant}_detail_view_sync_recent_{$product->id}", true, 60);
             }
 
+            return $syncRes;
+        } finally {
+            optional($lock)->release();
+        }
+    }
+
+    /**
+     * Sync an Amazon product using the Direct ASIN / Link Import pipeline (AmazonImportService).
+     */
+    protected function syncViaDirectImport(Product $product, array $config, bool $isBroken, string $trigger = 'detail_view'): array
+    {
+        $oldStock = (int) ($product->stock_quantity ?? 0);
+        $oldPrice = (float) ($product->price ?? 0);
+        $inferred = $this->inferExistingMarkup($product, (float) $config['default_markup_percent']);
+        $markupType = $inferred['type'] === 'fixed' ? 'fixed' : 'percentage';
+        $pct = $markupType === 'percentage' ? (float) $inferred['value'] : 0.0;
+        $fixed = $markupType === 'fixed' ? (float) $inferred['value'] : 0.0;
+
+        try {
+            app(\Amazon\Services\AmazonImportService::class)->importAmazonProduct(
+                (string) $product->amazon_asin,
+                $pct,
+                $product->category_id ? (int) $product->category_id : null,
+                (int) $config['default_stock'],
+                (string) ($product->status ?: 'published'),
+                $markupType,
+                $fixed
+            );
+            $this->recordApiRequests(1);
+            $product->refresh();
+
+            $newStock = (int) ($product->stock_quantity ?? 0);
+            $newPrice = (float) ($product->price ?? 0);
+            $changesDetected = $isBroken || $oldStock !== $newStock || abs($oldPrice - $newPrice) > 0.001;
+
+            InventorySyncLog::create([
+                'product_id' => $product->id,
+                'product_name' => $product->name,
+                'supplier' => 'amazon',
+                'supplier_id' => (string) $product->amazon_asin,
+                'status' => 'success',
+                'changes_detected' => $changesDetected,
+                'old_stock' => $oldStock,
+                'new_stock' => $newStock,
+                'old_price' => $oldPrice,
+                'new_price' => $newPrice,
+                'details' => [
+                    'engine' => $isBroken ? 'amazon_detail_view_repair' : 'amazon_direct_import_sync',
+                    'trigger' => $trigger,
+                    'repaired' => $isBroken,
+                ],
+            ]);
+
             return [
-                'synced' => ($result['status'] ?? '') === 'success',
+                'synced' => true,
+                'repaired' => $isBroken,
+                'supplier' => 'amazon',
+                'product_id' => $product->id,
+                'changes_detected' => $changesDetected,
+                'error' => null,
+            ];
+        } catch (Exception $e) {
+            $this->logSyncError($product, $e->getMessage(), $isBroken ? 'detail_view_repair' : 'detail_view_direct_import', [
+                'trigger' => $trigger,
+                'repaired' => $isBroken,
+            ]);
+            return [
+                'synced' => false,
                 'repaired' => false,
                 'supplier' => 'amazon',
                 'product_id' => $product->id,
-                'changes_detected' => $result['changes_detected'] ?? false,
-                'error' => $result['error'] ?? null,
+                'changes_detected' => false,
+                'error' => $e->getMessage(),
             ];
-        } finally {
-            optional($lock)->release();
         }
     }
 
