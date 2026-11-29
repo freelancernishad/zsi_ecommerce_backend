@@ -893,6 +893,9 @@ class AmazonSmartSyncService
         $fixed = $markupType === 'fixed' ? (float) $inferred['value'] : 0.0;
 
         try {
+            $product->loadMissing('variants:id,product_id,amazon_asin');
+            $knownVariantAsins = $product->variants->pluck('amazon_asin')->filter()->unique()->values()->all();
+
             app(\Amazon\Services\AmazonImportService::class)->importAmazonProduct(
                 (string) $product->amazon_asin,
                 $pct,
@@ -900,7 +903,8 @@ class AmazonSmartSyncService
                 (int) $config['default_stock'],
                 (string) ($product->status ?: 'published'),
                 $markupType,
-                $fixed
+                $fixed,
+                $knownVariantAsins
             );
             $this->recordApiRequests(1);
             $product->refresh();

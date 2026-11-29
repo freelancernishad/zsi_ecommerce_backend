@@ -223,7 +223,7 @@ class AmazonScraperService
     /**
      * Scrape and parse Amazon product details by ASIN or URL.
      */
-    public function getProductDetail(string $asinOrUrl): array
+    public function getProductDetail(string $asinOrUrl, array $knownVariantAsins = []): array
     {
         $this->loadSettings();
         $asinOrUrl = $this->resolveShortUrl($asinOrUrl);
@@ -246,28 +246,95 @@ class AmazonScraperService
         }
 
         $html = '';
+        $prefetchedVariantData = ['prices' => [], 'avail' => []];
 
         // 1. Try Bright Data Web Unlocker if configured and active
-        // If BrightData lands on an AmazonFresh/local-grocery metro IP without a nationwide shipping offer,
-        // retry up to 3 times to reach a standard US IP before falling back to local-grocery pricing.
+        // If known variant ASINs are provided, fetch main ASIN + siblings in a single parallel batch
+        // to avoid a second sequential round-trip in enrichVariantPrices().
         if ($this->brightdataApiKey && $this->brightdataZone) {
-            for ($attempt = 1; $attempt <= 3; $attempt++) {
+            $siblingAsins = [];
+            foreach ($knownVariantAsins as $vAsin) {
+                $clean = strtoupper(trim((string) $vAsin));
+                if (strlen($clean) === 10 && strcasecmp($clean, $asin) !== 0 && preg_match('/^[A-Z0-9]{10}$/', $clean)) {
+                    $siblingAsins[$clean] = true;
+                }
+            }
+            $siblingList = array_slice(array_keys($siblingAsins), 0, 19);
+
+            if (!empty($siblingList)) {
+                $country = $this->resolveBrightDataCountry($url);
+                $poolAsins = array_merge([strtoupper($asin)], $siblingList);
                 try {
-                    $candidateHtml = $this->scrapeWithBrightData($url);
+                    $responses = Http::pool(function (\Illuminate\Http\Client\Pool $pool) use ($poolAsins, $host, $country) {
+                        foreach ($poolAsins as $pAsin) {
+                            $pUrl = "https://{$host}/dp/{$pAsin}?th=1&psc=1";
+                            if ($host === 'www.amazon.com') {
+                                $pUrl .= "&language=en_US&currency=USD";
+                            }
+                            $pool->as($pAsin)
+                                ->withHeaders([
+                                    'Authorization' => 'Bearer ' . $this->brightdataApiKey,
+                                    'Content-Type' => 'application/json',
+                                ])
+                                ->timeout(25)
+                                ->post('https://api.brightdata.com/request', [
+                                    'zone' => $this->brightdataZone,
+                                    'url' => $pUrl,
+                                    'country' => $country,
+                                    'format' => 'raw',
+                                ]);
+                        }
+                    });
+
+                    $mainResp = $responses[strtoupper($asin)] ?? null;
+                    if ($mainResp && !($mainResp instanceof \Throwable) && $mainResp->successful()) {
+                        $candidateMain = $mainResp->body();
+                        if (!empty($candidateMain) && !$this->isLocalGroceryOnlyHtml($candidateMain)) {
+                            $html = $candidateMain;
+                        }
+                    }
+
+                    foreach ($siblingList as $sAsin) {
+                        $sResp = $responses[$sAsin] ?? null;
+                        if (!$sResp || $sResp instanceof \Throwable || !$sResp->successful()) {
+                            continue;
+                        }
+                        $sBody = $sResp->body();
+                        if (empty($sBody) || str_contains($sBody, 'validateCaptcha') || str_contains($sBody, 'Robot Check')) {
+                            continue;
+                        }
+                        $sPrice = $this->extractPriceFromHtml($sBody, $sAsin, false);
+                        if ($sPrice > 0) {
+                            $prefetchedVariantData['prices'][$sAsin] = $sPrice;
+                            $prefetchedVariantData['avail'][$sAsin] = true;
+                        } elseif (preg_match('/currently unavailable|temporarily out of stock/i', $sBody)) {
+                            $prefetchedVariantData['avail'][$sAsin] = false;
+                        }
+                    }
                 } catch (Exception $e) {
-                    $candidateHtml = '';
+                    // Fall through to standard single-page fetch below
                 }
+            }
 
-                if (empty($candidateHtml)) {
-                    break;
+            if (empty($html)) {
+                for ($attempt = 1; $attempt <= 3; $attempt++) {
+                    try {
+                        $candidateHtml = $this->scrapeWithBrightData($url);
+                    } catch (Exception $e) {
+                        $candidateHtml = '';
+                    }
+
+                    if (empty($candidateHtml)) {
+                        break;
+                    }
+
+                    $html = $candidateHtml;
+                    if (!$this->isLocalGroceryOnlyHtml($candidateHtml)) {
+                        break;
+                    }
+
+                    usleep(300000);
                 }
-
-                $html = $candidateHtml;
-                if (!$this->isLocalGroceryOnlyHtml($candidateHtml)) {
-                    break;
-                }
-
-                usleep(300000);
             }
         }
 
@@ -287,7 +354,7 @@ class AmazonScraperService
 
         // 4. Parse HTML content into structured Product Array
         $allowLocalGrocery = $this->isLocalGroceryOnlyHtml($html);
-        $parsed = $this->parseAmazonHtml($html, $url, $asin, $allowLocalGrocery);
+        $parsed = $this->parseAmazonHtml($html, $url, $asin, $allowLocalGrocery, $prefetchedVariantData);
 
         if (empty($parsed['title'])) {
             throw new Exception("Could not extract product specifications for ASIN: {$asin}. Amazon may have presented a CAPTCHA checkpoint.", 422);
@@ -434,7 +501,7 @@ class AmazonScraperService
     /**
      * Parse raw Amazon HTML string into structured Product Data Array
      */
-    protected function parseAmazonHtml(string $html, string $url, string $asin, bool $allowLocalGrocery = false): array
+    protected function parseAmazonHtml(string $html, string $url, string $asin, bool $allowLocalGrocery = false, array $prefetchedVariantData = []): array
     {
         libxml_use_internal_errors(true);
         $dom = new DOMDocument();
@@ -593,7 +660,7 @@ class AmazonScraperService
 
         // 7b. Enrich per-variant prices when Amazon omits them from initial HTML (e.g. slotsFetched: false)
         $host = parse_url($url, PHP_URL_HOST) ?: 'www.amazon.com';
-        $variants = $this->enrichVariantPrices($variants, $asin, $price, $host);
+        $variants = $this->enrichVariantPrices($variants, $asin, $price, $host, $prefetchedVariantData);
 
         // 7c. Backfill or reconcile parent price / availability from enriched variants
         if (!empty($variants)) {
@@ -1889,11 +1956,14 @@ class AmazonScraperService
      * When Amazon omits per-variant prices from the initial HTML (e.g. slotsFetched: false),
      * fetch the real price for each distinct variant ASIN concurrently in batches using Http::pool().
      */
-    protected function enrichVariantPrices(array $variants, string $currentAsin, float $basePrice, string $host = 'www.amazon.com'): array
+    protected function enrichVariantPrices(array $variants, string $currentAsin, float $basePrice, string $host = 'www.amazon.com', array $prefetchedVariantData = []): array
     {
         if (empty($variants)) {
             return $variants;
         }
+
+        $fetchedPrices = is_array($prefetchedVariantData['prices'] ?? null) ? $prefetchedVariantData['prices'] : [];
+        $fetchedAvail = is_array($prefetchedVariantData['avail'] ?? null) ? $prefetchedVariantData['avail'] : [];
 
         // Always enrich variants with missing price (<= 0); also enrich fallback-priced variants when there is no price variation yet
         $missingPriceAsins = [];
@@ -1904,13 +1974,16 @@ class AmazonScraperService
             if ($vp > 0) {
                 $distinctPrices[(string) $vp] = true;
             }
-            $vAsin = (string) ($v['asin'] ?? '');
+            $vAsin = strtoupper(trim((string) ($v['asin'] ?? '')));
             if ($vAsin === '' || strlen($vAsin) !== 10) {
+                continue;
+            }
+            if (isset($fetchedPrices[$vAsin]) || array_key_exists($vAsin, $fetchedAvail)) {
                 continue;
             }
             if ($vp <= 0) {
                 $missingPriceAsins[$vAsin] = true;
-            } elseif (count($variants) > 1 && $vAsin !== $currentAsin && $basePrice > 0 && abs($vp - $basePrice) < 0.001) {
+            } elseif (count($variants) > 1 && $vAsin !== strtoupper($currentAsin) && $basePrice > 0 && abs($vp - $basePrice) < 0.001) {
                 $fallbackPriceAsins[$vAsin] = true;
             }
         }
@@ -1920,17 +1993,11 @@ class AmazonScraperService
             $asinsToFetch = array_merge($asinsToFetch, $fallbackPriceAsins);
         }
 
-        if (empty($asinsToFetch)) {
-            return $variants;
-        }
-
         $targetAsins = array_slice(array_keys($asinsToFetch), 0, 60);
         $useBrightData = !empty($this->brightdataApiKey) && !empty($this->brightdataZone);
         $country = $this->resolveBrightDataCountry("https://{$host}/");
-        $fetchedPrices = [];
-        $fetchedAvail = [];
 
-        foreach (array_chunk($targetAsins, 10) as $batch) {
+        foreach (array_chunk($targetAsins, 20) as $batch) {
             try {
                 $responses = Http::pool(function (\Illuminate\Http\Client\Pool $pool) use ($batch, $host, $useBrightData, $country) {
                     foreach ($batch as $vAsin) {
@@ -1944,7 +2011,7 @@ class AmazonScraperService
                                     'Authorization' => 'Bearer ' . $this->brightdataApiKey,
                                     'Content-Type' => 'application/json',
                                 ])
-                                ->timeout(30)
+                                ->timeout(15)
                                 ->post('https://api.brightdata.com/request', [
                                     'zone' => $this->brightdataZone,
                                     'url' => $vUrl,

@@ -4,6 +4,7 @@ namespace App\Http\Controllers\Common;
 
 use App\Http\Controllers\Controller;
 use App\Models\Product;
+use App\Services\RecommendationService;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
 
@@ -127,13 +128,25 @@ class ProductController extends Controller
             }
         }
 
-        // Personalized Sorting (If user is authenticated)
+        // Personalized Sorting (Authenticated user OR guest session_id)
         $personalized = false;
-        if (auth('user')->check() && !$request->has('sort')) {
-            $userId = auth('user')->id();
-            
+        $userId = auth('user')->id();
+        $sessionId = $request->get('session_id') ?: $request->header('X-Session-Id');
+        $shouldPersonalize = ($userId || $sessionId) && (!$request->has('sort') || $request->get('sort') === 'recommended');
+
+        if ($shouldPersonalize) {
+            $activityFilter = function ($q) use ($userId, $sessionId) {
+                if ($userId) {
+                    $q->where('user_id', $userId);
+                }
+                if ($sessionId) {
+                    $method = $userId ? 'orWhere' : 'where';
+                    $q->$method('session_id', $sessionId);
+                }
+            };
+
             // 1. Category Interest (Weight 30)
-            $topCategories = \App\Models\UserActivity::where('user_id', $userId)
+            $topCategories = \App\Models\UserActivity::where($activityFilter)
                 ->where('activity_type', 'view_category')
                 ->whereNotNull('entity_id')
                 ->select('entity_id', DB::raw('count(*) as count'))
@@ -144,7 +157,7 @@ class ProductController extends Controller
                 ->toArray();
 
             // 2. Keyword Interest (Weight 50) - Looking at last 10 searches
-            $recentKeywords = \App\Models\UserActivity::where('user_id', $userId)
+            $recentKeywords = \App\Models\UserActivity::where($activityFilter)
                 ->where('activity_type', 'search')
                 ->latest()
                 ->limit(10)
@@ -155,7 +168,7 @@ class ProductController extends Controller
                 ->toArray();
 
             // 3. Tag interest (Weight 10 per tag match) - From last 20 product views
-            $recentTags = \App\Models\UserActivity::where('user_id', $userId)
+            $recentTags = \App\Models\UserActivity::where($activityFilter)
                 ->where('activity_type', 'view_product')
                 ->latest()
                 ->limit(20)
@@ -194,7 +207,6 @@ class ProductController extends Controller
             }
 
             if (!empty($rawOrder)) {
-                $query->orderByRaw("(" . implode(' + ', $rawOrder) . ") DESC");
                 $personalized = true;
             }
         }
@@ -212,21 +224,37 @@ class ProductController extends Controller
         }
 
         // Standard Sorting (Secondary or Primary if no personalization)
-        switch ($request->get('sort', 'newest')) {
+        $sort = $request->get('sort');
+        switch ($sort) {
             case 'deals':
                 $query->orderByRaw('CASE 
                     WHEN original_price > price THEN (original_price - price) / original_price 
                     WHEN price > sale_price AND sale_price > 0 THEN (price - sale_price) / price 
                     ELSE 0 END DESC');
                 break;
+            case 'newest':         $query->orderBy('created_at', 'desc'); break;
             case 'oldest':         $query->orderBy('created_at', 'asc'); break;
             case 'price_asc':      $query->orderBy('price', 'asc'); break;
             case 'price_desc':     $query->orderBy('price', 'desc'); break;
             case 'rating_desc':    $query->orderBy('rating', 'desc'); break;
             case 'best_selling':   $query->withCount('orderItems')->orderBy('order_items_count', 'desc'); break;
-            default:               
-                if (!$personalized) {
-                    $query->orderBy('created_at', 'desc'); 
+            case 'recommended':
+            default:
+                // Dynamic Amazon/AliExpress-style ranking when no explicit sort is chosen:
+                // Combines stock priority, rating/reviews, recency, and exploration randomness
+                // so every page reload surfaces a fresh mix of relevant products.
+                $dynamicScoreExpr = "(
+                    (CASE WHEN stock_quantity > 0 OR continue_selling = 1 THEN 20 ELSE -30 END)
+                    + (COALESCE(rating, 0) * 4)
+                    + (LEAST(COALESCE(review_count, 0), 50) * 0.5)
+                    + (CASE WHEN created_at >= DATE_SUB(NOW(), INTERVAL 14 DAY) THEN 12 ELSE 0 END)
+                    + (RAND() * 45)
+                )";
+                if ($personalized && !empty($rawOrder)) {
+                    $personalExpr = "(" . implode(' + ', $rawOrder) . ")";
+                    $query->orderByRaw("({$personalExpr} + {$dynamicScoreExpr}) DESC");
+                } else {
+                    $query->orderByRaw("{$dynamicScoreExpr} DESC");
                 }
                 break; 
         }
@@ -278,6 +306,55 @@ class ProductController extends Controller
             'status' => 'success',
             'data' => $product
         ]);
+    }
+
+    /**
+     * Dynamic product-page recommendations (Co-purchase, Co-view, Similarity + Exploration).
+     */
+    public function recommendations(Request $request, $idOrSlug, RecommendationService $recommender)
+    {
+        $product = is_numeric($idOrSlug)
+            ? Product::findOrFail($idOrSlug)
+            : Product::where('slug', $idOrSlug)->firstOrFail();
+
+        $userId = auth('user')->id();
+        $sessionId = $request->get('session_id') ?: $request->header('X-Session-Id');
+        $excludeIds = $this->parseCsvIds($request->get('exclude_ids', ''));
+        $limit = max(1, min(30, (int) $request->get('limit', 10)));
+
+        $items = $recommender->forProduct($product, $userId, $sessionId, $excludeIds, $limit);
+
+        return response()->json([
+            'status' => 'success',
+            'data' => $items,
+        ]);
+    }
+
+    /**
+     * Dynamic personalized + trending feed ("Recommended For You").
+     */
+    public function recommendedForYou(Request $request, RecommendationService $recommender)
+    {
+        $userId = auth('user')->id();
+        $sessionId = $request->get('session_id') ?: $request->header('X-Session-Id');
+        $recentIds = $this->parseCsvIds($request->get('recent_ids', ''));
+        $excludeIds = $this->parseCsvIds($request->get('exclude_ids', ''));
+        $limit = max(1, min(30, (int) $request->get('limit', 12)));
+
+        $items = $recommender->forUser($userId, $sessionId, $recentIds, $excludeIds, $limit);
+
+        return response()->json([
+            'status' => 'success',
+            'data' => $items,
+        ]);
+    }
+
+    private function parseCsvIds(?string $csv): array
+    {
+        if (!$csv) {
+            return [];
+        }
+        return array_values(array_filter(array_map('trim', explode(',', $csv)), 'is_numeric'));
     }
 
     /**

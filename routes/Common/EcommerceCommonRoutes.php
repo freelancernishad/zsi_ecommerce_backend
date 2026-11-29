@@ -13,6 +13,8 @@ Route::prefix('ecommerce')->group(function () {
     Route::get('products/suggestions', [ProductController::class, 'suggestions']);
     Route::get('brands', [BrandController::class, 'index']);
     Route::get('products/filters', [ProductController::class, 'getFilters']);
+    Route::get('recommendations/for-you', [ProductController::class, 'recommendedForYou']);
+    Route::get('products/{slug}/recommendations', [ProductController::class, 'recommendations']);
     Route::get('products/{slug}', [ProductController::class, 'show']);
     Route::post('products/{slug}/view-sync', [ProductController::class, 'syncOnDetailView']);
     Route::post('reviews', [\App\Http\Controllers\Common\ReviewController::class, 'store'])->middleware('auth:api');

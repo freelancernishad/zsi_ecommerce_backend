@@ -102,7 +102,8 @@ class AmazonImportService
         int $defaultStock = 20,
         string $status = 'published',
         string $markupType = 'percentage',
-        float $fixedMarkupAmount = 0.0
+        float $fixedMarkupAmount = 0.0,
+        array $knownVariantAsins = []
     ): Product {
         // Load Site Settings for Amazon defaults
         $siteSettings = \App\Models\SiteSetting::where('group', 'amazon')->pluck('value', 'key')->toArray();
@@ -114,7 +115,17 @@ class AmazonImportService
         }
         $affiliateTag = $siteSettings['amazon_affiliate_tag'] ?? '';
 
-        $amazonData = $this->scraperService->getProductDetail($asinOrUrl);
+        if (empty($knownVariantAsins)) {
+            $lookupAsin = $this->scraperService->extractAsin($asinOrUrl);
+            if ($lookupAsin !== '') {
+                $existingForAsins = Product::where('amazon_asin', $lookupAsin)->with('variants:id,product_id,amazon_asin')->first();
+                if ($existingForAsins && $existingForAsins->variants->isNotEmpty()) {
+                    $knownVariantAsins = $existingForAsins->variants->pluck('amazon_asin')->filter()->unique()->values()->all();
+                }
+            }
+        }
+
+        $amazonData = $this->scraperService->getProductDetail($asinOrUrl, $knownVariantAsins);
 
         if (empty($amazonData) || empty($amazonData['title'])) {
             throw new Exception("Product details not found or title empty for Amazon item: {$asinOrUrl}");
@@ -290,13 +301,14 @@ class AmazonImportService
                 }
             }
 
-            // Import Product Images
+            // Import Product Images (skip delete/recreate if identical)
             if (!empty($amazonData['images']) && is_array($amazonData['images'])) {
-                // Remove previous images if updating
-                $product->images()->delete();
+                $newImgPaths = array_values(array_filter($amazonData['images'], fn($u) => !empty($u)));
+                $existingImgPaths = $product->images()->orderBy('sort_order')->pluck('image_path')->all();
 
-                foreach (array_values($amazonData['images']) as $index => $imgUrl) {
-                    if (!empty($imgUrl)) {
+                if ($existingImgPaths !== $newImgPaths) {
+                    $product->images()->delete();
+                    foreach ($newImgPaths as $index => $imgUrl) {
                         ProductImage::create([
                             'product_id' => $product->id,
                             'image_path' => $imgUrl,
@@ -307,10 +319,25 @@ class AmazonImportService
                 }
             }
 
-            // Import Variants
+            // Import or Update Variants in-place (preserves variant IDs in carts/wishlists and avoids churn)
             if (!empty($amazonData['variants']) && is_array($amazonData['variants'])) {
-                $product->variants()->delete();
+                $existingVariants = $product->variants()->get();
+                $byAsin = [];
+                $bySku = [];
+                $byLabel = [];
+                foreach ($existingVariants as $ev) {
+                    if (!empty($ev->amazon_asin)) {
+                        $byAsin[strtoupper(trim((string) $ev->amazon_asin))][] = $ev;
+                    }
+                    if (!empty($ev->sku)) {
+                        $bySku[(string) $ev->sku] = $ev;
+                    }
+                    if (!empty($ev->combination_label)) {
+                        $byLabel[strtolower(trim((string) $ev->combination_label))] = $ev;
+                    }
+                }
 
+                $keptIds = [];
                 foreach ($amazonData['variants'] as $v) {
                     $vCost = (float) ($v['price'] ?? $costPrice);
                     if ($markupType === 'fixed') {
@@ -330,9 +357,10 @@ class AmazonImportService
                     $vColor = $v['attributes']['Color']
                         ?? $v['attributes']['Option']
                         ?? (isset($v['attributes']['Size']) || $isDefaultPlaceholder ? null : $vLabel);
+                    $vAsin = $v['asin'] ?? $asin;
+                    $vAsinKey = strtoupper(trim((string) $vAsin));
 
-                    ProductVariant::create([
-                        'product_id' => $product->id,
+                    $payload = [
                         'combination_label' => $vLabel,
                         'price' => $vPrice,
                         'discount_price' => null,
@@ -342,9 +370,38 @@ class AmazonImportService
                         'color' => $vColor,
                         'size' => $v['attributes']['Size'] ?? null,
                         'image' => $v['image'] ?? null,
-                        'amazon_asin' => $v['asin'] ?? $asin,
+                        'amazon_asin' => $vAsin,
                         'amazon_variant_sku' => $vSku,
-                    ]);
+                    ];
+
+                    $matched = null;
+                    if (!empty($byAsin[$vAsinKey])) {
+                        foreach ($byAsin[$vAsinKey] as $candidate) {
+                            if (!in_array($candidate->id, $keptIds, true)) {
+                                $matched = $candidate;
+                                break;
+                            }
+                        }
+                    }
+                    if (!$matched && isset($bySku[$vSku]) && !in_array($bySku[$vSku]->id, $keptIds, true)) {
+                        $matched = $bySku[$vSku];
+                    }
+                    $labelKey = strtolower(trim((string) $vLabel));
+                    if (!$matched && $labelKey !== '' && isset($byLabel[$labelKey]) && !in_array($byLabel[$labelKey]->id, $keptIds, true)) {
+                        $matched = $byLabel[$labelKey];
+                    }
+
+                    if ($matched) {
+                        $matched->update($payload);
+                        $keptIds[] = $matched->id;
+                    } else {
+                        $created = ProductVariant::create(array_merge(['product_id' => $product->id], $payload));
+                        $keptIds[] = $created->id;
+                    }
+                }
+
+                if (!empty($keptIds)) {
+                    $product->variants()->whereNotIn('id', $keptIds)->delete();
                 }
             }
 

@@ -7,6 +7,7 @@ use App\Models\SiteSetting;
 use App\Models\Category;
 use App\Models\Product;
 use App\Models\Brand;
+use App\Services\RecommendationService;
 use Illuminate\Http\Request;
 
 class HomeController extends Controller
@@ -14,7 +15,7 @@ class HomeController extends Controller
     /**
      * Get all homepage content in a single request for better performance.
      */
-    public function index()
+    public function index(Request $request, RecommendationService $recommender)
     {
         // 1. Fetch Dynamic Sections from SiteSettings
         $defaultHero = [
@@ -308,11 +309,13 @@ class HomeController extends Controller
                         'products' => $brandSectionProducts
                     ],
                     'viral_pick' => $viralPick,
-                    'browsing_history' => Product::with(['images', 'reviews', 'category', 'variants'])
-                        ->where('status', 'published')
-                        ->inRandomOrder()
-                        ->limit(12)
-                        ->get()
+                    'browsing_history' => $recommender->forUser(
+                        auth('user')->id(),
+                        $request->get('session_id') ?: $request->header('X-Session-Id'),
+                        [],
+                        [],
+                        12
+                    )
                 ],
                 'categories' => $featuredCategories,
                 'carousel_categories' => $carouselCategories,
@@ -321,7 +324,14 @@ class HomeController extends Controller
                     'deal_of_the_day' => $dealOfTheDay,
                     'popular' => $popularProducts,
                     'on_sale' => $dealOfTheDay->take(6),
-                    'exclusive_deals' => $exclusiveDeals
+                    'exclusive_deals' => $exclusiveDeals,
+                    'recommended_for_you' => $recommender->forUser(
+                        auth('user')->id(),
+                        $request->get('session_id') ?: $request->header('X-Session-Id'),
+                        [],
+                        [],
+                        12
+                    ),
                 ]
             ]
         ]);
