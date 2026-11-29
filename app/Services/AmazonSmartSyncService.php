@@ -961,85 +961,35 @@ class AmazonSmartSyncService
         $product->loadMissing(['variants', 'images']);
 
         $isBroken = app(InventorySyncService::class)->isProductStructurallyBroken($product);
-        if ($isBroken) {
-            $oldStock = (int) ($product->stock_quantity ?? 0);
-            $oldPrice = (float) ($product->price ?? 0);
-            $inferred = $this->inferExistingMarkup($product, (float) $config['default_markup_percent']);
-            $markupType = $inferred['type'] === 'fixed' ? 'fixed' : 'percentage';
-            $pct = $markupType === 'percentage' ? (float) $inferred['value'] : 0.0;
-            $fixed = $markupType === 'fixed' ? (float) $inferred['value'] : 0.0;
+        $oldStock = (int) ($product->stock_quantity ?? 0);
+        $oldPrice = (float) ($product->price ?? 0);
+        $syncRes = $this->syncViaDirectImport($product, $config, $isBroken, 'manual');
 
-            try {
-                app(\Amazon\Services\AmazonImportService::class)->importAmazonProduct(
-                    (string) $product->amazon_asin,
-                    $pct,
-                    $product->category_id ? (int) $product->category_id : null,
-                    (int) $config['default_stock'],
-                    (string) ($product->status ?: 'published'),
-                    $markupType,
-                    $fixed
-                );
-                $this->recordApiRequests(1);
-                $product->refresh();
-
-                InventorySyncLog::create([
-                    'product_id' => $product->id,
-                    'product_name' => $product->name,
-                    'supplier' => 'amazon',
-                    'supplier_id' => (string) $product->amazon_asin,
-                    'status' => 'success',
-                    'changes_detected' => true,
-                    'old_stock' => $oldStock,
-                    'new_stock' => (int) ($product->stock_quantity ?? 0),
-                    'old_price' => $oldPrice,
-                    'new_price' => (float) ($product->price ?? 0),
-                    'details' => [
-                        'engine' => 'amazon_manual_repair',
-                        'trigger' => 'manual',
-                        'repaired' => true,
-                    ],
-                ]);
-
-                Cache::put("{$tenant}_detail_view_sync_recent_{$product->id}", true, now()->addHours(self::DETAIL_VIEW_COOLDOWN_HOURS));
-
-                return [
-                    'status' => 'success',
-                    'product_id' => $product->id,
-                    'asin' => $product->amazon_asin,
-                    'name' => $product->name,
-                    'repaired' => true,
-                    'changes_detected' => true,
-                    'old_stock' => $oldStock,
-                    'new_stock' => (int) ($product->stock_quantity ?? 0),
-                    'old_price' => $oldPrice,
-                    'new_price' => (float) ($product->price ?? 0),
-                ];
-            } catch (Exception $e) {
-                $this->logSyncError($product, $e->getMessage(), 'manual_repair', [
-                    'trigger' => 'manual',
-                    'repaired' => true,
-                ]);
-                return [
-                    'status' => 'failed',
-                    'product_id' => $product->id,
-                    'asin' => $product->amazon_asin,
-                    'name' => $product->name,
-                    'repaired' => false,
-                    'error' => $e->getMessage(),
-                ];
-            }
-        }
-
-        $res = $this->syncSingleProductWithProvider($product, $config, [
-            'trigger' => 'manual',
-            'repaired' => false,
-        ]);
-
-        if (($res['status'] ?? '') === 'success') {
+        if ($syncRes['synced']) {
             Cache::put("{$tenant}_detail_view_sync_recent_{$product->id}", true, now()->addHours(self::DETAIL_VIEW_COOLDOWN_HOURS));
+
+            return [
+                'status' => 'success',
+                'product_id' => $product->id,
+                'asin' => $product->amazon_asin,
+                'name' => $product->name,
+                'repaired' => $isBroken,
+                'changes_detected' => $syncRes['changes_detected'],
+                'old_stock' => $oldStock,
+                'new_stock' => (int) ($product->stock_quantity ?? 0),
+                'old_price' => $oldPrice,
+                'new_price' => (float) ($product->price ?? 0),
+            ];
         }
 
-        return $res;
+        return [
+            'status' => 'failed',
+            'product_id' => $product->id,
+            'asin' => $product->amazon_asin,
+            'name' => $product->name,
+            'repaired' => false,
+            'error' => $syncRes['error'] ?? 'Sync failed',
+        ];
     }
 
     /**
