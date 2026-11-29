@@ -251,6 +251,17 @@ class InventorySyncService
             return true;
         }
 
+        if ($product->is_aliexpress_product && $product->variants->count() > 1) {
+            $uniqueLabels = $product->variants->pluck('combination_label')
+                ->map(fn($l) => strtolower(trim((string) $l)))
+                ->filter()
+                ->unique()
+                ->count();
+            if ($uniqueLabels < $product->variants->count()) {
+                return true;
+            }
+        }
+
         return false;
     }
 
@@ -718,25 +729,42 @@ class InventorySyncService
                 }
             }
 
-            // Match variants by supplier SKU / ID or label
+            $hasCollapsedAliVariants = $channel === 'aliexpress'
+                && $localVariants->count() > 1
+                && $localVariants->pluck('combination_label')
+                    ->map(fn($l) => strtolower(trim((string) $l)))
+                    ->filter()
+                    ->unique()
+                    ->count() < $localVariants->count();
+
+            // Match variants: Pass 1 by exact supplier SKU/ID; Pass 2 by label fallback only.
             if ($localVariants->isNotEmpty() && !empty($supplierVariants)) {
                 foreach ($localVariants as $lVar) {
                     $matchedSuppVar = null;
                     foreach ($supplierVariants as $sVar) {
                         $sSkuId = (string)($sVar['sku_id'] ?? $sVar['vid'] ?? $sVar['asin'] ?? $sVar['id'] ?? '');
                         $sVarSku = (string)($sVar['variantSku'] ?? $sVar['sku'] ?? '');
-                        $sVarTitle = (string)($sVar['name'] ?? $sVar['title'] ?? $sVar['variantNameEn'] ?? $sVar['variantKeyEn'] ?? $sVar['variantKey'] ?? '');
                         if (
                             ($lVar->aliexpress_sku_id && $sSkuId !== '' && $lVar->aliexpress_sku_id === $sSkuId) ||
                             ($lVar->cj_vid && $sSkuId !== '' && $lVar->cj_vid === $sSkuId) ||
                             ($lVar->cj_variant_sku && $sVarSku !== '' && $lVar->cj_variant_sku === $sVarSku) ||
                             ($lVar->amazon_asin && $sSkuId !== '' && $lVar->amazon_asin === $sSkuId) ||
                             ($lVar->sku && $sVarSku !== '' && $lVar->sku === $sVarSku) ||
-                            ($lVar->sku && $sSkuId !== '' && str_ends_with($lVar->sku, $sSkuId)) ||
-                            ($sVarTitle !== '' && strtolower(trim((string)$lVar->combination_label)) === strtolower(trim($sVarTitle)))
+                            ($lVar->sku && $sSkuId !== '' && str_ends_with($lVar->sku, $sSkuId))
                         ) {
                             $matchedSuppVar = $sVar;
                             break;
+                        }
+                    }
+
+                    if (!$matchedSuppVar && trim((string) $lVar->combination_label) !== '') {
+                        $localLabel = strtolower(trim((string) $lVar->combination_label));
+                        foreach ($supplierVariants as $sVar) {
+                            $sVarTitle = (string)($sVar['name'] ?? $sVar['title'] ?? $sVar['variantNameEn'] ?? $sVar['variantKeyEn'] ?? $sVar['variantKey'] ?? '');
+                            if ($sVarTitle !== '' && $localLabel === strtolower(trim($sVarTitle))) {
+                                $matchedSuppVar = $sVar;
+                                break;
+                            }
                         }
                     }
 
@@ -782,6 +810,9 @@ class InventorySyncService
                         if ($oldVarPrice <= 0) {
                             $newVarPrice = $calcPrice;
                             $priceChanged = true;
+                        } elseif ($hasCollapsedAliVariants && $matchedSuppVar && abs($calcPrice - $oldVarPrice) > 0.001) {
+                            $newVarPrice = $calcPrice;
+                            $priceChanged = true;
                         } elseif ($calcPrice > $oldVarPrice && $config['price_increase_action'] === 'auto_update_markup') {
                             $newVarPrice = $calcPrice;
                             $priceChanged = true;
@@ -817,16 +848,19 @@ class InventorySyncService
                         if ($lVar->size === null && $parsedAttr['size'] !== null) {
                             $lVar->size = $parsedAttr['size'];
                         }
-                    } elseif ($channel === 'aliexpress' && $matchedSuppVar && (trim((string) $lVar->combination_label) === '' || ($lVar->color === null && $lVar->size === null))) {
-                        if (trim((string) $lVar->combination_label) === '') {
-                            $lVar->combination_label = trim((string) ($matchedSuppVar['name'] ?? '')) ?: ('Option ' . $lVar->id);
+                    } elseif ($channel === 'aliexpress' && $matchedSuppVar && ($hasCollapsedAliVariants || trim((string) $lVar->combination_label) === '' || ($lVar->color === null && $lVar->size === null))) {
+                        $suppLabel = trim((string) ($matchedSuppVar['name'] ?? ''));
+                        if ($hasCollapsedAliVariants && $suppLabel !== '') {
+                            $lVar->combination_label = $suppLabel;
+                        } elseif (trim((string) $lVar->combination_label) === '') {
+                            $lVar->combination_label = $suppLabel ?: ('Option ' . $lVar->id);
                         }
                         $attrs = is_array($matchedSuppVar['attributes'] ?? null) ? $matchedSuppVar['attributes'] : [];
-                        if ($lVar->color === null) {
-                            $lVar->color = $attrs['Color'] ?? $attrs['Colour'] ?? null;
+                        if ($hasCollapsedAliVariants || $lVar->color === null) {
+                            $lVar->color = $attrs['Color'] ?? $attrs['Colour'] ?? $lVar->color;
                         }
-                        if ($lVar->size === null) {
-                            $lVar->size = $attrs['Size'] ?? null;
+                        if ($hasCollapsedAliVariants || $lVar->size === null) {
+                            $lVar->size = $attrs['Size'] ?? $lVar->size;
                         }
                     }
 
@@ -944,7 +978,7 @@ class InventorySyncService
                     $product->short_description = $cjImporter->extractCleanShortDescription($supplierData['description']);
                 }
             } elseif ($channel === 'aliexpress') {
-                if (empty($product->variant_options) && !empty($supplierVariants)) {
+                if ((empty($product->variant_options) || $hasCollapsedAliVariants) && !empty($supplierVariants)) {
                     $optionsCollector = [];
                     foreach ($supplierVariants as $sv) {
                         if (empty($sv['attributes']) || !is_array($sv['attributes'])) {

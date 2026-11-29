@@ -384,6 +384,25 @@ class AliExpressService
         $foundPrice = false;
 
         if (!empty($skuList)) {
+            // Detect property_value_definition_name collisions across SKUs (e.g. seller put
+            // "With Original Box" on every Color swatch while distinct values are in sku_property_value).
+            $defNameDistinctValues = [];
+            foreach ($skuList as $skuItem) {
+                $rawProps = $skuItem['ae_sku_property_dtos']['ae_sku_property_d_t_o'] ?? $skuItem['ae_sku_property_dtos'] ?? [];
+                $propList = (is_array($rawProps) && (isset($rawProps['sku_property_name']) || isset($rawProps['property_value_definition_name'])))
+                    ? [$rawProps]
+                    : (is_array($rawProps) ? $rawProps : []);
+
+                foreach ($propList as $idx => $prop) {
+                    $groupKey = (string)($prop['sku_property_id'] ?? $prop['sku_property_name'] ?? $idx);
+                    $defName = strtolower(trim((string)($prop['property_value_definition_name'] ?? '')));
+                    $rawVal = strtolower(trim((string)($prop['sku_property_value'] ?? $prop['property_value_id'] ?? '')));
+                    if ($defName !== '' && $rawVal !== '') {
+                        $defNameDistinctValues[$groupKey][$defName][$rawVal] = true;
+                    }
+                }
+            }
+
             foreach ($skuList as $skuItem) {
                 $rawOfferPrice = $skuItem['offer_sale_price'] ?? null;
                 $rawSkuPrice = $skuItem['sku_price'] ?? null;
@@ -414,7 +433,22 @@ class AliExpressService
                     $propNames = [];
                     foreach ($propList as $idx => $prop) {
                         $pKey = trim((string)($prop['sku_property_name'] ?? ''));
-                        $pVal = trim((string)($prop['property_value_definition_name'] ?? $prop['sku_property_value'] ?? ''));
+                        $groupKey = (string)($prop['sku_property_id'] ?? $prop['sku_property_name'] ?? $idx);
+                        $defVal = trim((string)($prop['property_value_definition_name'] ?? ''));
+                        $stdVal = trim((string)($prop['sku_property_value'] ?? ''));
+
+                        $isAmbiguousDef = $defVal !== ''
+                            && count($defNameDistinctValues[$groupKey][strtolower($defVal)] ?? []) > 1
+                            && $stdVal !== '';
+
+                        if ($isAmbiguousDef) {
+                            $pVal = ($stdVal === strtolower($stdVal) || $stdVal === strtoupper($stdVal))
+                                ? ucfirst(strtolower($stdVal))
+                                : $stdVal;
+                        } else {
+                            $pVal = $defVal !== '' ? $defVal : $stdVal;
+                        }
+
                         if ($pVal !== '') {
                             $propNames[] = $pVal;
                             $attrKey = $pKey !== '' ? ucfirst($pKey) : (count($propList) === 1 ? 'Option' : 'Option ' . ($idx + 1));
