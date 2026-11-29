@@ -20,6 +20,18 @@ class EcommerceSettingController extends Controller
             ->pluck('value', 'key')
             ->toArray();
 
+        if ($group === 'general') {
+            $announcementSettings = SiteSetting::where('group', 'announcement')
+                ->get()
+                ->pluck('value', 'key')
+                ->toArray();
+
+            $settings = array_merge([
+                'store_notice' => '',
+                'store_notice_enabled' => '0',
+            ], $settings, $announcementSettings);
+        }
+
         if ($group === 'payments') {
             // NEVER expose sensitive secret keys in public API response
             $sensitiveKeys = [
