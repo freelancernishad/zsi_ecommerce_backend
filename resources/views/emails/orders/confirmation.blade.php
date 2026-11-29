@@ -21,7 +21,7 @@
             </tr>
             <tr>
                 <td class="label">Order Date</td>
-                <td class="value">{{ optional($order->created_at)->format('M j, Y g:i A') ?? date('M j, Y') }}</td>
+                <td class="value">{{ $order->formatLocalCreatedAt('M j, Y g:i A T') }}</td>
             </tr>
             <tr>
                 <td class="label">Payment Method</td>

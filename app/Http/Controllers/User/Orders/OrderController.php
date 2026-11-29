@@ -141,6 +141,7 @@ class OrderController extends Controller
             'payment_status' => 'nullable|string|in:pending,processing,paid',
             'payment_gateway' => 'nullable|string|max:100',
             'payment_method_name' => 'nullable|string|max:150',
+            'customer_timezone' => 'nullable|string|max:100',
         ]);
 
         // Just-in-Time (JIT) Supplier Sync on Checkout BEFORE opening DB transaction / taking order
@@ -301,6 +302,12 @@ class OrderController extends Controller
                     $orderUserId = $matchedUser?->id;
                 }
 
+                $customerTimezone = $request->input('customer_timezone');
+                $paymentDetails = null;
+                if (is_string($customerTimezone) && $customerTimezone !== '' && in_array($customerTimezone, \DateTimeZone::listIdentifiers(), true)) {
+                    $paymentDetails = ['customer_timezone' => $customerTimezone];
+                }
+
                 $order = Order::create([
                     'order_number' => 'ORD-' . strtoupper(Str::random(10)),
                     'user_id' => $orderUserId,
@@ -321,6 +328,7 @@ class OrderController extends Controller
                     'payment_gateway' => $paymentGateway,
                     'payment_status' => $paymentStatus,
                     'transaction_id' => $request->transaction_id,
+                    'payment_details' => $paymentDetails,
                     'shipping_method' => $request->shipping_method,
                     'shipping_address_id' => $address ? $address->id : null,
                     
