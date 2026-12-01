@@ -247,6 +247,7 @@ class AmazonScraperService
 
         $html = '';
         $prefetchedVariantData = ['prices' => [], 'avail' => []];
+        $brightDataFailed = false;
 
         // 1. Try Bright Data Web Unlocker if configured and active
         // If known variant ASINs are provided, fetch main ASIN + siblings in a single parallel batch
@@ -340,6 +341,9 @@ class AmazonScraperService
 
         // 2. Fallback to HTTP direct request with desktop headers if HTML is empty
         if (empty($html)) {
+            if ($this->brightdataApiKey && $this->brightdataZone) {
+                $brightDataFailed = true;
+            }
             $html = $this->scrapeWithHttp($url);
         }
 
@@ -354,7 +358,7 @@ class AmazonScraperService
 
         // 4. Parse HTML content into structured Product Array
         $allowLocalGrocery = $this->isLocalGroceryOnlyHtml($html);
-        $parsed = $this->parseAmazonHtml($html, $url, $asin, $allowLocalGrocery, $prefetchedVariantData);
+        $parsed = $this->parseAmazonHtml($html, $url, $asin, $allowLocalGrocery, $prefetchedVariantData, !$brightDataFailed);
 
         if (empty($parsed['title'])) {
             throw new Exception("Could not extract product specifications for ASIN: {$asin}. Amazon may have presented a CAPTCHA checkpoint.", 422);
@@ -501,7 +505,7 @@ class AmazonScraperService
     /**
      * Parse raw Amazon HTML string into structured Product Data Array
      */
-    protected function parseAmazonHtml(string $html, string $url, string $asin, bool $allowLocalGrocery = false, array $prefetchedVariantData = []): array
+    protected function parseAmazonHtml(string $html, string $url, string $asin, bool $allowLocalGrocery = false, array $prefetchedVariantData = [], bool $allowBrightDataEnrich = true): array
     {
         libxml_use_internal_errors(true);
         $dom = new DOMDocument();
@@ -660,7 +664,7 @@ class AmazonScraperService
 
         // 7b. Enrich per-variant prices when Amazon omits them from initial HTML (e.g. slotsFetched: false)
         $host = parse_url($url, PHP_URL_HOST) ?: 'www.amazon.com';
-        $variants = $this->enrichVariantPrices($variants, $asin, $price, $host, $prefetchedVariantData);
+        $variants = $this->enrichVariantPrices($variants, $asin, $price, $host, $prefetchedVariantData, $allowBrightDataEnrich);
 
         // 7c. Backfill or reconcile parent price / availability from enriched variants
         if (!empty($variants)) {
@@ -804,8 +808,10 @@ class AmazonScraperService
 
     /**
      * Parse localized Amazon prices (US "$19.99", EU "19,99 €" / "1.299,99 €", UK "£45.50", JP "¥2,980", ranges "$14.99 - $29.99").
+     * When $requireCurrency is true (or when the string contains non-numeric text such as "15.6 inch" or "2 Pack"),
+     * a currency symbol or ISO code is strictly required so dimensions/counts are never misparsed as prices.
      */
-    protected function parseLocalizedPrice(string $raw): float
+    protected function parseLocalizedPrice(string $raw, bool $requireCurrency = false): float
     {
         $clean = trim(str_replace(["\xc2\xa0", "\u{00A0}"], ' ', $raw));
         if ($clean === '') {
@@ -813,17 +819,28 @@ class AmazonScraperService
         }
 
         // If a range like "$14.99 - $29.99" is given, evaluate the leading price token
-        if (preg_match('/^(.+?)\s*[-–—]\s*(?:[$£€¥￥₹₩]|USD|EUR|GBP)/u', $clean, $rm)) {
+        if (preg_match('/^(.+?)\s*[-–—]\s*(?:US\$|CA\$|AU\$|NZ\$|HK\$|S\$|R\$|MX\$|CDN\$|USD|EUR|GBP|CAD|AUD|INR|JPY|BRL|MXN|[$£€¥￥₹₩])/iu', $clean, $rm)) {
             $clean = trim($rm[1]);
         }
 
         $isZeroDecimalCurrency = (bool) preg_match('/[¥￥₩]/u', $clean);
+        $num = null;
 
-        if (!preg_match('/\d+(?:[.,]\d+)*/', $clean, $m)) {
+        // 1. Currency symbol/prefix BEFORE number (e.g. "$29.99", "US$19.99", "2 options from $29.99")
+        if (preg_match('/(?:US\$|CA\$|AU\$|NZ\$|HK\$|S\$|R\$|MX\$|CDN\$|USD|EUR|GBP|CAD|AUD|INR|JPY|BRL|MXN|[$£€¥￥₹₩])\s*(\d+(?:[.,]\d+)*)/iu', $clean, $m)) {
+            $num = $m[1];
+        } elseif (preg_match('/(?<!\w)(\d+(?:[.,]\d+)*)\s*[€£¥￥₹₩]/u', $clean, $m)) {
+            // 2. Currency symbol AFTER number (e.g. "19,99 €")
+            $num = $m[1];
+        } elseif (preg_match('/(?<!\w)(\d+(?:[.,]\d+)*)\s*(?:USD|EUR|GBP|CAD|AUD|INR|JPY|BRL|MXN)\b/iu', $clean, $m)) {
+            // 3. Currency code AFTER number (e.g. "29.99 USD")
+            $num = $m[1];
+        } elseif (!$requireCurrency && preg_match('/^\d+(?:[.,]\d+)*$/', $clean)) {
+            // 4. Bare numeric value ONLY when the entire string is purely numeric (e.g. priceWithoutCurrencySymbol)
+            $num = $clean;
+        } else {
             return 0.0;
         }
-
-        $num = $m[0];
 
         if (str_contains($num, ',') && str_contains($num, '.')) {
             $lastComma = strrpos($num, ',');
@@ -853,6 +870,36 @@ class AmazonScraperService
     }
 
     /**
+     * Extract price from an Amazon `.a-price` container by checking `.a-offscreen` first
+     * and falling back to `.a-price-whole` + `.a-price-fraction` when `.a-offscreen` is empty.
+     */
+    protected function extractPriceFromPriceNode(DOMXPath $xpath, \DOMNode $priceNode): float
+    {
+        $offscreenNodes = $xpath->query('.//span[contains(@class, "a-offscreen")]', $priceNode);
+        foreach ($offscreenNodes as $offNode) {
+            $val = $this->parseLocalizedPrice((string) $offNode->nodeValue, true);
+            if ($val > 0) {
+                return $val;
+            }
+        }
+
+        $wholeNodes = $xpath->query('.//span[contains(@class, "a-price-whole")]', $priceNode);
+        if ($wholeNodes->length > 0) {
+            $fracNodes = $xpath->query('.//span[contains(@class, "a-price-fraction")]', $priceNode);
+            $whole = preg_replace('/[^\d]/', '', (string) $wholeNodes->item(0)->textContent);
+            $frac = $fracNodes->length > 0 ? preg_replace('/[^\d]/', '', (string) $fracNodes->item(0)->textContent) : '00';
+            if ($whole !== '') {
+                $val = (float) "{$whole}.{$frac}";
+                if ($val > 0) {
+                    return round($val, 2);
+                }
+            }
+        }
+
+        return 0.0;
+    }
+
+    /**
      * Extract list/original strike-through price if strictly higher than current selling price.
      */
     protected function extractListPrice(DOMXPath $xpath, float $sellingPrice): float
@@ -870,7 +917,7 @@ class AmazonScraperService
         );
 
         foreach ($nodes as $node) {
-            $val = $this->parseLocalizedPrice((string) $node->textContent);
+            $val = $this->parseLocalizedPrice((string) $node->textContent, true);
             if ($val > $sellingPrice + 0.01 && $val < ($sellingPrice * 5)) {
                 return $val;
             }
@@ -898,52 +945,75 @@ class AmazonScraperService
                 if ($rowId !== 'oneTimeBuyBox' && !str_contains($rowText, 'one-time purchase')) {
                     continue;
                 }
-                $oneTimeNodes = $xpath->query(
-                    './/span[contains(@class, "priceToPay")]//span[contains(@class, "a-offscreen")]'
-                    . ' | .//span[contains(@class, "a-price") and not(contains(@class, "a-text-price"))]//span[contains(@class, "a-offscreen")]',
-                    $accRow
-                );
-                foreach ($oneTimeNodes as $pNode) {
-                    $val = $this->parseLocalizedPrice((string) $pNode->nodeValue);
-                    if ($val > 0) {
-                        return $val;
+                foreach ([
+                    './/span[contains(@class, "priceToPay")]',
+                    './/span[contains(@class, "a-price") and not(contains(@class, "a-text-price")) and not(ancestor-or-self::*[contains(@class, "basisPrice") or contains(@class, "pricePerUnit") or contains(@class, "a-text-strike")])]',
+                ] as $accQuery) {
+                    $oneTimeNodes = $xpath->query($accQuery, $accRow);
+                    foreach ($oneTimeNodes as $pNode) {
+                        $val = $this->extractPriceFromPriceNode($xpath, $pNode);
+                        if ($val > 0) {
+                            return $val;
+                        }
                     }
                 }
             }
 
-            $mainPriceNodes = $xpath->query(
-                '//div[@id="corePriceDisplay_desktop_feature_div"]//span[contains(@class, "priceToPay")]//span[contains(@class, "a-offscreen")]'
-                . ' | //div[@id="corePriceDisplay_desktop_feature_div"]//span[contains(@class, "a-price") and not(contains(@class, "a-text-price"))]//span[contains(@class, "a-offscreen")]'
-                . ' | //div[@id="corePrice_feature_div"]//span[contains(@class, "priceToPay")]//span[contains(@class, "a-offscreen")]'
-                . ' | //div[@id="corePrice_feature_div"]//span[contains(@class, "a-price") and not(contains(@class, "a-text-price"))]//span[contains(@class, "a-offscreen")]'
-                . ' | //div[@id="apex_desktop"]//span[contains(@class, "priceToPay")]//span[contains(@class, "a-offscreen")]'
-                . ' | //div[@id="corePrice_desktop"]//span[contains(@class, "a-price") and not(contains(@class, "a-text-price"))]//span[contains(@class, "a-offscreen")]'
-                . ' | //div[@id="buybox"]//span[@id="price_inside_buybox"]'
-                . ' | //span[@id="kindle-price"]'
-                . ' | //div[@id="tmmSwatches"]//li[contains(@class, "swatchElement") and contains(@class, "selected")]//span[contains(@class, "a-color-price") or contains(@class, "slot-price")]'
-                . ' | //span[@id="priceblock_ourprice"]'
-                . ' | //span[@id="priceblock_dealprice"]'
-            );
+            // Priority 1: Ordered XPath priority list (priceToPay always beats general .a-price)
+            $orderedPriceNodeQueries = [
+                '//div[@id="corePriceDisplay_desktop_feature_div"]//span[contains(@class, "priceToPay")]',
+                '//div[@id="corePrice_feature_div"]//span[contains(@class, "priceToPay")]',
+                '//div[@id="apex_desktop"]//span[contains(@class, "priceToPay")]',
+                '//div[@id="corePriceDisplay_desktop_feature_div"]//span[contains(@class, "a-price") and not(contains(@class, "a-text-price")) and not(ancestor-or-self::*[contains(@class, "basisPrice") or contains(@class, "pricePerUnit") or contains(@class, "a-text-strike")])]',
+                '//div[@id="corePrice_feature_div"]//span[contains(@class, "a-price") and not(contains(@class, "a-text-price")) and not(ancestor-or-self::*[contains(@class, "basisPrice") or contains(@class, "pricePerUnit") or contains(@class, "a-text-strike")])]',
+                '//div[@id="corePrice_desktop"]//span[contains(@class, "a-price") and not(contains(@class, "a-text-price")) and not(ancestor-or-self::*[contains(@class, "basisPrice") or contains(@class, "pricePerUnit") or contains(@class, "a-text-strike")])]',
+                '//div[@id="apex_desktop"]//span[contains(@class, "a-price") and not(contains(@class, "a-text-price")) and not(ancestor-or-self::*[contains(@class, "basisPrice") or contains(@class, "pricePerUnit") or contains(@class, "a-text-strike")])]',
+            ];
 
-            if ($mainPriceNodes->length > 0) {
-                foreach ($mainPriceNodes as $pNode) {
-                    $val = $this->parseLocalizedPrice((string) $pNode->nodeValue);
+            foreach ($orderedPriceNodeQueries as $pQuery) {
+                $nodes = $xpath->query($pQuery);
+                foreach ($nodes as $pNode) {
+                    $val = $this->extractPriceFromPriceNode($xpath, $pNode);
                     if ($val > 0) {
                         $price = $val;
-                        break;
+                        break 2;
                     }
                 }
             }
 
             if ($price <= 0) {
-                foreach (['corePriceDisplay_desktop_feature_div', 'corePrice_feature_div'] as $divId) {
-                    $wholeNodes = $xpath->query("//div[@id=\"{$divId}\"]//span[contains(@class, \"priceToPay\")]//span[contains(@class, \"a-price-whole\")]");
-                    $fracNodes = $xpath->query("//div[@id=\"{$divId}\"]//span[contains(@class, \"priceToPay\")]//span[contains(@class, \"a-price-fraction\")]");
-                    if ($wholeNodes->length > 0) {
-                        $whole = preg_replace('/[^\d]/', '', (string) $wholeNodes->item(0)->textContent);
-                        $frac = $fracNodes->length > 0 ? preg_replace('/[^\d]/', '', (string) $fracNodes->item(0)->textContent) : '00';
-                        if ($whole !== '') {
-                            $val = (float) "{$whole}.{$frac}";
+                $directPriceQueries = [
+                    '//div[@id="buybox"]//span[@id="price_inside_buybox"]',
+                    '//span[@id="priceblock_ourprice"]',
+                    '//span[@id="priceblock_dealprice"]',
+                    '//span[@id="kindle-price"]',
+                    '//div[@id="tmmSwatches"]//li[contains(@class, "swatchElement") and contains(@class, "selected")]//span[contains(@class, "a-color-price") or contains(@class, "slot-price")]',
+                ];
+                foreach ($directPriceQueries as $dQuery) {
+                    $nodes = $xpath->query($dQuery);
+                    foreach ($nodes as $pNode) {
+                        $val = $this->parseLocalizedPrice((string) $pNode->nodeValue, true);
+                        if ($val > 0) {
+                            $price = $val;
+                            break 2;
+                        }
+                    }
+                }
+            }
+
+            // Hidden buybox price inputs (verify ASIN match if hidden #ASIN input is present)
+            if ($price <= 0) {
+                $hiddenAsinNodes = $xpath->query('//input[@id="ASIN"]/@value');
+                $hiddenAsin = $hiddenAsinNodes->length > 0 ? strtoupper(trim((string) $hiddenAsinNodes->item(0)->nodeValue)) : '';
+                $asinMatches = ($asin === '' || $hiddenAsin === '' || $hiddenAsin === strtoupper($asin));
+                if ($asinMatches) {
+                    foreach ([
+                        '//input[@id="twister-plus-price-data-price"]/@value',
+                        '//input[@id="attach-base-product-price"]/@value',
+                    ] as $inputQuery) {
+                        $inNodes = $xpath->query($inputQuery);
+                        if ($inNodes->length > 0) {
+                            $val = $this->parseLocalizedPrice((string) $inNodes->item(0)->nodeValue, false);
                             if ($val > 0) {
                                 $price = $val;
                                 break;
@@ -954,33 +1024,39 @@ class AmazonScraperService
             }
         }
 
-        // Fallback for suppressed Buy Box / "See All Buying Options" / local-pickup-only pages:
-        // check twister-sort-filter-data for the current/selected ASIN
+        // Priority 2: Fallback for suppressed Buy Box / "See All Buying Options" / local-pickup-only pages:
+        // check twister-sort-filter-data (Pass 1: exact ASIN match, Pass 2: SELECTED dimension fallback)
         if ($price <= 0 && preg_match('/<script[^>]*data-a-state=["\'][^>]*twister-sort-filter-data[^>]*["\'][^>]*>(.*?)<\/script>/s', $html, $tm)) {
             $tJson = json_decode(html_entity_decode($tm[1], ENT_QUOTES | ENT_HTML5, 'UTF-8'), true);
             if (!empty($tJson['sortedDimValuesForAllDims']) && is_array($tJson['sortedDimValuesForAllDims'])) {
-                foreach ($tJson['sortedDimValuesForAllDims'] as $items) {
-                    if (!is_array($items)) continue;
-                    foreach ($items as $item) {
-                        $itemAsin = strtoupper(trim((string) ($item['defaultAsin'] ?? '')));
-                        $isMatch = ($asin !== '' && $itemAsin === strtoupper($asin))
-                            || strtoupper((string) ($item['dimensionValueState'] ?? '')) === 'SELECTED';
-                        if (!$isMatch) continue;
+                foreach ([true, false] as $exactAsinPass) {
+                    if ($exactAsinPass && $asin === '') {
+                        continue;
+                    }
+                    foreach ($tJson['sortedDimValuesForAllDims'] as $items) {
+                        if (!is_array($items)) continue;
+                        foreach ($items as $item) {
+                            $itemAsin = strtoupper(trim((string) ($item['defaultAsin'] ?? '')));
+                            $isMatch = $exactAsinPass
+                                ? ($itemAsin === strtoupper($asin))
+                                : (strtoupper((string) ($item['dimensionValueState'] ?? '')) === 'SELECTED');
+                            if (!$isMatch) continue;
 
-                        foreach ($item['slots'] ?? [] as $slot) {
-                            $dd = $slot['displayData'] ?? [];
-                            if (!empty($dd['priceWithoutCurrencySymbol'])) {
-                                $pVal = $this->parseLocalizedPrice((string) $dd['priceWithoutCurrencySymbol']);
-                                if ($pVal > 0) {
-                                    $price = $pVal;
-                                    break 3;
+                            foreach ($item['slots'] ?? [] as $slot) {
+                                $dd = $slot['displayData'] ?? [];
+                                if (!empty($dd['priceWithoutCurrencySymbol'])) {
+                                    $pVal = $this->parseLocalizedPrice((string) $dd['priceWithoutCurrencySymbol'], false);
+                                    if ($pVal > 0) {
+                                        $price = $pVal;
+                                        break 4;
+                                    }
                                 }
-                            }
-                            if (!empty($dd['olpMessage'])) {
-                                $pVal = $this->parseLocalizedPrice((string) $dd['olpMessage']);
-                                if ($pVal > 0) {
-                                    $price = $pVal;
-                                    break 3;
+                                if (!empty($dd['olpMessage'])) {
+                                    $pVal = $this->parseLocalizedPrice((string) $dd['olpMessage'], true);
+                                    if ($pVal > 0) {
+                                        $price = $pVal;
+                                        break 4;
+                                    }
                                 }
                             }
                         }
@@ -989,7 +1065,7 @@ class AmazonScraperService
             }
         }
 
-        // Fallback: OLP / buying choices / unqualifiedBuyBox containers
+        // Priority 3: OLP / buying choices / unqualifiedBuyBox containers (strictly require currency)
         if ($price <= 0) {
             $olpNodes = $xpath->query(
                 '//div[@id="olp_feature_div"]//span[contains(@class, "a-color-price") or contains(@class, "a-offscreen")]'
@@ -998,7 +1074,7 @@ class AmazonScraperService
                 . ' | //div[@id="all-offers-display"]//span[contains(@class, "a-offscreen")]'
             );
             foreach ($olpNodes as $node) {
-                $val = $this->parseLocalizedPrice((string) $node->textContent);
+                $val = $this->parseLocalizedPrice((string) $node->textContent, true);
                 if ($val > 0) {
                     $price = $val;
                     break;
@@ -1006,22 +1082,30 @@ class AmazonScraperService
             }
         }
 
-        // Fallback: selected DOM swatch <li> for $asin (only when not local-grocery-only)
+        // Priority 4: selected DOM swatch <li> for $asin (only when not local-grocery-only, strictly require currency)
         if ($price <= 0 && !$isLocalPickupOnly) {
             $swatchQuery = $asin !== ''
                 ? "//li[@data-asin=\"{$asin}\" or @data-defaultasin=\"{$asin}\" or @data-csa-c-item-id=\"{$asin}\"]"
                 : '//li[contains(@class, "swatchSelect") or contains(@class, "selected")]';
             $swatchNodes = $xpath->query($swatchQuery);
             foreach ($swatchNodes as $sNode) {
-                $pNodes = $xpath->query('.//span[contains(@class, "a-price")]/span[contains(@class, "a-offscreen")] | .//span[contains(@class, "a-color-price")]', $sNode);
-                if ($pNodes->length > 0) {
-                    $val = $this->parseLocalizedPrice((string) $pNodes->item(0)->textContent);
+                $aPriceNodes = $xpath->query('.//span[contains(@class, "a-price") and not(contains(@class, "a-text-price"))]', $sNode);
+                foreach ($aPriceNodes as $apNode) {
+                    $val = $this->extractPriceFromPriceNode($xpath, $apNode);
                     if ($val > 0) {
                         $price = $val;
-                        break;
+                        break 2;
                     }
                 }
-                $val = $this->parseLocalizedPrice((string) $sNode->textContent);
+                $colorPriceNodes = $xpath->query('.//span[contains(@class, "a-color-price")]', $sNode);
+                foreach ($colorPriceNodes as $cpNode) {
+                    $val = $this->parseLocalizedPrice((string) $cpNode->textContent, true);
+                    if ($val > 0) {
+                        $price = $val;
+                        break 2;
+                    }
+                }
+                $val = $this->parseLocalizedPrice((string) $sNode->textContent, true);
                 if ($val > 0) {
                     $price = $val;
                     break;
@@ -1149,7 +1233,7 @@ class AmazonScraperService
                                     }
                                 }
                                 if (!empty($displayData['olpMessage'])) {
-                                    $parsedP = $this->parseLocalizedPrice((string) $displayData['olpMessage']);
+                                    $parsedP = $this->parseLocalizedPrice((string) $displayData['olpMessage'], true);
                                     if ($parsedP > 0) {
                                         $hasOlpOffer = true;
                                         if ($itemPrice <= 0) {
@@ -1176,7 +1260,7 @@ class AmazonScraperService
 
                         $existingMeta = $asinMeta[$itemAsin] ?? [];
                         $asinMeta[$itemAsin] = [
-                            'price' => $itemPrice > 0 ? $itemPrice : ($existingMeta['price'] ?? $price),
+                            'price' => $itemPrice > 0 ? $itemPrice : ($existingMeta['price'] ?? 0.0),
                             'image' => $hasOwnImg ? $itemImg : ($existingMeta['image'] ?? $itemImg),
                             'available' => $isAvailable,
                             'stock' => $varStock,
@@ -1299,7 +1383,7 @@ class AmazonScraperService
                     $itemPrice = 0.0;
                     $hasOlpMatch = false;
                     if (preg_match('/from\s+([^\n]+)/i', (string) $node->textContent, $om)) {
-                        $parsedFrom = $this->parseLocalizedPrice($om[1]);
+                        $parsedFrom = $this->parseLocalizedPrice($om[1], true);
                         if ($parsedFrom > 0) {
                             $itemPrice = $parsedFrom;
                             $hasOlpMatch = true;
@@ -1307,7 +1391,7 @@ class AmazonScraperService
                     } elseif (!$isLocalGroceryOnly) {
                         $priceNodes = $xpath->query('.//span[contains(@class, "a-price")]/span[contains(@class, "a-offscreen")] | .//span[contains(@class, "a-color-price")]', $node);
                         if ($priceNodes->length > 0) {
-                            $parsedNode = $this->parseLocalizedPrice((string) $priceNodes->item(0)->textContent);
+                            $parsedNode = $this->parseLocalizedPrice((string) $priceNodes->item(0)->textContent, true);
                             if ($parsedNode > 0) {
                                 $itemPrice = $parsedNode;
                             }
@@ -1371,7 +1455,7 @@ class AmazonScraperService
                 $priceNodes = $xpath->query('.//span[contains(@class, "slot-price")] | .//span[contains(@class, "a-color-price")] | .//span[contains(@class, "a-color-base")]', $tNode);
                 $fmtPrice = 0.0;
                 foreach ($priceNodes as $pn) {
-                    $parsedP = $this->parseLocalizedPrice((string) $pn->textContent);
+                    $parsedP = $this->parseLocalizedPrice((string) $pn->textContent, true);
                     if ($parsedP > 0) {
                         $fmtPrice = $parsedP;
                         break;
@@ -1956,7 +2040,7 @@ class AmazonScraperService
      * When Amazon omits per-variant prices from the initial HTML (e.g. slotsFetched: false),
      * fetch the real price for each distinct variant ASIN concurrently in batches using Http::pool().
      */
-    protected function enrichVariantPrices(array $variants, string $currentAsin, float $basePrice, string $host = 'www.amazon.com', array $prefetchedVariantData = []): array
+    protected function enrichVariantPrices(array $variants, string $currentAsin, float $basePrice, string $host = 'www.amazon.com', array $prefetchedVariantData = [], bool $allowBrightData = true): array
     {
         if (empty($variants)) {
             return $variants;
@@ -1994,96 +2078,170 @@ class AmazonScraperService
         }
 
         $targetAsins = array_slice(array_keys($asinsToFetch), 0, 60);
-        $useBrightData = !empty($this->brightdataApiKey) && !empty($this->brightdataZone);
+        if (empty($targetAsins)) {
+            if (empty($fetchedPrices) && empty($fetchedAvail)) {
+                return $variants;
+            }
+        }
+
+        $useBrightData = $allowBrightData && !empty($this->brightdataApiKey) && !empty($this->brightdataZone);
         $country = $this->resolveBrightDataCountry("https://{$host}/");
+        $userAgents = [
+            'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
+            'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/123.0.0.0 Safari/537.36',
+            'Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:124.0) Gecko/20100101 Firefox/124.0',
+            'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36 Edg/124.0.0.0',
+        ];
 
-        foreach (array_chunk($targetAsins, 20) as $batch) {
-            try {
-                $responses = Http::pool(function (\Illuminate\Http\Client\Pool $pool) use ($batch, $host, $useBrightData, $country) {
-                    foreach ($batch as $vAsin) {
-                        $vUrl = "https://{$host}/dp/{$vAsin}?th=1&psc=1";
-                        if ($host === 'www.amazon.com') {
-                            $vUrl .= "&language=en_US&currency=USD";
-                        }
-                        if ($useBrightData) {
-                            $pool->as($vAsin)
-                                ->withHeaders([
-                                    'Authorization' => 'Bearer ' . $this->brightdataApiKey,
-                                    'Content-Type' => 'application/json',
-                                ])
-                                ->timeout(15)
-                                ->post('https://api.brightdata.com/request', [
-                                    'zone' => $this->brightdataZone,
-                                    'url' => $vUrl,
-                                    'country' => $country,
-                                    'format' => 'raw',
-                                ]);
-                        } else {
-                            $pool->as($vAsin)
-                                ->withHeaders([
-                                    'User-Agent' => 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
-                                    'Accept-Language' => 'en-US,en;q=0.9',
-                                ])
-                                ->timeout(15)
-                                ->get($vUrl);
-                        }
-                    }
-                });
-
+        $fetchBatch = function (array $batch, bool $viaBrightData, string $ua) use ($host, $country): array {
+            return Http::pool(function (\Illuminate\Http\Client\Pool $pool) use ($batch, $host, $viaBrightData, $country, $ua) {
                 foreach ($batch as $vAsin) {
-                    $resp = $responses[$vAsin] ?? null;
-                    if (!$resp || $resp instanceof \Throwable || !$resp->successful()) {
-                        continue;
+                    $vUrl = "https://{$host}/dp/{$vAsin}?th=1&psc=1";
+                    if ($host === 'www.amazon.com') {
+                        $vUrl .= "&language=en_US&currency=USD";
                     }
-                    $body = $resp->body();
-                    if (empty($body) || str_contains($body, 'validateCaptcha') || str_contains($body, 'Robot Check')) {
-                        continue;
+                    if ($viaBrightData) {
+                        $pool->as($vAsin)
+                            ->withHeaders([
+                                'Authorization' => 'Bearer ' . $this->brightdataApiKey,
+                                'Content-Type' => 'application/json',
+                            ])
+                            ->timeout(15)
+                            ->post('https://api.brightdata.com/request', [
+                                'zone' => $this->brightdataZone,
+                                'url' => $vUrl,
+                                'country' => $country,
+                                'format' => 'raw',
+                            ]);
+                    } else {
+                        $pool->as($vAsin)
+                            ->withHeaders([
+                                'User-Agent' => $ua,
+                                'Accept' => 'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8',
+                                'Accept-Language' => 'en-US,en;q=0.9',
+                                'Accept-Encoding' => 'gzip, deflate, br',
+                                'Cache-Control' => 'no-cache',
+                                'Pragma' => 'no-cache',
+                                'Dnt' => '1',
+                                'Sec-Fetch-Dest' => 'document',
+                                'Sec-Fetch-Mode' => 'navigate',
+                                'Sec-Fetch-Site' => 'none',
+                                'Sec-Fetch-User' => '?1',
+                                'Upgrade-Insecure-Requests' => '1',
+                            ])
+                            ->timeout(18)
+                            ->get($vUrl);
                     }
+                }
+            });
+        };
 
-                    $parsedPrice = $this->extractPriceFromHtml($body, $vAsin, false);
-                    if ($parsedPrice <= 0 && $useBrightData && $this->isLocalGroceryOnlyHtml($body)) {
-                        $vUrl = "https://{$host}/dp/{$vAsin}?th=1&psc=1" . ($host === 'www.amazon.com' ? '&language=en_US&currency=USD' : '');
-                        $retryBody = $this->scrapeWithBrightData($vUrl);
-                        if (!empty($retryBody) && !str_contains($retryBody, 'validateCaptcha') && !str_contains($retryBody, 'Robot Check')) {
-                            $body = $retryBody;
-                            $parsedPrice = $this->extractPriceFromHtml($body, $vAsin, false);
-                        }
-                    }
+        $processBatchResponses = function (array $batch, array $responses, bool $viaBrightData) use (&$fetchedPrices, &$fetchedAvail, $host): int {
+            $usableCount = 0;
+            foreach ($batch as $vAsin) {
+                $resp = $responses[$vAsin] ?? null;
+                if (!$resp || $resp instanceof \Throwable || !$resp->successful()) {
+                    continue;
+                }
+                $body = $resp->body();
+                if (empty($body) || str_contains($body, 'validateCaptcha') || str_contains($body, 'Robot Check')) {
+                    continue;
+                }
+                $usableCount++;
 
-                    if ($parsedPrice > 0) {
-                        $fetchedPrices[$vAsin] = $parsedPrice;
-                        $fetchedAvail[$vAsin] = true;
-                    } elseif (preg_match('/currently unavailable|temporarily out of stock/i', $body)) {
-                        $fetchedAvail[$vAsin] = false;
+                $parsedPrice = $this->extractPriceFromHtml($body, $vAsin, false);
+                if ($parsedPrice <= 0 && $viaBrightData && $this->isLocalGroceryOnlyHtml($body)) {
+                    $vUrl = "https://{$host}/dp/{$vAsin}?th=1&psc=1" . ($host === 'www.amazon.com' ? '&language=en_US&currency=USD' : '');
+                    $retryBody = $this->scrapeWithBrightData($vUrl);
+                    if (!empty($retryBody) && !str_contains($retryBody, 'validateCaptcha') && !str_contains($retryBody, 'Robot Check')) {
+                        $body = $retryBody;
+                        $parsedPrice = $this->extractPriceFromHtml($body, $vAsin, false);
                     }
+                }
 
-                    // Opportunistically harvest sibling variant OLP/prices from twister-sort-filter-data on this page
-                    if (preg_match('/<script[^>]*data-a-state=["\'][^>]*twister-sort-filter-data[^>]*["\'][^>]*>(.*?)<\/script>/s', $body, $tm)) {
-                        $tJson = json_decode(html_entity_decode($tm[1], ENT_QUOTES | ENT_HTML5, 'UTF-8'), true);
-                        foreach ($tJson['sortedDimValuesForAllDims'] ?? [] as $items) {
-                            if (!is_array($items)) continue;
-                            foreach ($items as $item) {
-                                $sAsin = strtoupper(trim((string) ($item['defaultAsin'] ?? '')));
-                                if (strlen($sAsin) !== 10) continue;
-                                foreach ($item['slots'] ?? [] as $slot) {
-                                    $dd = $slot['displayData'] ?? [];
-                                    $sPrice = 0.0;
-                                    if (!empty($dd['priceWithoutCurrencySymbol'])) {
-                                        $sPrice = $this->parseLocalizedPrice((string) $dd['priceWithoutCurrencySymbol']);
-                                    } elseif (!empty($dd['olpMessage'])) {
-                                        $sPrice = $this->parseLocalizedPrice((string) $dd['olpMessage']);
-                                    }
-                                    if ($sPrice > 0 && empty($fetchedPrices[$sAsin])) {
-                                        $fetchedPrices[$sAsin] = $sPrice;
-                                        $fetchedAvail[$sAsin] = true;
-                                    }
+                if ($parsedPrice > 0) {
+                    $fetchedPrices[$vAsin] = $parsedPrice;
+                    $fetchedAvail[$vAsin] = true;
+                } elseif (preg_match('/currently unavailable|temporarily out of stock/i', $body)) {
+                    $fetchedAvail[$vAsin] = false;
+                }
+
+                // Opportunistically harvest sibling variant OLP/prices from twister-sort-filter-data on this page
+                if (preg_match('/<script[^>]*data-a-state=["\'][^>]*twister-sort-filter-data[^>]*["\'][^>]*>(.*?)<\/script>/s', $body, $tm)) {
+                    $tJson = json_decode(html_entity_decode($tm[1], ENT_QUOTES | ENT_HTML5, 'UTF-8'), true);
+                    foreach ($tJson['sortedDimValuesForAllDims'] ?? [] as $items) {
+                        if (!is_array($items)) continue;
+                        foreach ($items as $item) {
+                            $sAsin = strtoupper(trim((string) ($item['defaultAsin'] ?? '')));
+                            if (strlen($sAsin) !== 10) continue;
+                            foreach ($item['slots'] ?? [] as $slot) {
+                                $dd = $slot['displayData'] ?? [];
+                                $sPrice = 0.0;
+                                if (!empty($dd['priceWithoutCurrencySymbol'])) {
+                                    $sPrice = $this->parseLocalizedPrice((string) $dd['priceWithoutCurrencySymbol'], false);
+                                } elseif (!empty($dd['olpMessage'])) {
+                                    $sPrice = $this->parseLocalizedPrice((string) $dd['olpMessage'], true);
+                                }
+                                if ($sPrice > 0 && empty($fetchedPrices[$sAsin])) {
+                                    $fetchedPrices[$sAsin] = $sPrice;
+                                    $fetchedAvail[$sAsin] = true;
                                 }
                             }
                         }
                     }
                 }
+            }
+            return $usableCount;
+        };
+
+        $offset = 0;
+        $totalTargets = count($targetAsins);
+        $batchIndex = 0;
+        while ($offset < $totalTargets) {
+            $chunkSize = $useBrightData ? 20 : 8;
+            $batch = array_slice($targetAsins, $offset, $chunkSize);
+            $offset += count($batch);
+            if ($batchIndex > 0 && !$useBrightData) {
+                usleep(250000);
+            }
+            $batchIndex++;
+
+            try {
+                $ua = $userAgents[$batchIndex % count($userAgents)];
+                $responses = $fetchBatch($batch, $useBrightData, $ua);
+                $usable = $processBatchResponses($batch, $responses, $useBrightData);
+
+                if ($useBrightData && $usable === 0) {
+                    $useBrightData = false;
+                    foreach (array_chunk($batch, 8) as $subIdx => $subBatch) {
+                        if ($subIdx > 0) {
+                            usleep(250000);
+                        }
+                        $subResponses = $fetchBatch($subBatch, false, $userAgents[($batchIndex + $subIdx) % count($userAgents)]);
+                        $processBatchResponses($subBatch, $subResponses, false);
+                    }
+                }
             } catch (Exception $e) {
                 Log::warning('Amazon variant price enrichment batch failed: ' . $e->getMessage());
+            }
+        }
+
+        // Single retry pass for unresolved ASINs (e.g. transient CAPTCHA or timeout on direct HTTP)
+        $unresolvedAsins = array_values(array_filter(
+            $targetAsins,
+            fn(string $a) => !isset($fetchedPrices[$a]) && !array_key_exists($a, $fetchedAvail)
+        ));
+        if (!empty($unresolvedAsins)) {
+            $retryTargets = array_slice($unresolvedAsins, 0, 12);
+            foreach (array_chunk($retryTargets, 4) as $rIdx => $rBatch) {
+                usleep(500000);
+                try {
+                    $ua = $userAgents[($rIdx + 2) % count($userAgents)];
+                    $rResponses = $fetchBatch($rBatch, $useBrightData, $ua);
+                    $processBatchResponses($rBatch, $rResponses, $useBrightData);
+                } catch (Exception $e) {
+                    Log::warning('Amazon variant price enrichment retry batch failed: ' . $e->getMessage());
+                }
             }
         }
 

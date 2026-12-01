@@ -1991,35 +1991,89 @@ class AmazonSmartSyncService
                 || str_contains($buyboxOnlyText, 'free grocery delivery')
                 || str_contains($html, '"buyingOptionType":"ALM"'));
 
-        // 1. Strictly extract price ONLY from the main product's corePrice / buybox containers
+        // 1. Strictly extract price ONLY from the main product's corePrice / buybox containers (ordered priority)
         $price = 0.0;
         if (!$isLocalPickupOnly) {
-            $mainPriceNodes = $xpath->query(
-                '//div[@id="corePriceDisplay_desktop_feature_div"]//span[contains(@class, "priceToPay")]//span[contains(@class, "a-offscreen")]'
-                . ' | //div[@id="corePriceDisplay_desktop_feature_div"]//span[contains(@class, "a-price") and not(contains(@class, "a-text-price"))]//span[contains(@class, "a-offscreen")]'
-                . ' | //div[@id="corePrice_feature_div"]//span[contains(@class, "a-price") and not(contains(@class, "a-text-price"))]//span[contains(@class, "a-offscreen")]'
-                . ' | //div[@id="apex_desktop"]//span[contains(@class, "priceToPay")]//span[contains(@class, "a-offscreen")]'
-                . ' | //div[@id="buybox"]//span[@id="price_inside_buybox"]'
-                . ' | //span[@id="priceblock_ourprice"]'
-                . ' | //span[@id="priceblock_dealprice"]'
-            );
-
-            if ($mainPriceNodes->length > 0) {
-                $rawPrice = trim((string) $mainPriceNodes->item(0)->nodeValue);
-                if (preg_match('/[\d,]+\.\d{2}/', $rawPrice, $m)) {
-                    $price = (float) str_replace(',', '', $m[0]);
+            $extractNodePrice = function (\DOMNode $node) use ($xpath): float {
+                $offNodes = $xpath->query('.//span[contains(@class, "a-offscreen")]', $node);
+                foreach ($offNodes as $off) {
+                    if (preg_match('/(?:US\$|CA\$|AU\$|USD|EUR|GBP|CAD|AUD|[$£€¥￥₹₩])\s*([\d,]+\.\d{2})/iu', (string) $off->nodeValue, $m)) {
+                        $val = (float) str_replace(',', '', $m[1]);
+                        if ($val > 0) {
+                            return $val;
+                        }
+                    }
                 }
-            }
-
-            // Fallback: check whole + fraction inside corePriceDisplay_desktop_feature_div (some pages omit a-offscreen)
-            if ($price <= 0) {
-                $wholeNodes = $xpath->query('//div[@id="corePriceDisplay_desktop_feature_div"]//span[contains(@class, "priceToPay")]//span[contains(@class, "a-price-whole")]');
-                $fracNodes = $xpath->query('//div[@id="corePriceDisplay_desktop_feature_div"]//span[contains(@class, "priceToPay")]//span[contains(@class, "a-price-fraction")]');
+                $wholeNodes = $xpath->query('.//span[contains(@class, "a-price-whole")]', $node);
                 if ($wholeNodes->length > 0) {
+                    $fracNodes = $xpath->query('.//span[contains(@class, "a-price-fraction")]', $node);
                     $whole = preg_replace('/[^\d]/', '', (string) $wholeNodes->item(0)->textContent);
                     $frac = $fracNodes->length > 0 ? preg_replace('/[^\d]/', '', (string) $fracNodes->item(0)->textContent) : '00';
                     if ($whole !== '') {
-                        $price = (float) "{$whole}.{$frac}";
+                        $val = (float) "{$whole}.{$frac}";
+                        if ($val > 0) {
+                            return round($val, 2);
+                        }
+                    }
+                }
+                return 0.0;
+            };
+
+            $orderedPriceNodeQueries = [
+                '//div[@id="corePriceDisplay_desktop_feature_div"]//span[contains(@class, "priceToPay")]',
+                '//div[@id="corePrice_feature_div"]//span[contains(@class, "priceToPay")]',
+                '//div[@id="apex_desktop"]//span[contains(@class, "priceToPay")]',
+                '//div[@id="corePriceDisplay_desktop_feature_div"]//span[contains(@class, "a-price") and not(contains(@class, "a-text-price")) and not(ancestor-or-self::*[contains(@class, "basisPrice") or contains(@class, "pricePerUnit") or contains(@class, "a-text-strike")])]',
+                '//div[@id="corePrice_feature_div"]//span[contains(@class, "a-price") and not(contains(@class, "a-text-price")) and not(ancestor-or-self::*[contains(@class, "basisPrice") or contains(@class, "pricePerUnit") or contains(@class, "a-text-strike")])]',
+                '//div[@id="apex_desktop"]//span[contains(@class, "a-price") and not(contains(@class, "a-text-price")) and not(ancestor-or-self::*[contains(@class, "basisPrice") or contains(@class, "pricePerUnit") or contains(@class, "a-text-strike")])]',
+            ];
+
+            foreach ($orderedPriceNodeQueries as $pQuery) {
+                $nodes = $xpath->query($pQuery);
+                foreach ($nodes as $pNode) {
+                    $val = $extractNodePrice($pNode);
+                    if ($val > 0) {
+                        $price = $val;
+                        break 2;
+                    }
+                }
+            }
+
+            if ($price <= 0) {
+                $directQueries = [
+                    '//div[@id="buybox"]//span[@id="price_inside_buybox"]',
+                    '//span[@id="priceblock_ourprice"]',
+                    '//span[@id="priceblock_dealprice"]',
+                ];
+                foreach ($directQueries as $dQuery) {
+                    $nodes = $xpath->query($dQuery);
+                    foreach ($nodes as $dNode) {
+                        if (preg_match('/(?:US\$|CA\$|AU\$|USD|EUR|GBP|CAD|AUD|[$£€¥￥₹₩])\s*([\d,]+\.\d{2})/iu', trim((string) $dNode->nodeValue), $m)) {
+                            $val = (float) str_replace(',', '', $m[1]);
+                            if ($val > 0) {
+                                $price = $val;
+                                break 2;
+                            }
+                        }
+                    }
+                }
+            }
+
+            if ($price <= 0) {
+                foreach ([
+                    '//input[@id="twister-plus-price-data-price"]/@value',
+                    '//input[@id="attach-base-product-price"]/@value',
+                ] as $inQuery) {
+                    $inNodes = $xpath->query($inQuery);
+                    if ($inNodes->length > 0) {
+                        $rawIn = trim((string) $inNodes->item(0)->nodeValue);
+                        if (preg_match('/^\d+(?:\.\d{1,2})?$/', $rawIn)) {
+                            $val = round((float) $rawIn, 2);
+                            if ($val > 0) {
+                                $price = $val;
+                                break;
+                            }
+                        }
                     }
                 }
             }
@@ -2157,8 +2211,8 @@ class AmazonSmartSyncService
                 . ' | //div[@id="unqualifiedBuyBox"]//span[contains(@class, "a-color-price") or contains(@class, "a-offscreen")]'
             );
             foreach ($olpNodes as $oNode) {
-                if (preg_match('/[\d,]+\.\d{2}/', (string) $oNode->textContent, $om)) {
-                    $val = (float) str_replace(',', '', $om[0]);
+                if (preg_match('/(?:[$£€¥￥₹₩]|US\$|USD|EUR|GBP|CAD|AUD)\s*([\d,]+\.\d{2})/iu', (string) $oNode->textContent, $om)) {
+                    $val = (float) str_replace(',', '', $om[1]);
                     if ($val > 0) {
                         $price = $val;
                         if ($hasBuyingOptions && !$explicitlyOutOfStock) {
@@ -2200,9 +2254,9 @@ class AmazonSmartSyncService
             }
             $vPrice = null;
             $pNodes = $xpath->query('.//span[contains(@class, "a-price")]/span[contains(@class, "a-offscreen")] | .//span[contains(@class, "a-color-price")]', $node);
-            if ($pNodes->length > 0 && preg_match('/[\d,]+\.\d{2}/', $pNodes->item(0)->textContent, $pm)) {
-                $vPrice = (float) str_replace(',', '', $pm[0]);
-            } elseif (preg_match('/from\s+\$([\d,]+\.\d{2})/i', (string) $node->textContent, $om)) {
+            if ($pNodes->length > 0 && preg_match('/(?:[$£€¥￥₹₩]|US\$|USD|EUR|GBP|CAD|AUD)\s*([\d,]+\.\d{2})/iu', (string) $pNodes->item(0)->textContent, $pm)) {
+                $vPrice = (float) str_replace(',', '', $pm[1]);
+            } elseif (preg_match('/from\s+(?:[$£€¥￥₹₩]|US\$|USD|EUR|GBP|CAD|AUD)\s*([\d,]+\.\d{2})/iu', (string) $node->textContent, $om)) {
                 $vPrice = (float) str_replace(',', '', $om[1]);
                 $vAvail = true;
             }

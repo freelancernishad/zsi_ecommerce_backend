@@ -304,7 +304,7 @@ class AmazonImportService
             // Import Product Images (skip delete/recreate if identical)
             if (!empty($amazonData['images']) && is_array($amazonData['images'])) {
                 $newImgPaths = array_values(array_filter($amazonData['images'], fn($u) => !empty($u)));
-                $existingImgPaths = $product->images()->orderBy('sort_order')->pluck('image_path')->all();
+                $existingImgPaths = $product->images()->orderBy('id')->pluck('image_path')->all();
 
                 if ($existingImgPaths !== $newImgPaths) {
                     $product->images()->delete();
@@ -313,7 +313,6 @@ class AmazonImportService
                             'product_id' => $product->id,
                             'image_path' => $imgUrl,
                             'is_primary' => $index === 0,
-                            'sort_order' => $index,
                         ]);
                     }
                 }
