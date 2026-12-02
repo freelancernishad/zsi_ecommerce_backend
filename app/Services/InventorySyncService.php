@@ -294,10 +294,19 @@ class InventorySyncService
      * gated by each supplier's own detail-view sync toggle in Admin Settings (at most once every 6 hours,
      * or every 10 minutes if the product is structurally broken).
      */
-    public function syncProductOnDetailView(Product $product): array
+    public function syncProductOnDetailView(Product $product, string $stage = 'full', array $excludeAsins = [], ?int $variantId = null): array
     {
         if ($product->is_amazon_product && !empty($product->amazon_asin)) {
-            return app(AmazonSmartSyncService::class)->syncSingleOnDetailView($product);
+            return app(AmazonSmartSyncService::class)->syncSingleOnDetailView($product, $stage, $excludeAsins, $variantId);
+        }
+
+        if (in_array($stage, ['remaining', 'variant'], true)) {
+            return [
+                'synced' => false,
+                'reason' => 'no_stage_needed',
+                'stage' => $stage,
+                'has_remaining' => false,
+            ];
         }
 
         $tenant = $this->tenantCachePrefix();

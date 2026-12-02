@@ -803,9 +803,9 @@ class AmazonSmartSyncService
     }
 
     /**
-     * Single-call sync on storefront product detail view controlled by the Amazon settings toggle.
+     * Single-call or 2-stage sync on storefront product detail view controlled by the Amazon settings toggle.
      */
-    public function syncSingleOnDetailView(Product $product): array
+    public function syncSingleOnDetailView(Product $product, string $stage = 'full', array $excludeAsins = [], ?int $variantId = null): array
     {
         $config = $this->getConfig();
         $setting = SiteSetting::where('key', 'amazon_sync_on_product_view')->first();
@@ -814,15 +814,23 @@ class AmazonSmartSyncService
             : ($config['jit_sync_enabled'] && $config['jit_on_product_view']);
 
         if (!$enabled) {
-            return ['synced' => false, 'reason' => 'amazon_view_sync_disabled'];
+            return ['synced' => false, 'reason' => 'amazon_view_sync_disabled', 'stage' => $stage, 'has_remaining' => false];
         }
 
         if (!$product->is_amazon_product || empty($product->amazon_asin)) {
-            return ['synced' => false, 'reason' => 'not_amazon_product'];
+            return ['synced' => false, 'reason' => 'not_amazon_product', 'stage' => $stage, 'has_remaining' => false];
         }
 
         if ($this->isDailyCapReached($config)) {
-            return ['synced' => false, 'reason' => 'daily_cap_reached'];
+            return ['synced' => false, 'reason' => 'daily_cap_reached', 'stage' => $stage, 'has_remaining' => false];
+        }
+
+        if ($stage === 'remaining') {
+            return $this->syncRemainingVariantsOnDetailView($product, $config, $excludeAsins);
+        }
+
+        if ($stage === 'variant' && $variantId !== null) {
+            return $this->syncSingleVariantOnDetailView($product, $config, $variantId);
         }
 
         $tenant = $this->tenantCachePrefix();
@@ -844,7 +852,11 @@ class AmazonSmartSyncService
         $isBroken = $syncHelper->isProductStructurallyBroken($product);
 
         if ($isRecentlySynced($product, $isBroken)) {
-            return ['synced' => false, 'fresh' => true, 'reason' => 'recently_synced'];
+            return ['synced' => false, 'fresh' => true, 'reason' => 'recently_synced', 'stage' => $stage, 'has_remaining' => false];
+        }
+
+        if ($stage === 'primary' && !$isBroken && Cache::has("{$tenant}_detail_view_primary_recent_{$product->id}")) {
+            return ['synced' => false, 'fresh' => true, 'reason' => 'primary_recently_synced', 'stage' => 'primary', 'has_remaining' => false];
         }
 
         $lock = Cache::lock("{$tenant}_amazon_jit_sync_product_{$product->id}", 30);
@@ -852,6 +864,8 @@ class AmazonSmartSyncService
             return [
                 'synced' => false,
                 'reason' => 'sync_in_progress',
+                'stage' => $stage,
+                'has_remaining' => false,
                 'product_id' => $product->id,
             ];
         }
@@ -860,21 +874,775 @@ class AmazonSmartSyncService
             $product->refresh();
             $isBroken = $syncHelper->isProductStructurallyBroken($product);
             if ($isRecentlySynced($product, $isBroken)) {
-                return ['synced' => false, 'fresh' => true, 'reason' => 'recently_synced'];
+                return ['synced' => false, 'fresh' => true, 'reason' => 'recently_synced', 'stage' => $stage, 'has_remaining' => false];
             }
 
-            if ($isBroken) {
-                Cache::put("{$tenant}_detail_view_repair_cooldown_{$product->id}", true, now()->addMinutes(10));
+            if ($stage === 'primary' && !$isBroken && Cache::has("{$tenant}_detail_view_primary_recent_{$product->id}")) {
+                return ['synced' => false, 'fresh' => true, 'reason' => 'primary_recently_synced', 'stage' => 'primary', 'has_remaining' => false];
             }
 
-            $syncRes = $this->syncViaDirectImport($product, $config, $isBroken, 'detail_view');
-            if ($syncRes['synced']) {
-                Cache::put("{$tenant}_detail_view_sync_recent_{$product->id}", true, now()->addHours(self::DETAIL_VIEW_COOLDOWN_HOURS));
-            } elseif (!$isBroken) {
-                Cache::put("{$tenant}_detail_view_sync_recent_{$product->id}", true, 60);
+            if ($isBroken || $stage === 'full') {
+                if ($isBroken) {
+                    Cache::put("{$tenant}_detail_view_repair_cooldown_{$product->id}", true, now()->addMinutes(10));
+                }
+
+                $syncRes = $this->syncViaDirectImport($product, $config, $isBroken, 'detail_view');
+                $syncRes['stage'] = 'full';
+                $syncRes['has_remaining'] = false;
+
+                if ($syncRes['synced']) {
+                    Cache::put("{$tenant}_detail_view_sync_recent_{$product->id}", true, now()->addHours(self::DETAIL_VIEW_COOLDOWN_HOURS));
+                } elseif (!$isBroken) {
+                    Cache::put("{$tenant}_detail_view_sync_recent_{$product->id}", true, 60);
+                }
+
+                return $syncRes;
+            }
+
+            $syncRes = $this->syncPrimaryVariantOnDetailView($product, $config);
+            if (!empty($syncRes['synced'])) {
+                if (!empty($syncRes['has_remaining'])) {
+                    Cache::put("{$tenant}_detail_view_primary_recent_{$product->id}", true, now()->addMinutes(2));
+                } else {
+                    Cache::put("{$tenant}_detail_view_sync_recent_{$product->id}", true, now()->addHours(self::DETAIL_VIEW_COOLDOWN_HOURS));
+                }
+            } else {
+                Cache::put("{$tenant}_detail_view_primary_recent_{$product->id}", true, 60);
             }
 
             return $syncRes;
+        } finally {
+            optional($lock)->release();
+        }
+    }
+
+    /**
+     * Pick the lowest-priced in-stock variant (matching frontend's default selected variant).
+     */
+    protected function resolvePrimaryVariant(Product $product)
+    {
+        $product->loadMissing('variants');
+        $variants = $product->variants;
+        if ($variants->isEmpty()) {
+            return null;
+        }
+
+        $inStock = $variants->filter(function ($v) {
+            $avail = (int) ($v->available_quantity ?? 0);
+            $stock = (int) ($v->stock ?? 0);
+            return ($avail > 0 ? $avail : $stock) > 0;
+        });
+
+        $candidates = ($inStock->isNotEmpty() ? $inStock : $variants)->values();
+        $normalizePrice = function ($v): float {
+            $discount = (float) ($v->discount_price ?? 0);
+            if ($discount > 0) {
+                return $discount;
+            }
+            $price = (float) ($v->price ?? 0);
+            return $price > 0 ? $price : INF;
+        };
+
+        $best = $candidates[0];
+        $bestPrice = $normalizePrice($best);
+        for ($i = 1; $i < $candidates->count(); $i++) {
+            $candidate = $candidates[$i];
+            $candidatePrice = $normalizePrice($candidate);
+            if ($candidatePrice < $bestPrice) {
+                $best = $candidate;
+                $bestPrice = $candidatePrice;
+            }
+        }
+
+        return $best;
+    }
+
+    /**
+     * Fetch live price & stock for a single ASIN using the configured sync provider.
+     */
+    protected function fetchSingleAsinPriceStock(string $asin, ?string $existingUrl, array $config): array
+    {
+        $asin = strtoupper(trim($asin));
+        $provider = (string) ($config['sync_provider'] ?? 'brightdata_lightweight');
+        $url = !empty($existingUrl) ? (string) $existingUrl : "https://www.amazon.com/dp/{$asin}?th=1&psc=1";
+        $apiCalls = 0;
+        $data = null;
+
+        if (in_array($provider, ['paapi', 'keepa', 'brightdata_dataset'], true)) {
+            $apiCalls = 1;
+            $batch = match ($provider) {
+                'paapi' => $this->fetchBatchViaPaApi([$asin], $config),
+                'keepa' => $this->fetchBatchViaKeepa([$asin], $config),
+                'brightdata_dataset' => $this->fetchBatchViaBrightDataDataset([$asin], $config),
+            };
+            $data = $batch[$asin] ?? null;
+        } elseif ($provider === 'direct_http') {
+            $data = $this->fetchViaDirectHttp($asin, $url, $config);
+        } else {
+            if (!empty($config['direct_http_first'])) {
+                $data = $this->fetchViaDirectHttp($asin, $url, $config);
+            }
+            if (!$data) {
+                $data = $this->fetchViaBrightDataLightweight($asin, $url, $config);
+                $apiCalls = 1;
+            }
+        }
+
+        return [
+            'data' => $data,
+            'api_calls' => $apiCalls,
+            'provider' => $provider,
+        ];
+    }
+
+    /**
+     * Update ONLY price & stock for variants present in $asinDataMap while strictly preserving import-time profit margin.
+     */
+    protected function applyVariantPriceStockMap(Product $product, array $asinDataMap, array $config, bool $markSyncedAt = false): array
+    {
+        return DB::transaction(function () use ($product, $asinDataMap, $config, $markSyncedAt) {
+            $product->load('variants');
+            $oldStock = (int) ($product->stock_quantity ?? 0);
+            $oldPrice = (float) ($product->price ?? 0);
+            $oldStatus = (string) $product->status;
+            $parentAsin = strtoupper(trim((string) $product->amazon_asin));
+
+            $stockChanged = false;
+            $priceChanged = false;
+            $newStock = $oldStock;
+            $newPrice = $oldPrice;
+            $suppCost = 0.0;
+            $variantLogs = [];
+
+            if ($product->variants->isNotEmpty()) {
+                $totalStock = 0;
+                $minInStockPrice = null;
+                $minAnyPrice = null;
+                $minPositiveCost = null;
+
+                foreach ($product->variants as $variant) {
+                    $vAsin = strtoupper(trim((string) ($variant->amazon_asin ?: $parentAsin)));
+                    $oldVarAvail = (int) ($variant->available_quantity ?? 0);
+                    $oldVarStockCol = (int) ($variant->stock ?? 0);
+                    $oldVarStock = $oldVarAvail > 0 ? $oldVarAvail : max(0, $oldVarStockCol);
+                    $oldVarPrice = (float) ($variant->price ?? 0);
+                    $newVarStock = $oldVarStock;
+                    $newVarPrice = $oldVarPrice;
+
+                    if (isset($asinDataMap[$vAsin])) {
+                        $vInfo = $asinDataMap[$vAsin];
+                        if (empty($vInfo['preserve_stock'])) {
+                            $newVarStock = max(0, (int) ($vInfo['stock'] ?? (!empty($vInfo['available']) ? $config['default_stock'] : 0)));
+                            if ($newVarStock !== $oldVarStock) {
+                                $stockChanged = true;
+                            }
+                        }
+
+                        $vCost = (float) ($vInfo['price'] ?? 0);
+                        if ($vCost > 0) {
+                            if ($minPositiveCost === null || $vCost < $minPositiveCost) {
+                                $minPositiveCost = $vCost;
+                            }
+                            if (($config['markup_mode'] ?? 'product_field_or_preserve') !== 'cost_only_keep_price') {
+                                $vCalc = $this->calculateTargetRetailPrice($product, $vCost, $oldVarPrice, $config);
+                                if ($oldVarPrice <= 0) {
+                                    $newVarPrice = $vCalc;
+                                    $priceChanged = true;
+                                } elseif ($vCalc > $oldVarPrice && $config['price_increase_action'] === 'auto_update_markup') {
+                                    $newVarPrice = $vCalc;
+                                    $priceChanged = true;
+                                } elseif ($vCalc < $oldVarPrice && $config['price_decrease_action'] === 'update_lower_price') {
+                                    $newVarPrice = $vCalc;
+                                    $priceChanged = true;
+                                }
+                            }
+                        }
+
+                        $variant->stock = $newVarStock;
+                        $variant->available_quantity = $newVarStock;
+                        $variant->price = $newVarPrice;
+                        $variant->save();
+
+                        $variantLogs[] = [
+                            'variant_id' => $variant->id,
+                            'asin' => $vAsin,
+                            'label' => $variant->combination_label,
+                            'old_stock' => $oldVarStock,
+                            'new_stock' => $newVarStock,
+                            'old_price' => $oldVarPrice,
+                            'new_price' => $newVarPrice,
+                        ];
+                    }
+
+                    $totalStock += $newVarStock;
+                    if ($newVarPrice > 0) {
+                        if ($minAnyPrice === null || $newVarPrice < $minAnyPrice) {
+                            $minAnyPrice = $newVarPrice;
+                        }
+                        if ($newVarStock > 0 && ($minInStockPrice === null || $newVarPrice < $minInStockPrice)) {
+                            $minInStockPrice = $newVarPrice;
+                        }
+                    }
+                }
+
+                $newStock = $totalStock;
+                $targetParentPrice = $minInStockPrice ?? $minAnyPrice;
+                if ($targetParentPrice !== null && ($priceChanged || $oldPrice <= 0)) {
+                    $newPrice = $targetParentPrice;
+                    if (abs($newPrice - $oldPrice) > 0.001) {
+                        $priceChanged = true;
+                    }
+                }
+                if ($minPositiveCost !== null && $minPositiveCost > 0) {
+                    $suppCost = $minPositiveCost;
+                }
+            } elseif (isset($asinDataMap[$parentAsin])) {
+                $pInfo = $asinDataMap[$parentAsin];
+                $newStock = max(0, (int) ($pInfo['stock'] ?? (!empty($pInfo['available']) ? $config['default_stock'] : 0)));
+                if ($newStock !== $oldStock) {
+                    $stockChanged = true;
+                }
+                $suppCost = (float) ($pInfo['price'] ?? 0);
+                if ($suppCost > 0 && ($config['markup_mode'] ?? 'product_field_or_preserve') !== 'cost_only_keep_price') {
+                    $calcPrice = $this->calculateTargetRetailPrice($product, $suppCost, $oldPrice, $config);
+                    if ($oldPrice <= 0) {
+                        $newPrice = $calcPrice;
+                        $priceChanged = true;
+                    } elseif ($calcPrice > $oldPrice && $config['price_increase_action'] === 'auto_update_markup') {
+                        $newPrice = $calcPrice;
+                        $priceChanged = true;
+                    } elseif ($calcPrice < $oldPrice && $config['price_decrease_action'] === 'update_lower_price') {
+                        $newPrice = $calcPrice;
+                        $priceChanged = true;
+                    }
+                }
+            }
+
+            if ($newStock !== $oldStock) {
+                $stockChanged = true;
+            }
+
+            $isOutOfStock = $newStock <= 0;
+            $newStatus = $oldStatus;
+            if ($isOutOfStock) {
+                $newStatus = ($config['stock_out_action'] === 'unpublish_product') ? 'draft' : 'published';
+            } elseif ($oldStatus === 'draft' && $config['auto_restock_enabled']) {
+                $newStatus = 'published';
+            }
+
+            $product->stock_quantity = $newStock;
+            $product->price = $newPrice;
+            if ($suppCost > 0) {
+                $product->cost_per_item = $suppCost;
+            }
+            $product->status = $newStatus;
+            if ($markSyncedAt) {
+                $product->amazon_synced_at = now();
+            }
+            $product->save();
+
+            return [
+                'old_stock' => $oldStock,
+                'new_stock' => $newStock,
+                'old_price' => $oldPrice,
+                'new_price' => $newPrice,
+                'changes_detected' => $stockChanged || $priceChanged || ($oldStatus !== $newStatus),
+                'variant_logs' => $variantLogs,
+            ];
+        });
+    }
+
+    /**
+     * Stage 1 detail-view sync: fetch only the lowest-priced default variant's live price & stock.
+     */
+    protected function syncPrimaryVariantOnDetailView(Product $product, array $config): array
+    {
+        $primaryVariant = $this->resolvePrimaryVariant($product);
+        $parentAsin = strtoupper(trim((string) $product->amazon_asin));
+        $primaryAsin = strtoupper(trim((string) ($primaryVariant?->amazon_asin ?: $parentAsin)));
+        $provider = (string) ($config['sync_provider'] ?? 'brightdata_lightweight');
+
+        try {
+            $fetchRes = $this->fetchSingleAsinPriceStock($primaryAsin, $product->amazon_url, $config);
+            if (($fetchRes['api_calls'] ?? 0) > 0) {
+                $this->recordApiRequests((int) $fetchRes['api_calls']);
+            }
+            $data = $fetchRes['data'] ?? null;
+            if (!$data) {
+                throw new Exception("Unable to fetch primary price/stock for ASIN {$primaryAsin} via {$provider}.");
+            }
+
+            $asinDataMap = [
+                $primaryAsin => [
+                    'price' => (float) ($data['price'] ?? 0),
+                    'stock' => (int) ($data['stock'] ?? 0),
+                    'available' => !empty($data['available']),
+                ],
+            ];
+
+            if (!empty($data['variants']) && is_array($data['variants'])) {
+                foreach ($data['variants'] as $vAsin => $vInfo) {
+                    $cleanAsin = strtoupper(trim((string) $vAsin));
+                    $vPrice = (float) ($vInfo['price'] ?? 0);
+                    if (strlen($cleanAsin) === 10 && $cleanAsin !== $primaryAsin && $vPrice > 0) {
+                        $asinDataMap[$cleanAsin] = $vInfo;
+                    }
+                }
+            }
+
+            $allVariantAsins = $product->variants
+                ->pluck('amazon_asin')
+                ->map(fn($a) => strtoupper(trim((string) $a)))
+                ->filter(fn($a) => strlen($a) === 10 && preg_match('/^[A-Z0-9]{10}$/', $a))
+                ->unique()
+                ->take(20)
+                ->values()
+                ->all();
+
+            $remainingAsins = array_values(array_diff($allVariantAsins, array_keys($asinDataMap)));
+            $hasRemaining = !empty($remainingAsins);
+
+            $updateRes = $this->applyVariantPriceStockMap($product, $asinDataMap, $config, !$hasRemaining);
+            $this->clearAsinFailure($primaryAsin);
+
+            $syncedAsins = array_keys($asinDataMap);
+            $syncedVariantIds = $this->resolveSyncedVariantIds($product, $syncedAsins);
+            $tenant = $this->tenantCachePrefix();
+            foreach ($syncedAsins as $sAsin) {
+                Cache::put("{$tenant}_detail_view_asin_recent_{$product->id}_{$sAsin}", true, now()->addMinutes(2));
+            }
+
+            InventorySyncLog::create([
+                'product_id' => $product->id,
+                'product_name' => $product->name,
+                'supplier' => 'amazon',
+                'supplier_id' => $primaryAsin,
+                'status' => 'success',
+                'changes_detected' => $updateRes['changes_detected'],
+                'old_stock' => $updateRes['old_stock'],
+                'new_stock' => $updateRes['new_stock'],
+                'old_price' => $updateRes['old_price'],
+                'new_price' => $updateRes['new_price'],
+                'details' => [
+                    'engine' => 'amazon_detail_view_primary',
+                    'provider' => $provider,
+                    'trigger' => 'detail_view',
+                    'stage' => 'primary',
+                    'remaining_count' => count($remainingAsins),
+                    'variants' => $updateRes['variant_logs'],
+                ],
+            ]);
+
+            return [
+                'synced' => true,
+                'repaired' => false,
+                'supplier' => 'amazon',
+                'stage' => 'primary',
+                'has_remaining' => $hasRemaining,
+                'synced_asins' => $syncedAsins,
+                'synced_variant_ids' => $syncedVariantIds,
+                'product_id' => $product->id,
+                'changes_detected' => $updateRes['changes_detected'],
+                'error' => null,
+            ];
+        } catch (Exception $e) {
+            $this->logSyncError($product, $e->getMessage(), $provider, [
+                'trigger' => 'detail_view',
+                'stage' => 'primary',
+            ]);
+            return [
+                'synced' => false,
+                'repaired' => false,
+                'supplier' => 'amazon',
+                'stage' => 'primary',
+                'has_remaining' => false,
+                'product_id' => $product->id,
+                'changes_detected' => false,
+                'error' => $e->getMessage(),
+            ];
+        }
+    }
+
+    /**
+     * Stage 2 detail-view sync: silently sync remaining variant ASIN prices & stock in the background.
+     */
+    protected function syncRemainingVariantsOnDetailView(Product $product, array $config, array $excludeAsins = []): array
+    {
+        $tenant = $this->tenantCachePrefix();
+        if (
+            Cache::has("{$tenant}_detail_view_sync_recent_{$product->id}")
+            || (!empty($product->amazon_synced_at) && Carbon::parse($product->amazon_synced_at)->gt(now()->subHours(self::DETAIL_VIEW_COOLDOWN_HOURS)))
+        ) {
+            return [
+                'synced' => false,
+                'fresh' => true,
+                'reason' => 'recently_synced',
+                'stage' => 'remaining',
+                'has_remaining' => false,
+            ];
+        }
+
+        $lock = Cache::lock("{$tenant}_amazon_detail_remaining_{$product->id}", 60);
+        if (!$lock->get()) {
+            return [
+                'synced' => false,
+                'reason' => 'remaining_sync_in_progress',
+                'stage' => 'remaining',
+                'has_remaining' => false,
+            ];
+        }
+
+        $provider = (string) ($config['sync_provider'] ?? 'brightdata_lightweight');
+
+        try {
+            $product->refresh();
+            $product->loadMissing('variants');
+
+            $excludedMap = array_flip(array_values(array_filter(array_map(
+                fn($a) => strtoupper(trim((string) $a)),
+                $excludeAsins
+            ))));
+
+            $remainingAsins = $product->variants
+                ->pluck('amazon_asin')
+                ->map(fn($a) => strtoupper(trim((string) $a)))
+                ->filter(fn($a) => strlen($a) === 10 && preg_match('/^[A-Z0-9]{10}$/', $a) && !isset($excludedMap[$a]))
+                ->unique()
+                ->take(19)
+                ->values()
+                ->all();
+
+            if (empty($remainingAsins)) {
+                $product->amazon_synced_at = now();
+                $product->save();
+                Cache::put("{$tenant}_detail_view_sync_recent_{$product->id}", true, now()->addHours(self::DETAIL_VIEW_COOLDOWN_HOURS));
+
+                return [
+                    'synced' => false,
+                    'reason' => 'no_remaining_asins',
+                    'stage' => 'remaining',
+                    'has_remaining' => false,
+                ];
+            }
+
+            $asinDataMap = [];
+            $apiCalls = 0;
+
+            if (in_array($provider, ['paapi', 'keepa', 'brightdata_dataset'], true)) {
+                $maxBatch = match ($provider) {
+                    'paapi' => 10,
+                    'keepa' => 100,
+                    'brightdata_dataset' => 25,
+                    default => 10,
+                };
+                foreach (array_chunk($remainingAsins, $maxBatch) as $chunk) {
+                    $apiCalls++;
+                    $batch = match ($provider) {
+                        'paapi' => $this->fetchBatchViaPaApi($chunk, $config),
+                        'keepa' => $this->fetchBatchViaKeepa($chunk, $config),
+                        'brightdata_dataset' => $this->fetchBatchViaBrightDataDataset($chunk, $config),
+                    };
+                    if (is_array($batch)) {
+                        foreach ($batch as $bAsin => $bInfo) {
+                            $asinDataMap[strtoupper((string) $bAsin)] = $bInfo;
+                        }
+                    }
+                }
+            } elseif ($provider === 'direct_http') {
+                foreach ($remainingAsins as $rAsin) {
+                    try {
+                        $rData = $this->fetchViaDirectHttp($rAsin, $this->buildUsAmazonUrl($rAsin, null, $config), $config);
+                        if ($rData) {
+                            $asinDataMap[$rAsin] = $rData;
+                        }
+                    } catch (Exception $e) {
+                        Log::warning("Direct HTTP remaining variant sync failed for {$rAsin}: " . $e->getMessage());
+                    }
+                }
+            } else {
+                $amazonSettings = SiteSetting::where('group', 'amazon')->pluck('value', 'key')->toArray();
+                $apiKey = $amazonSettings['amazon_brightdata_api_key'] ?? config('amazon.brightdata_api_key', '');
+                $zone = $amazonSettings['amazon_brightdata_zone'] ?? config('amazon.brightdata_zone', '');
+
+                if (empty($apiKey) || empty($zone)) {
+                    throw new Exception('BrightData API key or zone is not configured in Amazon Scraper settings.');
+                }
+
+                foreach (array_chunk($remainingAsins, 5) as $poolChunk) {
+                    $apiCalls += count($poolChunk);
+                    $responses = Http::pool(function (\Illuminate\Http\Client\Pool $pool) use ($poolChunk, $apiKey, $zone, $config) {
+                        foreach ($poolChunk as $rAsin) {
+                            $targetUrl = $this->buildUsAmazonUrl($rAsin, null, $config);
+                            $pool->as($rAsin)
+                                ->withHeaders([
+                                    'Authorization' => 'Bearer ' . $apiKey,
+                                    'Content-Type' => 'application/json',
+                                ])
+                                ->timeout(25)
+                                ->post('https://api.brightdata.com/request', [
+                                    'zone' => $zone,
+                                    'url' => $targetUrl,
+                                    'country' => 'us',
+                                    'format' => 'raw',
+                                ]);
+                        }
+                    });
+
+                    foreach ($poolChunk as $rAsin) {
+                        $resp = $responses[$rAsin] ?? null;
+                        if (!$resp || $resp instanceof \Throwable) {
+                            continue;
+                        }
+                        if ($resp->status() === 404) {
+                            $asinDataMap[$rAsin] = ['price' => 0.0, 'available' => false, 'stock' => 0];
+                            continue;
+                        }
+                        $html = $resp->body();
+                        if (!$resp->successful() || empty($html)) {
+                            continue;
+                        }
+                        if (str_contains($html, 'Page Not Found') || str_contains($html, 'Looking for something?')) {
+                            $asinDataMap[$rAsin] = ['price' => 0.0, 'available' => false, 'stock' => 0];
+                            continue;
+                        }
+                        try {
+                            $asinDataMap[$rAsin] = $this->parseLightweightHtml($html, (int) $config['default_stock']);
+                        } catch (Exception $e) {
+                            Log::warning("Remaining variant parse skipped for {$rAsin}: " . $e->getMessage());
+                        }
+                    }
+                }
+            }
+
+            if ($apiCalls > 0) {
+                $this->recordApiRequests($apiCalls);
+            }
+
+            $updateRes = $this->applyVariantPriceStockMap($product, $asinDataMap, $config, true);
+            Cache::put("{$tenant}_detail_view_sync_recent_{$product->id}", true, now()->addHours(self::DETAIL_VIEW_COOLDOWN_HOURS));
+
+            InventorySyncLog::create([
+                'product_id' => $product->id,
+                'product_name' => $product->name,
+                'supplier' => 'amazon',
+                'supplier_id' => (string) $product->amazon_asin,
+                'status' => 'success',
+                'changes_detected' => $updateRes['changes_detected'],
+                'old_stock' => $updateRes['old_stock'],
+                'new_stock' => $updateRes['new_stock'],
+                'old_price' => $updateRes['old_price'],
+                'new_price' => $updateRes['new_price'],
+                'details' => [
+                    'engine' => 'amazon_detail_view_remaining',
+                    'provider' => $provider,
+                    'trigger' => 'detail_view',
+                    'stage' => 'remaining',
+                    'requested_asins' => $remainingAsins,
+                    'variants' => $updateRes['variant_logs'],
+                ],
+            ]);
+
+            $syncedAsins = array_keys($asinDataMap);
+            $syncedVariantIds = $this->resolveSyncedVariantIds($product, $syncedAsins);
+
+            return [
+                'synced' => true,
+                'repaired' => false,
+                'supplier' => 'amazon',
+                'stage' => 'remaining',
+                'has_remaining' => false,
+                'synced_asins' => $syncedAsins,
+                'synced_variant_ids' => $syncedVariantIds,
+                'product_id' => $product->id,
+                'changes_detected' => $updateRes['changes_detected'],
+                'error' => null,
+            ];
+        } catch (Exception $e) {
+            $this->logSyncError($product, $e->getMessage(), $provider, [
+                'trigger' => 'detail_view',
+                'stage' => 'remaining',
+            ]);
+            return [
+                'synced' => false,
+                'repaired' => false,
+                'supplier' => 'amazon',
+                'stage' => 'remaining',
+                'has_remaining' => false,
+                'product_id' => $product->id,
+                'changes_detected' => false,
+                'error' => $e->getMessage(),
+            ];
+        } finally {
+            optional($lock)->release();
+        }
+    }
+
+    /**
+     * Resolve local variant IDs corresponding to the synced ASIN list.
+     */
+    protected function resolveSyncedVariantIds(Product $product, array $syncedAsins): array
+    {
+        $product->loadMissing('variants');
+        if (empty($syncedAsins) || $product->variants->isEmpty()) {
+            return [];
+        }
+
+        $syncedMap = array_flip(array_map(fn($a) => strtoupper(trim((string) $a)), $syncedAsins));
+        $parentAsin = strtoupper(trim((string) $product->amazon_asin));
+        $ids = [];
+
+        foreach ($product->variants as $v) {
+            $vAsin = strtoupper(trim((string) ($v->amazon_asin ?: $parentAsin)));
+            if (isset($syncedMap[$vAsin])) {
+                $ids[] = (int) $v->id;
+            }
+        }
+
+        return array_values(array_unique($ids));
+    }
+
+    /**
+     * On-demand fast sync for a single clicked Amazon variant if Stage 2 hasn't finished yet.
+     */
+    protected function syncSingleVariantOnDetailView(Product $product, array $config, int $variantId): array
+    {
+        $tenant = $this->tenantCachePrefix();
+        if (
+            Cache::has("{$tenant}_detail_view_sync_recent_{$product->id}")
+            || (!empty($product->amazon_synced_at) && Carbon::parse($product->amazon_synced_at)->gt(now()->subHours(self::DETAIL_VIEW_COOLDOWN_HOURS)))
+        ) {
+            return [
+                'synced' => false,
+                'fresh' => true,
+                'reason' => 'recently_synced',
+                'stage' => 'variant',
+                'has_remaining' => false,
+                'synced_variant_ids' => [$variantId],
+            ];
+        }
+
+        $variant = $product->variants()->find($variantId);
+        if (!$variant) {
+            return [
+                'synced' => false,
+                'reason' => 'variant_not_found',
+                'stage' => 'variant',
+                'has_remaining' => false,
+            ];
+        }
+
+        $parentAsin = strtoupper(trim((string) $product->amazon_asin));
+        $targetAsin = strtoupper(trim((string) ($variant->amazon_asin ?: $parentAsin)));
+
+        if (Cache::has("{$tenant}_detail_view_asin_recent_{$product->id}_{$targetAsin}")) {
+            return [
+                'synced' => false,
+                'fresh' => true,
+                'reason' => 'variant_recently_synced',
+                'stage' => 'variant',
+                'has_remaining' => false,
+                'synced_asins' => [$targetAsin],
+                'synced_variant_ids' => $this->resolveSyncedVariantIds($product, [$targetAsin]),
+            ];
+        }
+
+        $lock = Cache::lock("{$tenant}_amazon_detail_variant_{$product->id}_{$targetAsin}", 30);
+        if (!$lock->get()) {
+            return [
+                'synced' => false,
+                'reason' => 'variant_sync_in_progress',
+                'stage' => 'variant',
+                'has_remaining' => false,
+            ];
+        }
+
+        $provider = (string) ($config['sync_provider'] ?? 'brightdata_lightweight');
+
+        try {
+            $fetchRes = $this->fetchSingleAsinPriceStock($targetAsin, $product->amazon_url, $config);
+            if (($fetchRes['api_calls'] ?? 0) > 0) {
+                $this->recordApiRequests((int) $fetchRes['api_calls']);
+            }
+            $data = $fetchRes['data'] ?? null;
+            if (!$data) {
+                throw new Exception("Unable to fetch variant price/stock for ASIN {$targetAsin} via {$provider}.");
+            }
+
+            $asinDataMap = [
+                $targetAsin => [
+                    'price' => (float) ($data['price'] ?? 0),
+                    'stock' => (int) ($data['stock'] ?? 0),
+                    'available' => !empty($data['available']),
+                ],
+            ];
+
+            if (!empty($data['variants']) && is_array($data['variants'])) {
+                foreach ($data['variants'] as $vAsin => $vInfo) {
+                    $cleanAsin = strtoupper(trim((string) $vAsin));
+                    $vPrice = (float) ($vInfo['price'] ?? 0);
+                    if (strlen($cleanAsin) === 10 && $cleanAsin !== $targetAsin && $vPrice > 0) {
+                        $asinDataMap[$cleanAsin] = $vInfo;
+                    }
+                }
+            }
+
+            $updateRes = $this->applyVariantPriceStockMap($product, $asinDataMap, $config, false);
+            $syncedAsins = array_keys($asinDataMap);
+            $syncedVariantIds = $this->resolveSyncedVariantIds($product, $syncedAsins);
+
+            foreach ($syncedAsins as $sAsin) {
+                Cache::put("{$tenant}_detail_view_asin_recent_{$product->id}_{$sAsin}", true, now()->addMinutes(2));
+            }
+
+            InventorySyncLog::create([
+                'product_id' => $product->id,
+                'product_name' => $product->name,
+                'supplier' => 'amazon',
+                'supplier_id' => $targetAsin,
+                'status' => 'success',
+                'changes_detected' => $updateRes['changes_detected'],
+                'old_stock' => $updateRes['old_stock'],
+                'new_stock' => $updateRes['new_stock'],
+                'old_price' => $updateRes['old_price'],
+                'new_price' => $updateRes['new_price'],
+                'details' => [
+                    'engine' => 'amazon_detail_view_variant',
+                    'provider' => $provider,
+                    'trigger' => 'detail_view',
+                    'stage' => 'variant',
+                    'variant_id' => $variantId,
+                    'variants' => $updateRes['variant_logs'],
+                ],
+            ]);
+
+            return [
+                'synced' => true,
+                'repaired' => false,
+                'supplier' => 'amazon',
+                'stage' => 'variant',
+                'has_remaining' => false,
+                'synced_asins' => $syncedAsins,
+                'synced_variant_ids' => $syncedVariantIds,
+                'product_id' => $product->id,
+                'changes_detected' => $updateRes['changes_detected'],
+                'error' => null,
+            ];
+        } catch (Exception $e) {
+            $this->logSyncError($product, $e->getMessage(), $provider, [
+                'trigger' => 'detail_view',
+                'stage' => 'variant',
+                'variant_id' => $variantId,
+            ]);
+            return [
+                'synced' => false,
+                'repaired' => false,
+                'supplier' => 'amazon',
+                'stage' => 'variant',
+                'has_remaining' => false,
+                'product_id' => $product->id,
+                'changes_detected' => false,
+                'error' => $e->getMessage(),
+            ];
         } finally {
             optional($lock)->release();
         }

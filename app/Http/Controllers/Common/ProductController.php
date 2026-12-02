@@ -361,7 +361,7 @@ class ProductController extends Controller
      * Trigger supplier sync / auto-repair ONLY when an actual customer opens the single Product Details page.
      * Kept separate from GET show() so Next.js <Link> prefetching, SEO bots, and QuickView do not trigger syncs.
      */
-    public function syncOnDetailView($idOrSlug)
+    public function syncOnDetailView(Request $request, $idOrSlug)
     {
         $query = Product::with(['variants', 'images']);
 
@@ -371,8 +371,16 @@ class ProductController extends Controller
             $product = $query->where('slug', $idOrSlug)->firstOrFail();
         }
 
+        $rawStage = (string) $request->input('stage', 'full');
+        $stage = in_array($rawStage, ['full', 'primary', 'remaining', 'variant'], true) ? $rawStage : 'full';
+        $rawExclude = $request->input('exclude_asins');
+        $excludeAsins = is_array($rawExclude)
+            ? array_values(array_filter(array_map(fn($a) => strtoupper(trim((string) $a)), $rawExclude)))
+            : [];
+        $variantId = $request->filled('variant_id') ? (int) $request->input('variant_id') : null;
+
         try {
-            $syncResult = app(\App\Services\InventorySyncService::class)->syncProductOnDetailView($product);
+            $syncResult = app(\App\Services\InventorySyncService::class)->syncProductOnDetailView($product, $stage, $excludeAsins, $variantId);
             if (!empty($syncResult['synced'])) {
                 $product->refresh();
                 $product->load(['images', 'category', 'brand', 'variants', 'reviews.user']);
@@ -381,6 +389,10 @@ class ProductController extends Controller
                     'status' => 'success',
                     'synced' => true,
                     'repaired' => !empty($syncResult['repaired']),
+                    'stage' => $syncResult['stage'] ?? $stage,
+                    'has_remaining' => !empty($syncResult['has_remaining']),
+                    'synced_asins' => $syncResult['synced_asins'] ?? [],
+                    'synced_variant_ids' => $syncResult['synced_variant_ids'] ?? [],
                     'data' => $product,
                 ]);
             }
@@ -388,6 +400,10 @@ class ProductController extends Controller
             return response()->json([
                 'status' => 'success',
                 'synced' => false,
+                'stage' => $syncResult['stage'] ?? $stage,
+                'has_remaining' => false,
+                'synced_asins' => $syncResult['synced_asins'] ?? [],
+                'synced_variant_ids' => $syncResult['synced_variant_ids'] ?? [],
                 'reason' => $syncResult['reason'] ?? null,
             ]);
         } catch (\Throwable $e) {
@@ -395,6 +411,8 @@ class ProductController extends Controller
             return response()->json([
                 'status' => 'success',
                 'synced' => false,
+                'stage' => $stage,
+                'has_remaining' => false,
                 'reason' => 'sync_error',
             ]);
         }
