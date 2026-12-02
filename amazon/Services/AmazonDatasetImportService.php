@@ -1114,6 +1114,8 @@ class AmazonDatasetImportService
                 'status' => $status,
                 'rating' => $rating,
                 'review_count' => $reviewCount,
+                'imported_rating' => $rating,
+                'imported_review_count' => $reviewCount,
                 'weight' => $item['weight'] ?? null,
                 'weight_unit' => $item['weight_unit'] ?? 'kg',
                 'width' => $item['width'] ?? null,
@@ -1150,6 +1152,8 @@ class AmazonDatasetImportService
                         'brand_id' => $brandId ?: $existingProduct->brand_id,
                         'rating' => $rating,
                         'review_count' => $reviewCount,
+                        'imported_rating' => $rating,
+                        'imported_review_count' => $reviewCount,
                         'weight' => $productPayload['weight'] ?? $existingProduct->weight,
                         'weight_unit' => $productPayload['weight_unit'],
                         'width' => $productPayload['width'] ?? $existingProduct->width,
@@ -1166,6 +1170,8 @@ class AmazonDatasetImportService
                     $product = Product::create($productPayload);
                 }
             }
+
+            $product->recalculateRatingStats();
 
             if (!empty($item['images']) && is_array($item['images'])) {
                 $product->images()->delete();

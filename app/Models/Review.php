@@ -29,10 +29,8 @@ class Review extends Model
     public function syncProductRating()
     {
         if ($this->product) {
-            $this->product->update([
-                'rating' => $this->product->reviews()->avg('rating') ?: 0,
-                'review_count' => $this->product->reviews()->count()
-            ]);
+            $this->product->refresh();
+            $this->product->recalculateRatingStats();
         }
     }
 

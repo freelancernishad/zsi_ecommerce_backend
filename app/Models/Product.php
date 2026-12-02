@@ -48,6 +48,8 @@ class Product extends Model
         'charge_tax',
         'rating',
         'review_count',
+        'imported_rating',
+        'imported_review_count',
         'tags',
         'variant_options',
         'size_guide',
@@ -93,6 +95,37 @@ class Product extends Model
     public function reviews()
     {
         return $this->hasMany(Review::class);
+    }
+
+    /**
+     * Recalculate combined rating and review_count from imported baseline + local customer reviews.
+     */
+    public function recalculateRatingStats(): void
+    {
+        $importedCount = max(0, (int) ($this->imported_review_count ?? 0));
+        $importedRating = min(5.0, max(0.0, (float) ($this->imported_rating ?? 0.0)));
+
+        $localStats = $this->reviews()
+            ->selectRaw('COUNT(*) as cnt, COALESCE(SUM(rating), 0) as total_rating')
+            ->first();
+
+        $localCount = max(0, (int) ($localStats->cnt ?? 0));
+        $localSum = (float) ($localStats->total_rating ?? 0.0);
+
+        $totalCount = $importedCount + $localCount;
+        if ($totalCount > 0) {
+            $weightedSum = ($importedRating * $importedCount) + $localSum;
+            $combinedRating = min(5.0, max(0.0, round($weightedSum / $totalCount, 2)));
+        } elseif ($importedRating > 0) {
+            $combinedRating = round($importedRating, 2);
+        } else {
+            $combinedRating = 0.0;
+        }
+
+        $this->update([
+            'rating' => $combinedRating,
+            'review_count' => $totalCount,
+        ]);
     }
 
     public function orderItems()

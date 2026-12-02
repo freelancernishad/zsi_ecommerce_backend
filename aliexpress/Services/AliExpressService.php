@@ -492,6 +492,13 @@ class AliExpressService
             ? array_sum(array_column($variants, 'stock'))
             : (int)($baseInfo['total_available_stock'] ?? 0);
 
+        $rawRating = $baseInfo['avg_evaluation_rating'] ?? null;
+        $parsedRating = (is_numeric($rawRating) && (float) $rawRating > 0)
+            ? min(5.0, max(0.0, round((float) $rawRating, 2)))
+            : 0.0;
+        $rawReviewCount = $baseInfo['evaluation_count'] ?? $baseInfo['review_count'] ?? 0;
+        $parsedReviewCount = is_numeric($rawReviewCount) ? max(0, (int) $rawReviewCount) : 0;
+
         return [
             'productId' => $productId,
             'spu' => 'ALI-' . $productId,
@@ -506,7 +513,8 @@ class AliExpressService
             'currency' => $this->currency ?: 'USD',
             'stock' => max(0, $totalRealStock),
             'storeName' => 'AliExpress Verified Supplier',
-            'rating' => (float)($baseInfo['avg_evaluation_rating'] ?? 4.8),
+            'rating' => $parsedRating,
+            'review_count' => $parsedReviewCount,
             'variants' => $variants,
             'specifications' => [
                 'Category ID' => (string)($baseInfo['category_id'] ?? ''),

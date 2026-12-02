@@ -198,6 +198,13 @@ class AliExpressImportService
                     : $defaultStock;
             }
 
+            $importedRating = min(5.0, max(0.0, round((float) ($aliData['rating'] ?? 0.0), 2)));
+            $importedReviewCount = max(0, (int) ($aliData['review_count'] ?? 0));
+            if ($existingProduct && $importedRating <= 0 && $importedReviewCount <= 0) {
+                $importedRating = min(5.0, max(0.0, (float) ($existingProduct->imported_rating ?? 0.0)));
+                $importedReviewCount = max(0, (int) ($existingProduct->imported_review_count ?? 0));
+            }
+
             $productData = [
                 'name' => $productName,
                 'slug' => $slug,
@@ -212,6 +219,10 @@ class AliExpressImportService
                 'stock_quantity' => $productStock,
                 'category_id' => $finalCategoryId,
                 'status' => $status,
+                'rating' => $importedRating,
+                'review_count' => $importedReviewCount,
+                'imported_rating' => $importedRating,
+                'imported_review_count' => $importedReviewCount,
                 'import_source' => 'aliexpress',
                 'variant_options' => !empty($variantOptions) ? $variantOptions : null,
                 'aliexpress_product_id' => $productId,
@@ -227,6 +238,8 @@ class AliExpressImportService
             } else {
                 $product = Product::create($productData);
             }
+
+            $product->recalculateRatingStats();
 
             // Sync Product Images
             $mainImage = $aliData['mainImage'] ?? null;

@@ -247,6 +247,8 @@ class AmazonImportService
                 'status' => in_array($status, ['published', 'draft']) ? $status : 'published',
                 'rating' => $rating,
                 'review_count' => $reviewCount,
+                'imported_rating' => $rating,
+                'imported_review_count' => $reviewCount,
                 'weight' => $amazonData['weight'] ?? null,
                 'weight_unit' => $amazonData['weight_unit'] ?? 'kg',
                 'width' => $amazonData['width'] ?? null,
@@ -284,6 +286,8 @@ class AmazonImportService
                         'brand_id' => $brandId ?: $existingProduct->brand_id,
                         'rating' => $rating,
                         'review_count' => $reviewCount,
+                        'imported_rating' => $rating,
+                        'imported_review_count' => $reviewCount,
                         'weight' => $productPayload['weight'] ?? $existingProduct->weight,
                         'weight_unit' => $productPayload['weight_unit'],
                         'width' => $productPayload['width'] ?? $existingProduct->width,
@@ -300,6 +304,8 @@ class AmazonImportService
                     $product = Product::create($productPayload);
                 }
             }
+
+            $product->recalculateRatingStats();
 
             // Import Product Images (skip delete/recreate if identical)
             if (!empty($amazonData['images']) && is_array($amazonData['images'])) {
