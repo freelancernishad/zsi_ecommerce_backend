@@ -640,6 +640,9 @@ class ProductController extends Controller
                 }
 
                 $product->save();
+                if ($product->variants->isNotEmpty()) {
+                    $product->syncLowestVariantPrice();
+                }
                 $updatedCount++;
             }
         });

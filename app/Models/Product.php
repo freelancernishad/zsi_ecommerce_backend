@@ -128,6 +128,73 @@ class Product extends Model
         ]);
     }
 
+    /**
+     * Sync parent product price to the lowest in-stock variant effective price
+     * (falling back to the lowest variant effective price if all are out of stock),
+     * while preserving markup semantics and valid higher original_price.
+     */
+    public function syncLowestVariantPrice(): void
+    {
+        $variants = $this->variants()->get(['price', 'discount_price', 'available_quantity', 'stock']);
+        if ($variants->isEmpty()) {
+            return;
+        }
+
+        $minAnyPrice = null;
+        $minInStockPrice = null;
+
+        foreach ($variants as $variant) {
+            $discount = (float) ($variant->discount_price ?? 0);
+            $effectivePrice = $discount > 0 ? $discount : (float) ($variant->price ?? 0);
+            if ($effectivePrice <= 0) {
+                continue;
+            }
+
+            if ($minAnyPrice === null || $effectivePrice < $minAnyPrice) {
+                $minAnyPrice = $effectivePrice;
+            }
+
+            $inStock = ((int) ($variant->available_quantity ?? 0) > 0) || ((int) ($variant->stock ?? 0) > 0);
+            if ($inStock && ($minInStockPrice === null || $effectivePrice < $minInStockPrice)) {
+                $minInStockPrice = $effectivePrice;
+            }
+        }
+
+        $targetPrice = $minInStockPrice ?? $minAnyPrice;
+        if ($targetPrice === null || $targetPrice <= 0) {
+            return;
+        }
+
+        $targetPrice = round($targetPrice, 2);
+        $oldPrice = (float) ($this->price ?? 0);
+        if (abs($oldPrice - $targetPrice) <= 0.001) {
+            return;
+        }
+
+        $update = ['price' => $targetPrice];
+
+        $oldCost = (float) ($this->cost_per_item ?? 0);
+        $markupType = $this->sync_markup_type;
+        $markupValue = $this->sync_markup_value !== null ? (float) $this->sync_markup_value : null;
+
+        if ($oldCost > 0) {
+            if ($markupType === 'fixed' && $markupValue !== null && ($targetPrice - $markupValue) > 0) {
+                $update['cost_per_item'] = round($targetPrice - $markupValue, 2);
+            } elseif ($markupType === 'percentage' && $markupValue !== null && (1 + ($markupValue / 100)) > 0) {
+                $update['cost_per_item'] = round($targetPrice / (1 + ($markupValue / 100)), 2);
+            } elseif ($oldPrice > 0) {
+                $update['cost_per_item'] = round($targetPrice * ($oldCost / $oldPrice), 2);
+            }
+        }
+
+        $oldOriginal = (float) ($this->original_price ?? 0);
+        if ($oldOriginal > 0 && $oldOriginal < $targetPrice) {
+            $update['original_price'] = $targetPrice;
+        }
+
+        $this->update($update);
+    }
+
     public function orderItems()
     {
         return $this->hasMany(\App\Models\OrderItem::class);

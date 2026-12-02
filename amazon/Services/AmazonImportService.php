@@ -410,6 +410,8 @@ class AmazonImportService
                 }
             }
 
+            $product->syncLowestVariantPrice();
+
             return $product;
         });
     }

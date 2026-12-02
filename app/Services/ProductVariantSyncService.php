@@ -285,6 +285,7 @@ class ProductVariantSyncService
         $product->variant_options = $derivedOptions;
         $product->stock_quantity = $totalStock;
         $product->save();
+        $product->syncLowestVariantPrice();
 
         return [
             'variants_count' => count($normalizedForOptions),

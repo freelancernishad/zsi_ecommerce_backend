@@ -1075,20 +1075,23 @@ class AmazonSmartSyncService
                     }
 
                     $totalStock += $newVarStock;
-                    if ($newVarPrice > 0) {
-                        if ($minAnyPrice === null || $newVarPrice < $minAnyPrice) {
-                            $minAnyPrice = $newVarPrice;
+                    $effectiveVarPrice = ((float) ($variant->discount_price ?? 0) > 0)
+                        ? (float) $variant->discount_price
+                        : $newVarPrice;
+                    if ($effectiveVarPrice > 0) {
+                        if ($minAnyPrice === null || $effectiveVarPrice < $minAnyPrice) {
+                            $minAnyPrice = $effectiveVarPrice;
                         }
-                        if ($newVarStock > 0 && ($minInStockPrice === null || $newVarPrice < $minInStockPrice)) {
-                            $minInStockPrice = $newVarPrice;
+                        if ($newVarStock > 0 && ($minInStockPrice === null || $effectiveVarPrice < $minInStockPrice)) {
+                            $minInStockPrice = $effectiveVarPrice;
                         }
                     }
                 }
 
                 $newStock = $totalStock;
                 $targetParentPrice = $minInStockPrice ?? $minAnyPrice;
-                if ($targetParentPrice !== null && ($priceChanged || $oldPrice <= 0)) {
-                    $newPrice = $targetParentPrice;
+                if ($targetParentPrice !== null && ($priceChanged || $oldPrice <= 0 || abs($targetParentPrice - $oldPrice) > 0.001)) {
+                    $newPrice = round($targetParentPrice, 2);
                     if (abs($newPrice - $oldPrice) > 0.001) {
                         $priceChanged = true;
                     }
@@ -1132,6 +1135,9 @@ class AmazonSmartSyncService
 
             $product->stock_quantity = $newStock;
             $product->price = $newPrice;
+            if ($product->original_price !== null && (float) $product->original_price > 0 && (float) $product->original_price < $newPrice) {
+                $product->original_price = $newPrice;
+            }
             if ($suppCost > 0) {
                 $product->cost_per_item = $suppCost;
             }
@@ -3176,6 +3182,9 @@ class AmazonSmartSyncService
                 || (is_array($variantOptions) && count($variantOptions) > 1);
             $isSinglePageTwisterProvider = in_array($provider, ['brightdata_lightweight', 'direct_http'], true);
 
+            $minInStockPrice = null;
+            $minAnyPrice = null;
+
             if ($hasVariants) {
                 foreach ($product->variants as $variant) {
                     $vAsin = strtoupper(trim((string) ($variant->amazon_asin ?: $product->amazon_asin)));
@@ -3229,6 +3238,18 @@ class AmazonSmartSyncService
                     $variant->price = $newVarPrice;
                     $variant->save();
 
+                    $effectiveVarPrice = ((float) ($variant->discount_price ?? 0) > 0)
+                        ? (float) $variant->discount_price
+                        : $newVarPrice;
+                    if ($effectiveVarPrice > 0) {
+                        if ($minAnyPrice === null || $effectiveVarPrice < $minAnyPrice) {
+                            $minAnyPrice = $effectiveVarPrice;
+                        }
+                        if ($newVarStock > 0 && ($minInStockPrice === null || $effectiveVarPrice < $minInStockPrice)) {
+                            $minInStockPrice = $effectiveVarPrice;
+                        }
+                    }
+
                     $variantTotalStock += $newVarStock;
                     $variantLogs[] = [
                         'variant_id' => $variant->id,
@@ -3245,6 +3266,14 @@ class AmazonSmartSyncService
                 if ($config['sync_variant_stock']) {
                     $newStock = $variantTotalStock;
                 }
+
+                $targetParentPrice = $minInStockPrice ?? $minAnyPrice;
+                if ($targetParentPrice !== null && abs($targetParentPrice - $newPrice) > 0.001) {
+                    $newPrice = round($targetParentPrice, 2);
+                    if (abs($newPrice - $oldPrice) > 0.001) {
+                        $priceChanged = true;
+                    }
+                }
             }
 
             $stockChanged = ($newStock !== $oldStock);
@@ -3259,6 +3288,9 @@ class AmazonSmartSyncService
 
             $product->stock_quantity = $newStock;
             $product->price = $newPrice;
+            if ($product->original_price !== null && (float) $product->original_price > 0 && (float) $product->original_price < $newPrice) {
+                $product->original_price = $newPrice;
+            }
             if ($suppCost > 0) {
                 $product->cost_per_item = $suppCost;
             }

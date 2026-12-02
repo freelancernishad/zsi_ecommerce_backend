@@ -889,8 +889,8 @@ class InventorySyncService
                 }
 
                 $targetParentPrice = $minInStockVariantPrice ?? $minVariantPrice;
-                if ($targetParentPrice !== null && ($priceChanged || $oldProductPrice <= 0)) {
-                    $newProductPrice = $targetParentPrice;
+                if ($targetParentPrice !== null && ($priceChanged || $oldProductPrice <= 0 || abs($targetParentPrice - $oldProductPrice) > 0.001)) {
+                    $newProductPrice = round($targetParentPrice, 2);
                     if (abs($newProductPrice - $oldProductPrice) > 0.001) {
                         $priceChanged = true;
                     }

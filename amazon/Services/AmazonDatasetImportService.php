@@ -1232,6 +1232,8 @@ class AmazonDatasetImportService
                 }
             }
 
+            $product->syncLowestVariantPrice();
+
             return $product;
         });
     }

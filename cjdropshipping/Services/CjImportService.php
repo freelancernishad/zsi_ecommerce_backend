@@ -294,6 +294,8 @@ class CjImportService
                 }
             }
 
+            $product->syncLowestVariantPrice();
+
             return $product;
         });
     }

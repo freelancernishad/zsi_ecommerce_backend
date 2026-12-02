@@ -308,6 +308,8 @@ class AliExpressImportService
                 }
             }
 
+            $product->syncLowestVariantPrice();
+
             return $product->fresh(['images', 'variants']);
         });
     }
