@@ -650,7 +650,7 @@ class InventorySyncService
     }
 
     /**
-     * Resolve target retail price respecting per-product markup, existing margin ratio, or supplier default margin.
+     * Resolve target retail price respecting per-product markup or preserved import-time margin.
      */
     protected function resolveTargetRetailPrice(Product $product, float $suppCost, float $oldPrice, string $channel, array $config): float
     {
@@ -667,33 +667,27 @@ class InventorySyncService
 
         $baseCost = (float) ($product->cost_per_item ?? 0);
         $basePrice = (float) ($product->price ?? 0);
-        if ($baseCost > 0 && $basePrice > $baseCost) {
+        if ($baseCost > 0 && $basePrice > 0) {
             $diff = round($basePrice - $baseCost, 2);
+            if (abs($diff) < 0.005) {
+                return max(0.01, round($suppCost, 2));
+            }
+
             $pct = round(($diff / $baseCost) * 100, 2);
 
             $isCleanFixed = abs($diff * 2 - round($diff * 2)) < 0.001; // e.g. $5.00, $10.00, $12.50
             $isCleanPct = abs($pct * 2 - round($pct * 2)) < 0.01;      // e.g. 15%, 20%, 25.5%
 
             if ($isCleanFixed && !$isCleanPct) {
-                return round($suppCost + $diff, 2);
+                return max(0.01, round($suppCost + $diff, 2));
             }
 
             $marginRatio = ($basePrice - $baseCost) / $baseCost;
-            return round($suppCost * (1 + $marginRatio), 2);
+            return max(0.01, round($suppCost * (1 + $marginRatio), 2));
         }
 
-        $supplierDefaultKey = match ($channel) {
-            'cjdropshipping' => 'cj_default_profit_margin',
-            'aliexpress' => 'aliexpress_default_profit_margin',
-            'amazon' => 'amazon_default_profit_margin',
-            default => null,
-        };
-        $supplierMargin = $supplierDefaultKey ? SiteSetting::getValue($supplierDefaultKey, null) : null;
-        $markupPercent = is_numeric($supplierMargin)
-            ? (float) $supplierMargin
-            : (float) ($config['default_markup_percent'] ?? 20.0);
-
-        return round($suppCost * (1 + ($markupPercent / 100)), 2);
+        // Never inject a default 20% markup during sync when markup/cost metadata is missing.
+        return max(0.01, round($suppCost, 2));
     }
 
     /**

@@ -887,7 +887,7 @@ class AmazonSmartSyncService
     {
         $oldStock = (int) ($product->stock_quantity ?? 0);
         $oldPrice = (float) ($product->price ?? 0);
-        $inferred = $this->inferExistingMarkup($product, (float) $config['default_markup_percent']);
+        $inferred = $this->inferExistingMarkup($product);
         $markupType = $inferred['type'] === 'fixed' ? 'fixed' : 'percentage';
         $pct = $markupType === 'percentage' ? (float) $inferred['value'] : 0.0;
         $fixed = $markupType === 'fixed' ? (float) $inferred['value'] : 0.0;
@@ -2325,8 +2325,12 @@ class AmazonSmartSyncService
         $price = (float) ($product->price ?? 0);
         $cost = (float) ($product->cost_per_item ?? 0);
 
-        if ($cost > 0 && $price > $cost) {
+        if ($cost > 0 && $price > 0) {
             $diff = round($price - $cost, 2);
+            if (abs($diff) < 0.005) {
+                return ['type' => 'percentage', 'value' => 0.0, 'inferred' => true];
+            }
+
             $pct = round(($diff / $cost) * 100, 2);
 
             $isCleanFixed = abs($diff * 2 - round($diff * 2)) < 0.001; // e.g. $5.00, $10.00, $12.50
@@ -2338,12 +2342,12 @@ class AmazonSmartSyncService
             return ['type' => 'percentage', 'value' => $pct, 'inferred' => true];
         }
 
-        $defaultPct = $fallbackPercent ?? (float) ($this->getConfig()['default_markup_percent'] ?? 20.0);
-        return ['type' => 'percentage', 'value' => round($defaultPct, 2), 'inferred' => true];
+        // Never invent a default 20% markup during sync when markup/cost metadata is missing.
+        return ['type' => 'percentage', 'value' => 0.0, 'inferred' => true];
     }
 
     /**
-     * Calculate target retail price respecting per-product markup fields, preserved margin, or cost-only mode.
+     * Calculate target retail price respecting per-product markup or preserved import-time margin.
      */
     protected function calculateTargetRetailPrice(Product $product, float $suppCost, float $oldPrice, array $config): float
     {
@@ -2356,17 +2360,11 @@ class AmazonSmartSyncService
             return $oldPrice;
         }
 
-        if ($mode === 'product_field_or_preserve') {
-            $resolved = $this->inferExistingMarkup($product, (float) ($config['default_markup_percent'] ?? 20.0));
-            if ($resolved['type'] === 'fixed') {
-                return round($suppCost + $resolved['value'], 2);
-            }
-            return round($suppCost * (1 + ($resolved['value'] / 100)), 2);
+        $resolved = $this->inferExistingMarkup($product);
+        if ($resolved['type'] === 'fixed') {
+            return max(0.01, round($suppCost + $resolved['value'], 2));
         }
-
-        // Global markup fallback
-        $markup = (float) ($config['default_markup_percent'] ?? 20.0);
-        return round($suppCost * (1 + ($markup / 100)), 2);
+        return max(0.01, round($suppCost * (1 + ($resolved['value'] / 100)), 2));
     }
 
     /**

@@ -91,18 +91,40 @@ class CjImportService
         $existing = Product::where('cj_product_id', $cjProductId)->first();
 
         if ($profitMarginPercent !== null) {
-            $resolvedMargin = (float) $profitMarginPercent;
-        } elseif ($existing && $existing->sync_markup_type === 'percentage' && $existing->sync_markup_value !== null) {
-            $resolvedMargin = (float) $existing->sync_markup_value;
-        } elseif ($existing && (float) ($existing->cost_per_item ?? 0) > 0 && (float) $existing->price > (float) $existing->cost_per_item) {
-            $resolvedMargin = round((((float) $existing->price - (float) $existing->cost_per_item) / (float) $existing->cost_per_item) * 100, 2);
+            $resolvedMarkupType = 'percentage';
+            $resolvedMarkupValue = round((float) $profitMarginPercent, 2);
+        } elseif ($existing && !empty($existing->sync_markup_type) && $existing->sync_markup_value !== null) {
+            $resolvedMarkupType = (string) $existing->sync_markup_type;
+            $resolvedMarkupValue = round((float) $existing->sync_markup_value, 2);
+        } elseif ($existing && (float) ($existing->cost_per_item ?? 0) > 0 && (float) ($existing->price ?? 0) > 0) {
+            $baseCost = (float) $existing->cost_per_item;
+            $basePrice = (float) $existing->price;
+            $diff = round($basePrice - $baseCost, 2);
+            if (abs($diff) < 0.005) {
+                $resolvedMarkupType = 'percentage';
+                $resolvedMarkupValue = 0.0;
+            } else {
+                $pct = round(($diff / $baseCost) * 100, 2);
+                $isCleanFixed = abs($diff * 2 - round($diff * 2)) < 0.001;
+                $isCleanPct = abs($pct * 2 - round($pct * 2)) < 0.01;
+                if ($isCleanFixed && !$isCleanPct) {
+                    $resolvedMarkupType = 'fixed';
+                    $resolvedMarkupValue = $diff;
+                } else {
+                    $resolvedMarkupType = 'percentage';
+                    $resolvedMarkupValue = $pct;
+                }
+            }
         } else {
-            $resolvedMargin = 0.0;
+            $resolvedMarkupType = 'percentage';
+            $resolvedMarkupValue = 0.0;
         }
 
-        return DB::transaction(function () use ($cjData, $resolvedMargin, $categoryId, $existing) {
+        return DB::transaction(function () use ($cjData, $resolvedMarkupType, $resolvedMarkupValue, $categoryId, $existing) {
             $costPrice = $this->parsePrice($cjData['sellPrice'] ?? 0);
-            $salePrice = round($costPrice * (1 + ($resolvedMargin / 100)), 2);
+            $salePrice = ($resolvedMarkupType === 'fixed')
+                ? round(max(0, $costPrice + $resolvedMarkupValue), 2)
+                : round(max(0, $costPrice * (1 + ($resolvedMarkupValue / 100))), 2);
 
             $pid = $cjData['pid'] ?? '';
             $productName = $cjData['productNameEn'] ?? $cjData['productName'] ?? ('cj-product-' . $pid);
@@ -149,6 +171,8 @@ class CjImportService
                 'price' => $salePrice,
                 'original_price' => $salePrice,
                 'cost_per_item' => $costPrice,
+                'sync_markup_type' => $resolvedMarkupType,
+                'sync_markup_value' => $resolvedMarkupValue,
                 'sku' => $cjData['productSku'] ?? ('CJ-' . $cjData['pid']),
                 'stock_quantity' => $totalStock,
                 'category_id' => $targetCategoryId,
@@ -178,6 +202,8 @@ class CjImportService
                         'price' => $salePrice,
                         'original_price' => $salePrice,
                         'cost_per_item' => $costPrice,
+                        'sync_markup_type' => $resolvedMarkupType,
+                        'sync_markup_value' => $resolvedMarkupValue,
                         'short_description' => $shortDesc,
                         'variant_options' => $variantOptions,
                         'stock_quantity' => $totalStock,
@@ -228,7 +254,9 @@ class CjImportService
 
                 foreach ($cjData['variants'] as $v) {
                     $variantCost = $this->parsePrice($v['variantSellPrice'] ?? 0);
-                    $variantPrice = round($variantCost * (1 + ($resolvedMargin / 100)), 2);
+                    $variantPrice = ($resolvedMarkupType === 'fixed')
+                        ? round(max(0, $variantCost + $resolvedMarkupValue), 2)
+                        : round(max(0, $variantCost * (1 + ($resolvedMarkupValue / 100))), 2);
 
                     $vStock = 0;
                     foreach (['stock', 'variantStandardQuantity', 'storageNum', 'inventoryNum'] as $stockKey) {

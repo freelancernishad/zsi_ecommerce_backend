@@ -109,17 +109,39 @@ class AliExpressImportService
             $existingProduct = Product::where('aliexpress_product_id', $productId)->first();
 
             if ($profitMarginPercent !== null) {
-                $resolvedMargin = (float) $profitMarginPercent;
-            } elseif ($existingProduct && $existingProduct->sync_markup_type === 'percentage' && $existingProduct->sync_markup_value !== null) {
-                $resolvedMargin = (float) $existingProduct->sync_markup_value;
-            } elseif ($existingProduct && (float) ($existingProduct->cost_per_item ?? 0) > 0 && (float) $existingProduct->price > (float) $existingProduct->cost_per_item) {
-                $resolvedMargin = round((((float) $existingProduct->price - (float) $existingProduct->cost_per_item) / (float) $existingProduct->cost_per_item) * 100, 2);
+                $resolvedMarkupType = 'percentage';
+                $resolvedMarkupValue = round((float) $profitMarginPercent, 2);
+            } elseif ($existingProduct && !empty($existingProduct->sync_markup_type) && $existingProduct->sync_markup_value !== null) {
+                $resolvedMarkupType = (string) $existingProduct->sync_markup_type;
+                $resolvedMarkupValue = round((float) $existingProduct->sync_markup_value, 2);
+            } elseif ($existingProduct && (float) ($existingProduct->cost_per_item ?? 0) > 0 && (float) ($existingProduct->price ?? 0) > 0) {
+                $baseCost = (float) $existingProduct->cost_per_item;
+                $basePrice = (float) $existingProduct->price;
+                $diff = round($basePrice - $baseCost, 2);
+                if (abs($diff) < 0.005) {
+                    $resolvedMarkupType = 'percentage';
+                    $resolvedMarkupValue = 0.0;
+                } else {
+                    $pct = round(($diff / $baseCost) * 100, 2);
+                    $isCleanFixed = abs($diff * 2 - round($diff * 2)) < 0.001;
+                    $isCleanPct = abs($pct * 2 - round($pct * 2)) < 0.01;
+                    if ($isCleanFixed && !$isCleanPct) {
+                        $resolvedMarkupType = 'fixed';
+                        $resolvedMarkupValue = $diff;
+                    } else {
+                        $resolvedMarkupType = 'percentage';
+                        $resolvedMarkupValue = $pct;
+                    }
+                }
             } else {
-                $resolvedMargin = 0.0;
+                $resolvedMarkupType = 'percentage';
+                $resolvedMarkupValue = 0.0;
             }
 
             $costPrice = (float)($aliData['costPrice'] ?? 0);
-            $retailPrice = round($costPrice * (1 + ($resolvedMargin / 100)), 2);
+            $retailPrice = ($resolvedMarkupType === 'fixed')
+                ? round(max(0, $costPrice + $resolvedMarkupValue), 2)
+                : round(max(0, $costPrice * (1 + ($resolvedMarkupValue / 100))), 2);
 
             $productName = $aliData['title'] ?? ('AliExpress Product ' . $productId);
 
@@ -183,6 +205,8 @@ class AliExpressImportService
                 'description' => $aliData['description'] ?? '',
                 'short_description' => Str::limit(strip_tags($aliData['description'] ?? ''), 250),
                 'cost_per_item' => $costPrice,
+                'sync_markup_type' => $resolvedMarkupType,
+                'sync_markup_value' => $resolvedMarkupValue,
                 'price' => $retailPrice,
                 'original_price' => $retailPrice,
                 'stock_quantity' => $productStock,
@@ -237,7 +261,9 @@ class AliExpressImportService
                 foreach ($rawVariants as $index => $v) {
                     $rawVCost = $v['cost_price'] ?? null;
                     $vCostPrice = (is_numeric($rawVCost) && (float)$rawVCost > 0) ? (float)$rawVCost : $costPrice;
-                    $vRetailPrice = round($vCostPrice * (1 + ($resolvedMargin / 100)), 2);
+                    $vRetailPrice = ($resolvedMarkupType === 'fixed')
+                        ? round(max(0, $vCostPrice + $resolvedMarkupValue), 2)
+                        : round(max(0, $vCostPrice * (1 + ($resolvedMarkupValue / 100))), 2);
                     $attrs = is_array($v['attributes'] ?? null) ? $v['attributes'] : [];
 
                     $vStock = isset($v['stock']) ? max(0, (int)$v['stock']) : $defaultStock;
