@@ -317,13 +317,15 @@ class StripeWebhookService
                         Log::error("Failed to clear backend cart in webhook: " . $e->getMessage());
                     }
 
-                    $user = \App\Models\User::find($userId);
-                    if ($user) {
-                        try {
-                            app(StripeService::class)->syncPaymentMethod($user, $paymentMethodId);
-                            Log::info("Synced payment method {$paymentMethodId} for user {$user->id} via payment_intent.succeeded webhook.");
-                        } catch (\Exception $e) {
-                            Log::error("Failed to sync payment method in webhook: " . $e->getMessage());
+                    if (!empty($paymentIntent->setup_future_usage)) {
+                        $user = \App\Models\User::find($userId);
+                        if ($user) {
+                            try {
+                                app(StripeService::class)->syncPaymentMethod($user, $paymentMethodId, true);
+                                Log::info("Synced payment method {$paymentMethodId} for user {$user->id} via payment_intent.succeeded webhook.");
+                            } catch (\Exception $e) {
+                                Log::error("Failed to sync payment method in webhook: " . $e->getMessage());
+                            }
                         }
                     }
                 }
@@ -496,7 +498,7 @@ class StripeWebhookService
 
         if ($user) {
             $stripeService = app(StripeService::class);
-            $stripeService->syncPaymentMethod($user, $paymentMethodId);
+            $stripeService->syncPaymentMethod($user, $paymentMethodId, true);
             
             Log::info("Synced payment method {$paymentMethodId} for user {$user->id} via webhook.");
             

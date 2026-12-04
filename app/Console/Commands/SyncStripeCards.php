@@ -76,10 +76,11 @@ class SyncStripeCards extends Command
 
             try {
                 $cards = $stripeService->listCards($user);
-                foreach ($cards->data as $card) {
-                    $stripeService->syncPaymentMethod($user, $card);
+                foreach ($stripeService->deduplicateStripeCards($cards->data ?? []) as $card) {
+                    $stripeService->syncPaymentMethod($user, $card, false);
                     $count++;
                 }
+                $stripeService->deduplicateUserPaymentMethods($user->id);
             } catch (\Exception $e) {
                 $this->error("Failed to sync for user {$user->id}: " . $e->getMessage());
             }

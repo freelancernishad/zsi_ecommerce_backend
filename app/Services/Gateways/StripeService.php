@@ -12,6 +12,9 @@ use App\Models\User;
 use App\Models\UserPaymentMethod;
 use App\Services\TenantDatabaseManager;
 use Exception;
+use Illuminate\Database\QueryException;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Log;
 
 class StripeService
 {
@@ -409,6 +412,42 @@ class StripeService
     }
 
     /**
+     * Deduplicate a list of Stripe PaymentMethod objects by card fingerprint (or card attributes).
+     *
+     * @return array<int, mixed>
+     */
+    public function deduplicateStripeCards(iterable $paymentMethods): array
+    {
+        $unique = [];
+        $seenKeys = [];
+
+        foreach ($paymentMethods as $pm) {
+            if (empty($pm->id) || ($pm->type ?? null) !== 'card' || empty($pm->card)) {
+                continue;
+            }
+
+            $key = !empty($pm->card->fingerprint)
+                ? 'fp:' . $pm->card->fingerprint
+                : sprintf(
+                    'card:%s|%s|%s|%s',
+                    strtolower((string) $pm->card->brand),
+                    (string) $pm->card->last4,
+                    (string) $pm->card->exp_month,
+                    (string) $pm->card->exp_year
+                );
+
+            if (isset($seenKeys[$key])) {
+                continue;
+            }
+
+            $seenKeys[$key] = true;
+            $unique[] = $pm;
+        }
+
+        return $unique;
+    }
+
+    /**
      * Delete a saved card.
      */
     public function deleteCard(string $paymentMethodId)
@@ -480,9 +519,113 @@ class StripeService
     }
 
     /**
-     * Sync a Stripe payment method to the local database.
+     * Deduplicate existing local payment methods for a user inside a transaction lock.
      */
-    public function syncPaymentMethod(User $user, $paymentMethod)
+    public function deduplicateUserPaymentMethods(int $userId): int
+    {
+        return DB::transaction(function () use ($userId) {
+            User::where('id', $userId)->lockForUpdate()->first();
+            return $this->deduplicateUserPaymentMethodsLocked($userId);
+        });
+    }
+
+    /**
+     * Deduplicate existing local payment methods for a user (caller must hold user row lock).
+     */
+    protected function deduplicateUserPaymentMethodsLocked(int $userId): int
+    {
+        $rows = UserPaymentMethod::where('user_id', $userId)
+            ->orderBy('id', 'asc')
+            ->get();
+
+        if ($rows->count() <= 1) {
+            return 0;
+        }
+
+        $deletedCount = 0;
+
+        // 1. Deduplicate rows sharing the same non-empty stripe_payment_method_id
+        $byStripeId = $rows
+            ->filter(fn ($row) => !empty($row->stripe_payment_method_id))
+            ->groupBy('stripe_payment_method_id');
+
+        foreach ($byStripeId as $group) {
+            if ($group->count() <= 1) {
+                continue;
+            }
+
+            $kept = $group->first();
+            $anyDefault = $group->contains(fn ($r) => (bool) $r->is_default);
+            if ($anyDefault && !(bool) $kept->is_default) {
+                $kept->update(['is_default' => true]);
+            }
+
+            $deleteIds = $group->skip(1)->pluck('id')->all();
+            if (!empty($deleteIds)) {
+                $deletedCount += UserPaymentMethod::whereIn('id', $deleteIds)->delete();
+            }
+        }
+
+        // 2. Deduplicate remaining rows sharing the same card signature (brand/type + last4 + expiry)
+        $remaining = UserPaymentMethod::where('user_id', $userId)
+            ->orderBy('id', 'asc')
+            ->get();
+
+        $bySignature = $remaining->groupBy(function ($row) {
+            $brandOrType = strtolower(trim((string) ($row->brand ?: $row->type)));
+            $last4 = trim((string) $row->last4);
+            $expiry = trim((string) $row->expiry_date);
+            return "{$brandOrType}|{$last4}|{$expiry}";
+        });
+
+        foreach ($bySignature as $group) {
+            if ($group->count() <= 1) {
+                continue;
+            }
+
+            $sorted = $group->sort(function ($a, $b) {
+                $aHasPm = !empty($a->stripe_payment_method_id) ? 1 : 0;
+                $bHasPm = !empty($b->stripe_payment_method_id) ? 1 : 0;
+                if ($aHasPm !== $bHasPm) {
+                    return $bHasPm <=> $aHasPm; // Prefer rows with a Stripe PM ID
+                }
+                return $b->id <=> $a->id; // Prefer the newest Stripe PM ID
+            })->values();
+
+            $kept = $sorted->first();
+            $anyDefault = $sorted->contains(fn ($r) => (bool) $r->is_default);
+            if ($anyDefault && !(bool) $kept->is_default) {
+                $kept->update(['is_default' => true]);
+            }
+
+            $deleteIds = $sorted->skip(1)->pluck('id')->all();
+            if (!empty($deleteIds)) {
+                $deletedCount += UserPaymentMethod::whereIn('id', $deleteIds)->delete();
+            }
+        }
+
+        // 3. Normalize multiple is_default = 1 rows for the same user
+        $defaultRows = UserPaymentMethod::where('user_id', $userId)
+            ->where('is_default', true)
+            ->orderByDesc('updated_at')
+            ->orderByDesc('created_at')
+            ->orderBy('id', 'asc')
+            ->get();
+
+        if ($defaultRows->count() > 1) {
+            $resetIds = $defaultRows->skip(1)->pluck('id')->all();
+            if (!empty($resetIds)) {
+                UserPaymentMethod::whereIn('id', $resetIds)->update(['is_default' => false]);
+            }
+        }
+
+        return $deletedCount;
+    }
+
+    /**
+     * Sync a Stripe payment method to the local database atomically and without duplicates.
+     */
+    public function syncPaymentMethod(User $user, $paymentMethod, bool $replaceExistingCard = false)
     {
         if (is_string($paymentMethod)) {
             $paymentMethod = PaymentMethod::retrieve($paymentMethod);
@@ -492,49 +635,141 @@ class StripeService
             return null;
         }
 
-        $expiryDate = str_pad($paymentMethod->card->exp_month, 2, '0', STR_PAD_LEFT) . '/' . substr($paymentMethod->card->exp_year, -2);
-
-        // Check if this card already exists locally by Stripe ID
-        $localMethod = UserPaymentMethod::where('user_id', $user->id)
-            ->where('stripe_payment_method_id', $paymentMethod->id)
-            ->first();
-
-        // If not found by ID, try matching by last4/expiry to link existing records
-        if (!$localMethod) {
-            $localMethod = UserPaymentMethod::where('user_id', $user->id)
-                ->where('last4', $paymentMethod->card->last4)
-                ->where('expiry_date', $expiryDate)
-                ->whereNull('stripe_payment_method_id')
-                ->first();
-        }
-
-        $brand = strtolower($paymentMethod->card->brand);
+        $pmId = $paymentMethod->id;
+        $rawBrand = (string) $paymentMethod->card->brand;
+        $brand = strtolower($rawBrand);
+        $last4 = (string) $paymentMethod->card->last4;
+        $expiryDate = str_pad((string) $paymentMethod->card->exp_month, 2, '0', STR_PAD_LEFT) . '/' . substr((string) $paymentMethod->card->exp_year, -2);
+        $billingName = $paymentMethod->billing_details->name ?? null;
         $icon = "images/card-brands/{$brand}.svg";
 
-        if (!$localMethod) {
-            // Create new record
-            $hasOtherMethods = UserPaymentMethod::where('user_id', $user->id)->exists();
+        $supersededPmId = null;
 
-            $localMethod = UserPaymentMethod::create([
-                'user_id' => $user->id,
-                'stripe_payment_method_id' => $paymentMethod->id,
-                'type' => $paymentMethod->card->brand,
-                'brand' => $paymentMethod->card->brand,
-                'last4' => $paymentMethod->card->last4,
-                'expiry_date' => $expiryDate,
-                'cardholder_name' => $paymentMethod->billing_details->name ?? 'Member',
-                'is_default' => !$hasOtherMethods,
-                'brand_icon' => $icon,
-            ]);
-        } else {
-            // Update existing record with the new Stripe ID and normalized data
-            $localMethod->update([
-                'stripe_payment_method_id' => $paymentMethod->id,
-                'type' => $paymentMethod->card->brand,
-                'brand' => $paymentMethod->card->brand,
-                'cardholder_name' => $paymentMethod->billing_details->name ?? $localMethod->cardholder_name,
-                'brand_icon' => $icon,
-            ]);
+        $localMethod = DB::transaction(function () use (
+            $user,
+            $pmId,
+            $rawBrand,
+            $brand,
+            $last4,
+            $expiryDate,
+            $billingName,
+            $icon,
+            $replaceExistingCard,
+            &$supersededPmId
+        ) {
+            // Serialize per-user payment method syncs to prevent concurrent webhook/API race duplicates
+            User::where('id', $user->id)->lockForUpdate()->first();
+
+            // Self-heal any pre-existing duplicates for this user before matching
+            $this->deduplicateUserPaymentMethodsLocked($user->id);
+
+            // 1. Exact match by Stripe PaymentMethod ID
+            $localMethod = UserPaymentMethod::where('user_id', $user->id)
+                ->where('stripe_payment_method_id', $pmId)
+                ->first();
+
+            // 2. Match same physical card by brand/type, last4, and expiry_date
+            if (!$localMethod) {
+                $localMethod = UserPaymentMethod::where('user_id', $user->id)
+                    ->where('last4', $last4)
+                    ->where('expiry_date', $expiryDate)
+                    ->where(function ($q) use ($brand) {
+                        $q->whereRaw('LOWER(brand) = ?', [$brand])
+                            ->orWhereRaw('LOWER(type) = ?', [$brand]);
+                    })
+                    ->orderByRaw('CASE WHEN stripe_payment_method_id IS NULL THEN 0 ELSE 1 END ASC')
+                    ->orderBy('id', 'asc')
+                    ->first();
+            }
+
+            if ($localMethod) {
+                if (!empty($localMethod->stripe_payment_method_id) && $localMethod->stripe_payment_method_id !== $pmId) {
+                    if ($replaceExistingCard) {
+                        $supersededPmId = $localMethod->stripe_payment_method_id;
+                        $localMethod->update([
+                            'stripe_payment_method_id' => $pmId,
+                            'type' => $rawBrand,
+                            'brand' => $rawBrand,
+                            'last4' => $last4,
+                            'expiry_date' => $expiryDate,
+                            'cardholder_name' => $billingName ?: $localMethod->cardholder_name,
+                            'brand_icon' => $icon,
+                            'status' => 'active',
+                        ]);
+                    } else {
+                        // Listing/backfill mode: keep the active Stripe PM ID and only backfill missing icon
+                        if (empty($localMethod->brand_icon)) {
+                            $localMethod->update(['brand_icon' => $icon]);
+                        }
+                    }
+
+                    return $localMethod;
+                }
+
+                $localMethod->update([
+                    'stripe_payment_method_id' => $pmId,
+                    'type' => $rawBrand,
+                    'brand' => $rawBrand,
+                    'last4' => $last4,
+                    'expiry_date' => $expiryDate,
+                    'cardholder_name' => $billingName ?: $localMethod->cardholder_name,
+                    'brand_icon' => $icon,
+                    'status' => 'active',
+                ]);
+
+                return $localMethod;
+            }
+
+            $hasDefault = UserPaymentMethod::where('user_id', $user->id)
+                ->where('is_default', true)
+                ->exists();
+
+            try {
+                return UserPaymentMethod::create([
+                    'user_id' => $user->id,
+                    'stripe_payment_method_id' => $pmId,
+                    'type' => $rawBrand,
+                    'brand' => $rawBrand,
+                    'last4' => $last4,
+                    'expiry_date' => $expiryDate,
+                    'cardholder_name' => $billingName ?: 'Member',
+                    'is_default' => !$hasDefault,
+                    'brand_icon' => $icon,
+                    'status' => 'active',
+                ]);
+            } catch (QueryException $e) {
+                $sqlState = (string) ($e->errorInfo[0] ?? $e->getCode());
+                if ($sqlState === '23000') {
+                    $existing = UserPaymentMethod::where('user_id', $user->id)
+                        ->where('stripe_payment_method_id', $pmId)
+                        ->first();
+                    if ($existing) {
+                        $existing->update([
+                            'type' => $rawBrand,
+                            'brand' => $rawBrand,
+                            'last4' => $last4,
+                            'expiry_date' => $expiryDate,
+                            'cardholder_name' => $billingName ?: $existing->cardholder_name,
+                            'brand_icon' => $icon,
+                            'status' => 'active',
+                        ]);
+                        return $existing;
+                    }
+                }
+                throw $e;
+            }
+        });
+
+        // Detach superseded Stripe PaymentMethod outside the DB transaction so locks are not held over HTTP
+        if ($supersededPmId) {
+            try {
+                if ($localMethod && $localMethod->is_default && $user->stripe_id) {
+                    $this->setDefaultPaymentMethod($user, $pmId);
+                }
+                $this->deleteCard($supersededPmId);
+            } catch (\Throwable $e) {
+                Log::warning("Failed to clean up superseded Stripe payment method {$supersededPmId}: " . $e->getMessage());
+            }
         }
 
         return $localMethod;
@@ -569,7 +804,7 @@ class StripeService
             throw new Exception("No payment method associated with this Setup Intent");
         }
 
-        return $this->syncPaymentMethod($user, $setupIntent->payment_method);
+        return $this->syncPaymentMethod($user, $setupIntent->payment_method, true);
     }
 
     /**

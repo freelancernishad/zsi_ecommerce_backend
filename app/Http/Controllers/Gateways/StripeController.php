@@ -273,19 +273,16 @@ class StripeController extends Controller
             if ($user->stripe_id) {
                 try {
                     $stripePms = $this->stripeService->listCards($user);
-                    $existingIds = \App\Models\UserPaymentMethod::where('user_id', $user->id)
-                        ->pluck('stripe_payment_method_id')
-                        ->filter()
-                        ->all();
-                    foreach ($stripePms->data ?? [] as $pm) {
-                        if (!empty($pm->id) && !in_array($pm->id, $existingIds, true)) {
-                            $this->stripeService->syncPaymentMethod($user, $pm);
-                        }
+                    $uniquePms = $this->stripeService->deduplicateStripeCards($stripePms->data ?? []);
+                    foreach ($uniquePms as $pm) {
+                        $this->stripeService->syncPaymentMethod($user, $pm, false);
                     }
                 } catch (\Exception $e) {
                     // Continue using locally persisted cards if customer listing fails
                 }
             }
+
+            $this->stripeService->deduplicateUserPaymentMethods($user->id);
 
             $cards = \App\Models\UserPaymentMethod::where('user_id', $user->id)
                 ->orderBy('is_default', 'desc')
@@ -344,7 +341,7 @@ class StripeController extends Controller
     {
         $user = $this->resolveAuthenticatedUser();
         try {
-            $card = $this->stripeService->syncPaymentMethod($user, $id);
+            $card = $this->stripeService->syncPaymentMethod($user, $id, true);
             return response()->json(['data' => $card, 'message' => 'Card verified successfully']);
         } catch (\Exception $e) {
             // If card not found on Stripe, mark as action required

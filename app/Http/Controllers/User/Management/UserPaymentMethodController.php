@@ -3,15 +3,22 @@
 namespace App\Http\Controllers\User\Management;
 
 use App\Http\Controllers\Controller;
+use App\Models\User;
 use App\Models\UserPaymentMethod;
+use App\Services\Gateways\StripeService;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Auth;
+use Illuminate\Support\Facades\DB;
 
 class UserPaymentMethodController extends Controller
 {
     public function index()
     {
-        $methods = UserPaymentMethod::where('user_id', Auth::id())->get();
+        $userId = Auth::id();
+        if ($userId) {
+            app(StripeService::class)->deduplicateUserPaymentMethods((int) $userId);
+        }
+        $methods = UserPaymentMethod::where('user_id', $userId)->get();
         return response()->json(['status' => 'success', 'data' => $methods]);
     }
 
@@ -25,18 +32,44 @@ class UserPaymentMethodController extends Controller
             'is_default' => 'boolean'
         ]);
 
-        if ($request->is_default) {
-            UserPaymentMethod::where('user_id', Auth::id())->update(['is_default' => false]);
-        }
+        $userId = Auth::id();
+        $normalizedType = strtolower(trim((string) $request->type));
 
-        $method = UserPaymentMethod::create([
-            'user_id' => Auth::id(),
-            'type' => $request->type,
-            'last4' => $request->last4,
-            'expiry_date' => $request->expiry_date,
-            'cardholder_name' => $request->cardholder_name,
-            'is_default' => $request->is_default ?? false,
-        ]);
+        $method = DB::transaction(function () use ($request, $userId, $normalizedType) {
+            User::where('id', $userId)->lockForUpdate()->first();
+
+            $existing = UserPaymentMethod::where('user_id', $userId)
+                ->whereRaw('LOWER(type) = ?', [$normalizedType])
+                ->where('last4', $request->last4)
+                ->where('expiry_date', $request->expiry_date)
+                ->first();
+
+            if ($request->is_default) {
+                UserPaymentMethod::where('user_id', $userId)->update(['is_default' => false]);
+            }
+
+            if ($existing) {
+                $existing->update([
+                    'type' => $request->type,
+                    'cardholder_name' => $request->cardholder_name,
+                    'is_default' => $request->has('is_default') ? (bool) $request->is_default : $existing->is_default,
+                ]);
+                return $existing;
+            }
+
+            $hasDefault = UserPaymentMethod::where('user_id', $userId)
+                ->where('is_default', true)
+                ->exists();
+
+            return UserPaymentMethod::create([
+                'user_id' => $userId,
+                'type' => $request->type,
+                'last4' => $request->last4,
+                'expiry_date' => $request->expiry_date,
+                'cardholder_name' => $request->cardholder_name,
+                'is_default' => $request->has('is_default') ? (bool) $request->is_default : !$hasDefault,
+            ]);
+        });
 
         return response()->json(['status' => 'success', 'data' => $method]);
     }
