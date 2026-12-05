@@ -6,6 +6,7 @@ use App\Models\Product;
 use App\Models\ProductVariant;
 use App\Models\ProductImage;
 use App\Models\Category;
+use App\Support\SyncClock;
 use Illuminate\Support\Str;
 use Illuminate\Support\Facades\DB;
 use Exception;
@@ -228,7 +229,7 @@ class AliExpressImportService
                 'aliexpress_product_id' => $productId,
                 'aliexpress_url' => $aliData['productUrl'] ?? "https://www.aliexpress.com/item/{$productId}.html",
                 'is_aliexpress_product' => true,
-                'aliexpress_synced_at' => now(),
+                'aliexpress_synced_at' => SyncClock::nowForDb(),
                 'aliexpress_store_name' => $aliData['storeName'] ?? null,
             ];
 

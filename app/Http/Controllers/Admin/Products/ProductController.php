@@ -9,6 +9,7 @@ use App\Models\ProductVariant;
 use App\Services\FileSystem\FileUploadService;
 use App\Services\InventorySyncService;
 use App\Services\ProductVariantSyncService;
+use App\Support\SyncClock;
 use Carbon\Carbon;
 use Illuminate\Http\Request;
 use Illuminate\Support\Str;
@@ -164,9 +165,9 @@ class ProductController extends Controller
         $products = $query->paginate($perPage);
 
         $cooldownHours = InventorySyncService::DETAIL_VIEW_COOLDOWN_HOURS;
-        $now = now();
+        $nowUtc = Carbon::now('UTC');
 
-        $products->getCollection()->transform(function ($product) use ($cooldownHours, $now) {
+        $products->getCollection()->transform(function ($product) use ($cooldownHours, $nowUtc) {
             $product->total_sale = (int) ($product->order_items_sum_quantity ?? 0);
             $product->revenue    = (float) ($product->revenue ?? 0);
             unset($product->order_items_sum_quantity);
@@ -184,19 +185,19 @@ class ProductController extends Controller
                 $rawSyncedAt = $product->aliexpress_synced_at;
             }
 
-            $syncedCarbon = !empty($rawSyncedAt) ? Carbon::parse($rawSyncedAt) : null;
+            $syncedCarbon = SyncClock::parseFromDb($rawSyncedAt);
             $nextSyncCarbon = $syncedCarbon ? $syncedCarbon->copy()->addHours($cooldownHours) : null;
 
             $product->sync_supplier = $syncSupplier;
             $product->sync_cooldown_hours = $cooldownHours;
             $product->last_synced_at = $syncedCarbon ? $syncedCarbon->toIso8601String() : null;
-            $product->last_synced_ago = $syncedCarbon ? $syncedCarbon->diffForHumans($now) : null;
+            $product->last_synced_ago = $syncedCarbon ? $syncedCarbon->diffForHumans($nowUtc) : null;
             $product->next_sync_at = $nextSyncCarbon ? $nextSyncCarbon->toIso8601String() : null;
             $product->next_sync_in_seconds = $syncSupplier !== null
-                ? ($nextSyncCarbon ? max(0, $now->diffInSeconds($nextSyncCarbon, false)) : 0)
+                ? ($nextSyncCarbon ? max(0, $nowUtc->diffInSeconds($nextSyncCarbon, false)) : 0)
                 : null;
             $product->can_auto_sync_now = $syncSupplier !== null
-                ? ($nextSyncCarbon === null || $nextSyncCarbon->lte($now))
+                ? ($nextSyncCarbon === null || $nextSyncCarbon->lte($nowUtc))
                 : false;
 
             return $product;

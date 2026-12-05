@@ -7,6 +7,7 @@ use App\Models\OrderItem;
 use App\Models\Product;
 use App\Models\SiteSetting;
 use App\Models\UserActivity;
+use App\Support\SyncClock;
 use Carbon\Carbon;
 use DOMDocument;
 use DOMXPath;
@@ -463,7 +464,7 @@ class AmazonSmartSyncService
 
         if (!$config['tiered_sync_enabled'] && $tier === 'all') {
             if (!$ignoreStaleness) {
-                $cutoff = now()->subHours($config['sync_frequency_hours']);
+                $cutoff = SyncClock::cutoffForDb($config['sync_frequency_hours']);
                 $query->where(function ($q) use ($cutoff) {
                     $q->whereNull('amazon_synced_at')->orWhere('amazon_synced_at', '<=', $cutoff);
                 });
@@ -473,8 +474,8 @@ class AmazonSmartSyncService
         }
 
         $hotIds = $this->getHotAmazonProductIds($config['hot_product_days'], $config['hot_min_views']);
-        $hotCutoff = now()->subHours($config['hot_sync_hours']);
-        $activeCutoff = now()->subHours($config['active_sync_hours']);
+        $hotCutoff = SyncClock::cutoffForDb($config['hot_sync_hours']);
+        $activeCutoff = SyncClock::cutoffForDb($config['active_sync_hours']);
         $coldCutoff = now()->subDays($config['cold_threshold_days']);
         $recentlyViewedIds = $this->getRecentlyViewedAmazonProductIds($config['cold_threshold_days']);
 
@@ -743,19 +744,16 @@ class AmazonSmartSyncService
         }
 
         // Only call API if last sync is older than jit_stale_hours
-        if ($product->amazon_synced_at) {
-            $hoursSinceSync = Carbon::parse($product->amazon_synced_at)->diffInHours(now());
-            if ($hoursSinceSync < $config['jit_stale_hours']) {
-                return [
-                    'synced' => false,
-                    'fresh' => true,
-                    'reason' => 'still_fresh',
-                    'product_id' => $product->id,
-                    'price' => (float) $product->price,
-                    'stock_quantity' => (int) $product->stock_quantity,
-                    'amazon_synced_at' => $product->amazon_synced_at,
-                ];
-            }
+        if (SyncClock::isFresh($product->amazon_synced_at, (int) $config['jit_stale_hours'])) {
+            return [
+                'synced' => false,
+                'fresh' => true,
+                'reason' => 'still_fresh',
+                'product_id' => $product->id,
+                'price' => (float) $product->price,
+                'stock_quantity' => (int) $product->stock_quantity,
+                'amazon_synced_at' => SyncClock::toIsoUtc($product->amazon_synced_at),
+            ];
         }
 
         if ($this->isDailyCapReached($config)) {
@@ -842,7 +840,7 @@ class AmazonSmartSyncService
             if (Cache::has("{$tenant}_detail_view_sync_recent_{$prod->id}")) {
                 return true;
             }
-            if (!empty($prod->amazon_synced_at) && Carbon::parse($prod->amazon_synced_at)->gt(now()->subHours(self::DETAIL_VIEW_COOLDOWN_HOURS))) {
+            if (SyncClock::isFresh($prod->amazon_synced_at, self::DETAIL_VIEW_COOLDOWN_HOURS)) {
                 return true;
             }
             return false;
@@ -1143,7 +1141,7 @@ class AmazonSmartSyncService
             }
             $product->status = $newStatus;
             if ($markSyncedAt) {
-                $product->amazon_synced_at = now();
+                $product->amazon_synced_at = SyncClock::nowForDb();
             }
             $product->save();
 
@@ -1277,7 +1275,7 @@ class AmazonSmartSyncService
         $tenant = $this->tenantCachePrefix();
         if (
             Cache::has("{$tenant}_detail_view_sync_recent_{$product->id}")
-            || (!empty($product->amazon_synced_at) && Carbon::parse($product->amazon_synced_at)->gt(now()->subHours(self::DETAIL_VIEW_COOLDOWN_HOURS)))
+            || SyncClock::isFresh($product->amazon_synced_at, self::DETAIL_VIEW_COOLDOWN_HOURS)
         ) {
             return [
                 'synced' => false,
@@ -1319,7 +1317,7 @@ class AmazonSmartSyncService
                 ->all();
 
             if (empty($remainingAsins)) {
-                $product->amazon_synced_at = now();
+                $product->amazon_synced_at = SyncClock::nowForDb();
                 $product->save();
                 Cache::put("{$tenant}_detail_view_sync_recent_{$product->id}", true, now()->addHours(self::DETAIL_VIEW_COOLDOWN_HOURS));
 
@@ -1515,7 +1513,7 @@ class AmazonSmartSyncService
         $tenant = $this->tenantCachePrefix();
         if (
             Cache::has("{$tenant}_detail_view_sync_recent_{$product->id}")
-            || (!empty($product->amazon_synced_at) && Carbon::parse($product->amazon_synced_at)->gt(now()->subHours(self::DETAIL_VIEW_COOLDOWN_HOURS)))
+            || SyncClock::isFresh($product->amazon_synced_at, self::DETAIL_VIEW_COOLDOWN_HOURS)
         ) {
             return [
                 'synced' => false,
@@ -1943,8 +1941,8 @@ class AmazonSmartSyncService
                 'stock_quantity' => (int) ($p->stock_quantity ?? 0),
                 'variants_count' => (int) ($p->variants_count ?? 0),
                 'status' => $p->status,
-                'amazon_synced_at' => $p->amazon_synced_at,
-                'synced_ago' => $p->amazon_synced_at ? Carbon::parse($p->amazon_synced_at)->diffForHumans() : null,
+                'amazon_synced_at' => SyncClock::toIsoUtc($p->amazon_synced_at),
+                'synced_ago' => SyncClock::diffForHumansUtc($p->amazon_synced_at),
                 'is_paused' => isset($pausedMap[$asin]),
             ];
         })->values();
@@ -3295,7 +3293,7 @@ class AmazonSmartSyncService
                 $product->cost_per_item = $suppCost;
             }
             $product->status = $newStatus;
-            $product->amazon_synced_at = now();
+            $product->amazon_synced_at = SyncClock::nowForDb();
             $product->save();
 
             $changesDetected = $stockChanged || $priceChanged || ($oldStatus !== $newStatus);

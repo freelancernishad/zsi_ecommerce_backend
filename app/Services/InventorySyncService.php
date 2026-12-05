@@ -7,6 +7,7 @@ use App\Models\ProductImage;
 use App\Models\ProductVariant;
 use App\Models\InventorySyncLog;
 use App\Models\SiteSetting;
+use App\Support\SyncClock;
 use AliExpress\Services\AliExpressService;
 use CjDropshipping\Services\CjDropshippingService;
 use Amazon\Services\AmazonScraperService;
@@ -283,7 +284,7 @@ class InventorySyncService
         if (Cache::has("{$tenant}_detail_view_sync_recent_{$productId}")) {
             return true;
         }
-        if (!empty($syncedAt) && Carbon::parse($syncedAt)->gt(now()->subHours(self::DETAIL_VIEW_COOLDOWN_HOURS))) {
+        if (SyncClock::isFresh($syncedAt, self::DETAIL_VIEW_COOLDOWN_HOURS)) {
             return true;
         }
         return false;
@@ -487,7 +488,7 @@ class InventorySyncService
 
         $staleHours = max(1, min(self::DETAIL_VIEW_COOLDOWN_HOURS, (int) ($config['sync_frequency_hours'] ?: self::DETAIL_VIEW_COOLDOWN_HOURS)));
         $rawSyncedAt = $product->{$supplierSpec['syncedCol']};
-        if (!empty($rawSyncedAt) && Carbon::parse($rawSyncedAt)->gt(now()->subHours($staleHours))) {
+        if (SyncClock::isFresh($rawSyncedAt, $staleHours)) {
             return [
                 'synced' => false,
                 'fresh' => true,
@@ -1016,11 +1017,11 @@ class InventorySyncService
             }
 
             if ($channel === 'aliexpress') {
-                $product->aliexpress_synced_at = now();
+                $product->aliexpress_synced_at = SyncClock::nowForDb();
             } elseif ($channel === 'cjdropshipping') {
-                $product->cj_synced_at = now();
+                $product->cj_synced_at = SyncClock::nowForDb();
             } elseif ($channel === 'amazon') {
-                $product->amazon_synced_at = now();
+                $product->amazon_synced_at = SyncClock::nowForDb();
             }
 
             $product->save();

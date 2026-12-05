@@ -8,6 +8,7 @@ use App\Services\InventorySyncService;
 use App\Models\InventorySyncLog;
 use App\Models\Product;
 use App\Models\SiteSetting;
+use App\Support\SyncClock;
 use Carbon\Carbon;
 use Illuminate\Http\Request;
 use Exception;
@@ -192,7 +193,8 @@ class InventorySyncController extends Controller
                 }
             }
 
-            $syncedCarbon = !empty($rawSyncedAt) ? Carbon::parse($rawSyncedAt) : null;
+            $nowUtc = Carbon::now('UTC');
+            $syncedCarbon = SyncClock::parseFromDb($rawSyncedAt);
             $nextSyncCarbon = $syncedCarbon ? $syncedCarbon->copy()->addHours($cooldownHours) : null;
 
             $payload = array_merge($result, [
@@ -200,7 +202,7 @@ class InventorySyncController extends Controller
                 'stock_quantity' => $freshProduct ? (int) $freshProduct->stock_quantity : ($result['new_stock'] ?? null),
                 'product_status' => $freshProduct?->status,
                 'last_synced_at' => $syncedCarbon ? $syncedCarbon->toIso8601String() : null,
-                'last_synced_ago' => $syncedCarbon ? $syncedCarbon->diffForHumans() : null,
+                'last_synced_ago' => $syncedCarbon ? $syncedCarbon->diffForHumans($nowUtc) : null,
                 'next_sync_at' => $nextSyncCarbon ? $nextSyncCarbon->toIso8601String() : null,
             ]);
 
@@ -323,8 +325,9 @@ class InventorySyncController extends Controller
                 $rawProductSyncedAt = $log->created_at;
             }
 
-            $productSyncedCarbon = $rawProductSyncedAt ? Carbon::parse($rawProductSyncedAt) : null;
+            $productSyncedCarbon = SyncClock::parseFromDb($rawProductSyncedAt);
             $nextSyncCarbon = $productSyncedCarbon ? $productSyncedCarbon->copy()->addHours($cooldownHours) : null;
+            $nowUtc = Carbon::now('UTC');
 
             $oldPrice = $log->old_price !== null ? (float) $log->old_price : null;
             $newPrice = $log->new_price !== null ? (float) $log->new_price : null;
@@ -370,8 +373,8 @@ class InventorySyncController extends Controller
                 'synced_ago' => $log->created_at?->diffForHumans($now),
                 'product_last_synced_at' => $productSyncedCarbon?->toIso8601String(),
                 'next_sync_at' => $nextSyncCarbon?->toIso8601String(),
-                'next_sync_in_seconds' => $nextSyncCarbon ? max(0, $now->diffInSeconds($nextSyncCarbon, false)) : 0,
-                'can_auto_sync_now' => $nextSyncCarbon === null || $nextSyncCarbon->lte($now),
+                'next_sync_in_seconds' => $nextSyncCarbon ? max(0, $nowUtc->diffInSeconds($nextSyncCarbon, false)) : 0,
+                'can_auto_sync_now' => $nextSyncCarbon === null || $nextSyncCarbon->lte($nowUtc),
             ];
         })->values();
 

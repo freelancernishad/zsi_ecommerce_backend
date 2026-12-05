@@ -5,6 +5,7 @@ namespace App\Http\Controllers\Common;
 use App\Http\Controllers\Controller;
 use App\Models\Product;
 use App\Services\RecommendationService;
+use App\Support\SyncClock;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
 
@@ -304,7 +305,7 @@ class ProductController extends Controller
 
         return response()->json([
             'status' => 'success',
-            'data' => $product
+            'data' => $this->attachSyncTimestampsUtc($product)
         ]);
     }
 
@@ -347,6 +348,15 @@ class ProductController extends Controller
             'status' => 'success',
             'data' => $items,
         ]);
+    }
+
+    private function attachSyncTimestampsUtc(Product $product): Product
+    {
+        $product->setAttribute('amazon_synced_at_utc', SyncClock::toIsoUtc($product->amazon_synced_at));
+        $product->setAttribute('cj_synced_at_utc', SyncClock::toIsoUtc($product->cj_synced_at));
+        $product->setAttribute('aliexpress_synced_at_utc', SyncClock::toIsoUtc($product->aliexpress_synced_at));
+
+        return $product;
     }
 
     private function parseCsvIds(?string $csv): array
@@ -393,7 +403,7 @@ class ProductController extends Controller
                     'has_remaining' => !empty($syncResult['has_remaining']),
                     'synced_asins' => $syncResult['synced_asins'] ?? [],
                     'synced_variant_ids' => $syncResult['synced_variant_ids'] ?? [],
-                    'data' => $product,
+                    'data' => $this->attachSyncTimestampsUtc($product),
                 ]);
             }
 

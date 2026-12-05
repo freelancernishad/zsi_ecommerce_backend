@@ -7,6 +7,7 @@ use App\Models\Product;
 use App\Models\ProductVariant;
 use App\Models\ProductImage;
 use App\Models\Category;
+use App\Support\SyncClock;
 use Illuminate\Support\Str;
 use Illuminate\Support\Facades\DB;
 use Exception;
@@ -261,7 +262,7 @@ class AmazonImportService
                 'import_source' => 'amazon',
                 'amazon_asin' => $asin,
                 'amazon_url' => $amazonUrl,
-                'amazon_synced_at' => now(),
+                'amazon_synced_at' => SyncClock::nowForDb(),
             ];
 
             try {
@@ -296,7 +297,7 @@ class AmazonImportService
                         'height_unit' => $productPayload['height_unit'],
                         'variant_options' => $variantOptions ?? $existingProduct->variant_options,
                         'is_physical' => $productPayload['is_physical'],
-                        'amazon_synced_at' => now(),
+                        'amazon_synced_at' => SyncClock::nowForDb(),
                     ]);
                     $product = $existingProduct;
                 } else {

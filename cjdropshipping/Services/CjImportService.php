@@ -6,6 +6,7 @@ use App\Models\Product;
 use App\Models\ProductVariant;
 use App\Models\ProductImage;
 use App\Models\Category;
+use App\Support\SyncClock;
 use Illuminate\Support\Str;
 use Illuminate\Support\Facades\DB;
 use Exception;
@@ -186,7 +187,7 @@ class CjImportService
                 'import_source' => 'cj',
                 'cj_spu' => $cjData['productSku'] ?? null,
                 'cj_delivery_cycle' => $cjData['deliveryCycle'] ?? null,
-                'cj_synced_at' => now(),
+                'cj_synced_at' => SyncClock::nowForDb(),
             ];
 
             try {
@@ -207,7 +208,7 @@ class CjImportService
                         'short_description' => $shortDesc,
                         'variant_options' => $variantOptions,
                         'stock_quantity' => $totalStock,
-                        'cj_synced_at' => now(),
+                        'cj_synced_at' => SyncClock::nowForDb(),
                     ]);
                     $product = $existingProduct;
                 } else {
