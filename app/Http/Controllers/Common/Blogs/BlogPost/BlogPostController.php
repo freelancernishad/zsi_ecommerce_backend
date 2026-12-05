@@ -12,43 +12,92 @@ use App\Http\Requests\Common\Blogs\BlogPostStoreRequest;
 
 class BlogPostController extends Controller
 {
+    private function generateUniqueSlug(string $base, ?int $ignoreId = null): string
+    {
+        $slug = Str::slug($base);
+        if ($slug === '') {
+            $slug = 'post';
+        }
+
+        $original = $slug;
+        $counter = 2;
+
+        while (
+            Article::where('slug', $slug)
+                ->when($ignoreId !== null, fn ($q) => $q->where('id', '!=', $ignoreId))
+                ->exists()
+        ) {
+            $slug = $original . '-' . $counter;
+            $counter++;
+        }
+
+        return $slug;
+    }
+
     /**
      * Display a listing of the articles.
      */
-public function index()
-{
-    $articles = Article::with('categories')->get()->map(function ($article) {
-        $article->content = Str::limit(strip_tags($article->content), 100); // Limit to 100 characters
-        return $article;
-    });
+    public function index(Request $request)
+    {
+        $isAdmin = $request->is('api/admin/*') || $request->boolean('full');
 
-    return response()->json([
-        "message" => "Articles retrieved successfully",
-        "data" => $articles
-    ], 200);
-}
+        $articles = Article::with(['categories', 'author'])
+            ->orderByDesc('id')
+            ->get()
+            ->map(function ($article) use ($isAdmin) {
+                if (!$isAdmin) {
+                    $article->content = Str::limit(strip_tags((string) $article->content), 100);
+                }
+                return $article;
+            });
 
+        return response()->json([
+            'message' => 'Articles retrieved successfully',
+            'data' => $articles,
+        ], 200);
+    }
 
     /**
      * Store a newly created article in storage.
      */
     public function store(BlogPostStoreRequest $request)
     {
+        $slugSource = $request->input('slug') ?: $request->input('title');
+        $slug = $this->generateUniqueSlug((string) $slugSource);
 
+        $article = Article::create([
+            'title' => $request->input('title'),
+            'slug' => $slug,
+            'excerpt' => $request->input('excerpt'),
+            'content' => $request->input('content') ?? '',
+            'banner_image' => $request->input('banner_image'),
+            'author_id' => $request->input('author_id'),
+            'status' => $request->input('status') ?? 'draft',
+            'published_at' => $request->input('published_at'),
+            'tags' => $request->input('tags'),
+            'views' => $request->input('views') ?? 0,
+            'focus_keyword' => $request->input('focus_keyword'),
+            'meta_title' => $request->input('meta_title'),
+            'meta_description' => $request->input('meta_description'),
+            'canonical_url' => $request->input('canonical_url'),
+        ]);
 
-        // Create the article
-        $article = Article::create($request->only(['title', 'slug', 'content', 'banner_image']));
+        if ($request->has('category_ids')) {
+            $categoryIds = array_values(array_filter((array) $request->input('category_ids')));
+            if (!empty($categoryIds)) {
+                $article->categories()->sync($categoryIds);
+            }
+        } elseif ($request->filled('category_id')) {
+            $article->categories()->sync([$request->input('category_id')]);
+        }
 
+        $article->load(['categories', 'author']);
 
-        $article->status = $request->status ?? 'published';
-        $article->save();
-
-        // Attach the selected categories to the article
-        $article->categories()->attach($request->category_ids);
-
-
-
-        return response()->json(['message' => 'Article created successfully', 'article' => $article], 201);
+        return response()->json([
+            'message' => 'Article created successfully',
+            'data' => $article,
+            'article' => $article,
+        ], 201);
     }
 
     /**
@@ -56,13 +105,17 @@ public function index()
      */
     public function show($id)
     {
-        $article = Article::with('categories')->find($id);
+        $article = Article::with(['categories', 'author'])->find($id);
 
         if (!$article) {
             return response()->json(['message' => 'Article not found'], 404);
         }
 
-        return response()->json(['message' => 'Article retrieved successfully', 'article' => $article], 200);
+        return response()->json([
+            'message' => 'Article retrieved successfully',
+            'data' => $article,
+            'article' => $article,
+        ], 200);
     }
 
     /**
@@ -70,22 +123,47 @@ public function index()
      */
     public function update(BlogPostStoreRequest $request, $id)
     {
-
         $article = Article::find($id);
 
         if (!$article) {
             return response()->json(['message' => 'Article not found'], 404);
         }
 
-        // Update the article
-        $article->update($request->only(['title', 'slug', 'content', 'banner_image', 'status']));
+        $slugSource = $request->input('slug') ?: $article->slug;
+        $slug = $this->generateUniqueSlug((string) $slugSource, (int) $article->id);
 
-        // Sync the categories (replace all old categories)
-        $article->categories()->sync($request->category_ids);
+        $article->update([
+            'title' => $request->input('title'),
+            'slug' => $slug,
+            'excerpt' => $request->input('excerpt'),
+            'content' => $request->input('content') ?? '',
+            'banner_image' => $request->input('banner_image'),
+            'author_id' => $request->input('author_id'),
+            'status' => $request->input('status') ?? $article->status,
+            'published_at' => $request->input('published_at'),
+            'tags' => $request->input('tags'),
+            'views' => $request->has('views') ? ($request->input('views') ?? 0) : $article->views,
+            'focus_keyword' => $request->input('focus_keyword'),
+            'meta_title' => $request->input('meta_title'),
+            'meta_description' => $request->input('meta_description'),
+            'canonical_url' => $request->input('canonical_url'),
+        ]);
 
+        if ($request->has('category_ids')) {
+            $categoryIds = array_values(array_filter((array) $request->input('category_ids')));
+            $article->categories()->sync($categoryIds);
+        } elseif ($request->has('category_id')) {
+            $categoryId = $request->input('category_id');
+            $article->categories()->sync($categoryId ? [$categoryId] : []);
+        }
 
+        $article->load(['categories', 'author']);
 
-        return response()->json(['message' => 'Article updated successfully', 'article' => $article], 200);
+        return response()->json([
+            'message' => 'Article updated successfully',
+            'data' => $article,
+            'article' => $article,
+        ], 200);
     }
 
     /**
@@ -111,7 +189,6 @@ public function index()
      */
     public function addCategory(Request $request, $id)
     {
-        // Keeping inline validation for small methods if appropriate, but standard is FormRequest
         $validator = Validator::make($request->all(), [
             'category_id' => 'required|exists:blog_categories,id',
         ]);
@@ -155,13 +232,11 @@ public function index()
         return response()->json(['message' => 'Category removed from the article', 'article' => $article], 200);
     }
 
-
-      /**
+    /**
      * Get articles by category id or slug (including child categories at all levels).
      */
     public function getArticlesByCategory(Request $request)
     {
-        // Validate the incoming request for category ID or slug.
         $validator = Validator::make($request->all(), [
             'category_id' => 'nullable|exists:blog_categories,id',
             'slug' => 'nullable|exists:blog_categories,slug'
@@ -174,44 +249,36 @@ public function index()
         $categoryId = $request->input('category_id');
         $categorySlug = $request->input('slug');
 
-        // If both are null, return error.
         if (!$categoryId && !$categorySlug) {
             return response()->json(['message' => 'Category ID or Slug is required'], 400);
         }
 
-        // If category ID is provided, fetch articles by category ID, including child categories.
         if ($categoryId) {
-            // Get the category and its descendants (children, grandchildren, etc.)
             $category = Category::with('children')->find($categoryId);
 
             if (!$category) {
                 return response()->json(['message' => 'Category not found'], 404);
             }
 
-            // Get all articles associated with the category and all its descendants
-            $articles = Article::whereHas('categories', function ($query) use ($category) {
+            $articles = Article::with(['categories', 'author'])->whereHas('categories', function ($query) use ($category) {
                 $query->whereIn('blog_categories.id', $category->descendantsAndSelf()->pluck('id'));
             })->get();
 
-            return response()->json(["message" => "Articles retrieved successfully", "data" => $articles], 200);
+            return response()->json(['message' => 'Articles retrieved successfully', 'data' => $articles], 200);
         }
 
-        // If category slug is provided, fetch articles by category slug, including child categories.
         if ($categorySlug) {
-            // Get the category by slug and its descendants
             $category = Category::with('children')->where('slug', $categorySlug)->first();
 
             if (!$category) {
                 return response()->json(['message' => 'Category not found'], 404);
             }
 
-            // Get all articles associated with the category and all its descendants
-            $articles = Article::whereHas('categories', function ($query) use ($category) {
+            $articles = Article::with(['categories', 'author'])->whereHas('categories', function ($query) use ($category) {
                 $query->whereIn('blog_categories.id', $category->descendantsAndSelf()->pluck('id'));
             })->get();
 
-            return response()->json(["message" => "Articles retrieved successfully", "data" => $articles], 200);
+            return response()->json(['message' => 'Articles retrieved successfully', 'data' => $articles], 200);
         }
     }
-
 }

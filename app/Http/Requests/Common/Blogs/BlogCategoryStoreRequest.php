@@ -16,7 +16,8 @@ class BlogCategoryStoreRequest extends FormRequest
         $id = $this->route('id');
         return [
             'name' => 'required|string|max:255',
-            'slug' => 'sometimes|required|string|unique:blog_categories,slug' . ($id ? ',' . $id : ''),
+            'slug' => 'nullable|string|max:255',
+            'description' => 'nullable|string',
             'parent_id' => 'nullable|exists:blog_categories,id' . ($id ? '|not_in:' . $id : ''),
         ];
     }

@@ -13,15 +13,24 @@ class BlogPostStoreRequest extends FormRequest
 
     public function rules(): array
     {
-        $id = $this->route('id');
         return [
             'title' => 'required|string|max:255',
-            'slug' => 'required|string|unique:blog_posts,slug' . ($id ? ',' . $id : ''),
-            'content' => 'required|string',
-            'category_ids' => 'required|array',
+            'slug' => 'nullable|string|max:255',
+            'excerpt' => 'nullable|string',
+            'content' => 'nullable|string',
+            'category_ids' => 'nullable|array',
             'category_ids.*' => 'exists:blog_categories,id',
-            'banner_image' => 'nullable|string',
-            'status' => 'nullable|in:draft,published,archived',
+            'category_id' => 'nullable|exists:blog_categories,id',
+            'author_id' => 'nullable|exists:blog_authors,id',
+            'banner_image' => 'nullable|string|max:2048',
+            'status' => 'nullable|in:draft,published,scheduled,archived',
+            'published_at' => 'nullable|date',
+            'tags' => 'nullable|string',
+            'views' => 'nullable|integer|min:0',
+            'focus_keyword' => 'nullable|string|max:255',
+            'meta_title' => 'nullable|string|max:255',
+            'meta_description' => 'nullable|string',
+            'canonical_url' => 'nullable|string|max:2048',
         ];
     }
 }

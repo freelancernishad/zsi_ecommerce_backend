@@ -4,13 +4,36 @@ namespace App\Http\Controllers\Common\Blogs\BlogCategory;
 
 use App\Models\Blog\BlogCategory;
 use Illuminate\Http\Request;
+use Illuminate\Support\Str;
 use App\Http\Controllers\Controller;
 use Illuminate\Support\Facades\Validator;
 use App\Http\Requests\Common\Blogs\BlogCategoryStoreRequest;
 
 class BlogCategoryController extends Controller
 {
-     /**
+    private function generateUniqueSlug(string $base, ?int $ignoreId = null): string
+    {
+        $slug = Str::slug($base);
+        if ($slug === '') {
+            $slug = 'category';
+        }
+
+        $original = $slug;
+        $counter = 2;
+
+        while (
+            BlogCategory::where('slug', $slug)
+                ->when($ignoreId !== null, fn ($q) => $q->where('id', '!=', $ignoreId))
+                ->exists()
+        ) {
+            $slug = $original . '-' . $counter;
+            $counter++;
+        }
+
+        return $slug;
+    }
+
+    /**
      * Display a listing of the categories.
      */
     public function index()
@@ -24,8 +47,15 @@ class BlogCategoryController extends Controller
      */
     public function store(BlogCategoryStoreRequest $request)
     {
+        $slugSource = $request->input('slug') ?: $request->input('name');
+        $slug = $this->generateUniqueSlug((string) $slugSource);
 
-        $category = BlogCategory::create($request->only(['name', 'slug', 'parent_id']));
+        $category = BlogCategory::create([
+            'name' => $request->input('name'),
+            'slug' => $slug,
+            'description' => $request->input('description'),
+            'parent_id' => $request->input('parent_id'),
+        ]);
 
         return response()->json([
             'message' => 'Category created successfully',
@@ -52,10 +82,10 @@ class BlogCategoryController extends Controller
      */
     public function update(Request $request, $id)
     {
-
-        // Validate status change
         $validator = Validator::make($request->all(), [
             'name' => 'required|string|max:255',
+            'slug' => 'nullable|string|max:255',
+            'description' => 'nullable|string',
             'parent_id' => 'nullable|exists:blog_categories,id|not_in:' . $id,
         ]);
 
@@ -73,9 +103,23 @@ class BlogCategoryController extends Controller
             return response()->json(['message' => 'Category not found'], 404);
         }
 
-        $category->update($request->only(['name', 'parent_id']));
+        $data = [
+            'name' => $request->input('name'),
+            'description' => $request->input('description'),
+            'parent_id' => $request->input('parent_id'),
+        ];
 
-        return response()->json(['message' => 'Category updated successfully', 'category' => $category], 200);
+        if ($request->filled('slug')) {
+            $data['slug'] = $this->generateUniqueSlug((string) $request->input('slug'), (int) $category->id);
+        }
+
+        $category->update($data);
+
+        return response()->json([
+            'message' => 'Category updated successfully',
+            'data' => $category,
+            'category' => $category,
+        ], 200);
     }
 
     /**
@@ -113,11 +157,10 @@ class BlogCategoryController extends Controller
      */
     public function list()
     {
-        $categories = BlogCategory::all();
+        $categories = BlogCategory::orderBy('id', 'asc')->get();
 
         return response()->json(['message' => 'Categories retrieved successfully', 'data' => $categories], 200);
     }
-
 
     /**
      * Reassign child categories and update the parent_id of the specified category.
@@ -131,7 +174,7 @@ class BlogCategoryController extends Controller
         }
 
         $request->validate([
-            'new_parent_id' => 'nullable|exists:categories,id|not_in:' . $id,
+            'new_parent_id' => 'nullable|exists:blog_categories,id|not_in:' . $id,
         ]);
 
         $newParentId = $request->input('new_parent_id'); // The new parent ID from the request
@@ -143,16 +186,13 @@ class BlogCategoryController extends Controller
             }
         }
 
-        if($newParentId){
+        if ($newParentId) {
             // Update the category's parent_id
             $category->update(['parent_id' => $newParentId]);
-        }else{
+        } else {
             $category->update(['parent_id' => null]);
-
         }
 
         return response()->json(['message' => 'Category updated successfully, and children reassigned', 'category' => $category], 200);
     }
-
-
 }

@@ -12,6 +12,7 @@ Route::prefix('admin')->group(function () {
             Route::get('/', [BlogPostController::class, 'index']);
             Route::post('/', [BlogPostController::class, 'store']);
             Route::get('{id}', [BlogPostController::class, 'show']);
+            Route::put('{id}', [BlogPostController::class, 'update']);
             Route::post('{id}', [BlogPostController::class, 'update']);
             Route::delete('{id}', [BlogPostController::class, 'destroy']);
 
