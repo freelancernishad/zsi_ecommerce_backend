@@ -4,6 +4,7 @@ namespace App\Http\Controllers\Common\Blogs\BlogPost;
 
 use App\Models\Blog\BlogPost as Article;
 use App\Models\Blog\BlogCategory as Category;
+use App\Services\FileSystem\FileUploadService;
 use Illuminate\Support\Str;
 use Illuminate\Http\Request;
 use App\Http\Controllers\Controller;
@@ -12,6 +13,42 @@ use App\Http\Requests\Common\Blogs\BlogPostStoreRequest;
 
 class BlogPostController extends Controller
 {
+    public function __construct(protected FileUploadService $fileUploadService)
+    {
+    }
+
+    public function uploadImage(Request $request)
+    {
+        $validator = Validator::make($request->all(), [
+            'image' => 'required|image|mimes:jpeg,png,jpg,webp,gif,avif|max:5120',
+            'folder' => 'nullable|in:banners,authors',
+        ]);
+
+        if ($validator->fails()) {
+            return response()->json([
+                'success' => false,
+                'message' => $validator->errors()->first('image') ?: 'Invalid image file.',
+                'errors' => $validator->errors(),
+            ], 422);
+        }
+
+        $folder = $request->input('folder') === 'authors' ? 'blogs/authors' : 'blogs/banners';
+
+        try {
+            $url = $this->fileUploadService->uploadFileToS3($request->file('image'), $folder);
+
+            return response()->json([
+                'success' => true,
+                'message' => 'Image uploaded successfully',
+                'data' => ['url' => $url],
+            ], 200);
+        } catch (\Throwable $e) {
+            return response()->json([
+                'success' => false,
+                'message' => 'S3 image upload failed: ' . $e->getMessage(),
+            ], 500);
+        }
+    }
     private function generateUniqueSlug(string $base, ?int $ignoreId = null): string
     {
         $slug = Str::slug($base);
@@ -39,17 +76,52 @@ class BlogPostController extends Controller
      */
     public function index(Request $request)
     {
-        $isAdmin = $request->is('api/admin/*') || $request->boolean('full');
+        if ($request->is('api/admin/*')) {
+            $articles = Article::with(['categories', 'author'])
+                ->orderByDesc('id')
+                ->get();
 
-        $articles = Article::with(['categories', 'author'])
-            ->orderByDesc('id')
-            ->get()
-            ->map(function ($article) use ($isAdmin) {
-                if (!$isAdmin) {
-                    $article->content = Str::limit(strip_tags((string) $article->content), 100);
-                }
-                return $article;
+            return response()->json([
+                'message' => 'Articles retrieved successfully',
+                'data' => $articles,
+            ], 200);
+        }
+
+        $query = Article::with(['categories', 'author'])
+            ->where('status', 'published');
+
+        if ($request->filled('category')) {
+            $categorySlug = (string) $request->input('category');
+            $query->whereHas('categories', function ($q) use ($categorySlug) {
+                $q->where('slug', $categorySlug);
             });
+        }
+
+        if ($request->filled('tag')) {
+            $tag = trim((string) $request->input('tag'));
+            $query->where('tags', 'like', '%' . $tag . '%');
+        }
+
+        if ($request->filled('search')) {
+            $search = trim((string) $request->input('search'));
+            $query->where(function ($q) use ($search) {
+                $q->where('title', 'like', '%' . $search . '%')
+                    ->orWhere('excerpt', 'like', '%' . $search . '%')
+                    ->orWhere('tags', 'like', '%' . $search . '%');
+            });
+        }
+
+        if ($request->input('sort') === 'popular') {
+            $query->orderByDesc('views')->orderByDesc('id');
+        } else {
+            $query->orderByDesc('published_at')->orderByDesc('id');
+        }
+
+        if ($request->filled('limit') && (int) $request->input('limit') > 0) {
+            $query->limit((int) $request->input('limit'));
+        }
+
+        $articles = $query->get();
 
         return response()->json([
             'message' => 'Articles retrieved successfully',
@@ -65,12 +137,17 @@ class BlogPostController extends Controller
         $slugSource = $request->input('slug') ?: $request->input('title');
         $slug = $this->generateUniqueSlug((string) $slugSource);
 
+        $bannerImage = $request->input('banner_image');
+        if ($request->hasFile('banner_image')) {
+            $bannerImage = $this->fileUploadService->uploadFileToS3($request->file('banner_image'), 'blogs/banners');
+        }
+
         $article = Article::create([
             'title' => $request->input('title'),
             'slug' => $slug,
             'excerpt' => $request->input('excerpt'),
             'content' => $request->input('content') ?? '',
-            'banner_image' => $request->input('banner_image'),
+            'banner_image' => $bannerImage,
             'author_id' => $request->input('author_id'),
             'status' => $request->input('status') ?? 'draft',
             'published_at' => $request->input('published_at'),
@@ -101,11 +178,70 @@ class BlogPostController extends Controller
     }
 
     /**
+     * Display the specified published article by slug with related articles.
+     */
+    public function showBySlug(Request $request, string $slug)
+    {
+        $article = Article::with(['categories', 'author'])
+            ->where('slug', $slug)
+            ->where('status', 'published')
+            ->first();
+
+        if (!$article) {
+            return response()->json(['message' => 'Article not found'], 404);
+        }
+
+        if (!$request->boolean('skip_view')) {
+            $article->increment('views');
+            $article->refresh();
+            $article->load(['categories', 'author']);
+        }
+
+        $categoryIds = $article->categories->pluck('id')->all();
+
+        $related = collect();
+        if (!empty($categoryIds)) {
+            $related = Article::with(['categories', 'author'])
+                ->where('status', 'published')
+                ->where('id', '!=', $article->id)
+                ->whereHas('categories', function ($q) use ($categoryIds) {
+                    $q->whereIn('blog_categories.id', $categoryIds);
+                })
+                ->orderByDesc('published_at')
+                ->orderByDesc('id')
+                ->limit(3)
+                ->get();
+        }
+
+        if ($related->count() < 3) {
+            $excludeIds = $related->pluck('id')->push($article->id)->all();
+            $more = Article::with(['categories', 'author'])
+                ->where('status', 'published')
+                ->whereNotIn('id', $excludeIds)
+                ->orderByDesc('published_at')
+                ->orderByDesc('id')
+                ->limit(3 - $related->count())
+                ->get();
+            $related = $related->merge($more);
+        }
+
+        return response()->json([
+            'message' => 'Article retrieved successfully',
+            'data' => $article,
+            'article' => $article,
+            'related_articles' => $related->values(),
+        ], 200);
+    }
+
+    /**
      * Display the specified article with its categories.
      */
     public function show($id)
     {
-        $article = Article::with(['categories', 'author'])->find($id);
+        $query = Article::with(['categories', 'author']);
+        $article = is_numeric($id)
+            ? $query->find($id)
+            : $query->where('slug', $id)->first();
 
         if (!$article) {
             return response()->json(['message' => 'Article not found'], 404);
@@ -132,12 +268,17 @@ class BlogPostController extends Controller
         $slugSource = $request->input('slug') ?: $article->slug;
         $slug = $this->generateUniqueSlug((string) $slugSource, (int) $article->id);
 
+        $bannerImage = $request->input('banner_image');
+        if ($request->hasFile('banner_image')) {
+            $bannerImage = $this->fileUploadService->uploadFileToS3($request->file('banner_image'), 'blogs/banners');
+        }
+
         $article->update([
             'title' => $request->input('title'),
             'slug' => $slug,
             'excerpt' => $request->input('excerpt'),
             'content' => $request->input('content') ?? '',
-            'banner_image' => $request->input('banner_image'),
+            'banner_image' => $bannerImage,
             'author_id' => $request->input('author_id'),
             'status' => $request->input('status') ?? $article->status,
             'published_at' => $request->input('published_at'),

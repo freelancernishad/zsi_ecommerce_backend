@@ -144,6 +144,11 @@ if (file_exists($BlogAuthorRoutes = __DIR__.'/Common/Blogs/BlogAuthorRoutes.php'
     require $BlogAuthorRoutes;
 }
 
+// Load BlogNewsletterRoutes
+if (file_exists($BlogNewsletterRoutes = __DIR__.'/Common/Blogs/BlogNewsletterRoutes.php')) {
+    require $BlogNewsletterRoutes;
+}
+
 // Load StripeRoutes
 if (file_exists($StripeRoutes = __DIR__.'/Gateways/stripe.php')) {
     Route::prefix('payment/stripe')->group(function () use ($StripeRoutes) {

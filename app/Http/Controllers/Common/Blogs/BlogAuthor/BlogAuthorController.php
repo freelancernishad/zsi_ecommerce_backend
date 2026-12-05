@@ -5,9 +5,14 @@ namespace App\Http\Controllers\Common\Blogs\BlogAuthor;
 use App\Http\Controllers\Controller;
 use App\Http\Requests\Common\Blogs\BlogAuthorStoreRequest;
 use App\Models\Blog\BlogAuthor;
+use App\Services\FileSystem\FileUploadService;
 
 class BlogAuthorController extends Controller
 {
+    public function __construct(protected FileUploadService $fileUploadService)
+    {
+    }
+
     private function normalizeSocials(?array $socials): array
     {
         $socials = $socials ?? [];
@@ -32,11 +37,16 @@ class BlogAuthorController extends Controller
 
     public function store(BlogAuthorStoreRequest $request)
     {
+        $avatarUrl = $request->input('avatar_url');
+        if ($request->hasFile('avatar_url')) {
+            $avatarUrl = $this->fileUploadService->uploadFileToS3($request->file('avatar_url'), 'blogs/authors');
+        }
+
         $author = BlogAuthor::create([
             'name' => $request->input('name'),
             'role' => $request->input('role'),
             'description' => $request->input('description'),
-            'avatar_url' => $request->input('avatar_url'),
+            'avatar_url' => $avatarUrl,
             'socials' => $this->normalizeSocials($request->input('socials')),
         ]);
 
@@ -68,11 +78,16 @@ class BlogAuthorController extends Controller
             return response()->json(['message' => 'Author not found'], 404);
         }
 
+        $avatarUrl = $request->input('avatar_url');
+        if ($request->hasFile('avatar_url')) {
+            $avatarUrl = $this->fileUploadService->uploadFileToS3($request->file('avatar_url'), 'blogs/authors');
+        }
+
         $author->update([
             'name' => $request->input('name'),
             'role' => $request->input('role'),
             'description' => $request->input('description'),
-            'avatar_url' => $request->input('avatar_url'),
+            'avatar_url' => $avatarUrl,
             'socials' => $this->normalizeSocials($request->input('socials')),
         ]);
 

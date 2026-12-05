@@ -17,7 +17,9 @@ class BlogAuthorStoreRequest extends FormRequest
             'name' => 'required|string|max:255',
             'role' => 'nullable|string|max:255',
             'description' => 'nullable|string',
-            'avatar_url' => 'nullable|string|max:2048',
+            'avatar_url' => $this->hasFile('avatar_url')
+                ? 'image|mimes:jpeg,png,jpg,webp,gif,avif|max:5120'
+                : 'nullable|string|max:2048',
             'socials' => 'nullable|array',
             'socials.twitter' => 'nullable|string|max:2048',
             'socials.linkedin' => 'nullable|string|max:2048',

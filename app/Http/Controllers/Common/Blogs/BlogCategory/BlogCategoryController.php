@@ -157,7 +157,11 @@ class BlogCategoryController extends Controller
      */
     public function list()
     {
-        $categories = BlogCategory::orderBy('id', 'asc')->get();
+        $categories = BlogCategory::withCount([
+            'blogs as posts_count' => fn ($q) => $q->where('status', 'published'),
+        ])
+            ->orderBy('id', 'asc')
+            ->get();
 
         return response()->json(['message' => 'Categories retrieved successfully', 'data' => $categories], 200);
     }

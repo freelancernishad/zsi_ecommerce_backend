@@ -7,6 +7,7 @@ use App\Http\Controllers\Common\Blogs\BlogPost\BlogPostController;
 
 Route::prefix('admin')->group(function () {
     Route::middleware(AuthenticateAdmin::class)->group(function () {
+        Route::post('blogs/upload-image', [BlogPostController::class, 'uploadImage']);
 
         Route::prefix('blogs/articles')->group(function () {
             Route::get('/', [BlogPostController::class, 'index']);
@@ -34,7 +35,8 @@ Route::prefix('user')->group(function () {
 
 Route::prefix('blogs/articles')->group(function () {
     Route::get('/', [BlogPostController::class, 'index']);
-    Route::get('{id}', [BlogPostController::class, 'show']);
+    Route::get('slug/{slug}', [BlogPostController::class, 'showBySlug']);
     Route::get('/by-category/with-child-articles', [BlogPostController::class, 'getArticlesByCategory']);
+    Route::get('{id}', [BlogPostController::class, 'show']);
 
 });

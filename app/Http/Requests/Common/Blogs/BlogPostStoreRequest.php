@@ -22,7 +22,9 @@ class BlogPostStoreRequest extends FormRequest
             'category_ids.*' => 'exists:blog_categories,id',
             'category_id' => 'nullable|exists:blog_categories,id',
             'author_id' => 'nullable|exists:blog_authors,id',
-            'banner_image' => 'nullable|string|max:2048',
+            'banner_image' => $this->hasFile('banner_image')
+                ? 'image|mimes:jpeg,png,jpg,webp,gif,avif|max:5120'
+                : 'nullable|string|max:2048',
             'status' => 'nullable|in:draft,published,scheduled,archived',
             'published_at' => 'nullable|date',
             'tags' => 'nullable|string',
