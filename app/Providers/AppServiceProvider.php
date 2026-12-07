@@ -9,7 +9,9 @@ use App\Models\SystemSetting;
 use App\Services\TenantDatabaseManager;
 use App\Services\TenantSettingsLoader;
 use Illuminate\Support\Collection;
+use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Event;
+use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\View;
 use Illuminate\Support\ServiceProvider;
 
@@ -317,7 +319,7 @@ class AppServiceProvider extends ServiceProvider
             $storeName = 'Online Store';
         }
 
-        $siteLogo = $stringOrEmpty($settings->get('site_logo'));
+        $siteLogo = trim($stringOrEmpty($settings->get('site_logo')), " \t\n\r\0\x0B\"'");
         $logoUrl = null;
         if ($siteLogo !== '') {
             $logoUrl = preg_match('#^https?://#i', $siteLogo) ? $siteLogo : url($siteLogo);
@@ -333,6 +335,134 @@ class AppServiceProvider extends ServiceProvider
             'logoUrl' => $logoUrl,
             'storeUrl' => $urls['storeUrl'],
             'adminUrl' => $urls['adminUrl'],
+        ];
+    }
+
+    /**
+     * Fetch and normalize a tenant email logo into an email-client-safe inline PNG/JPEG/GIF payload.
+     *
+     * @return array{data: string, mime: string, name: string}|null
+     */
+    public static function resolveInlineEmailLogo(?string $logoUrl): ?array
+    {
+        if (!is_string($logoUrl)) {
+            return null;
+        }
+
+        $url = trim($logoUrl, " \t\n\r\0\x0B\"'");
+        if ($url === '') {
+            return null;
+        }
+
+        $cacheKey = 'email_inline_logo:' . sha1($url);
+        try {
+            $cached = Cache::get($cacheKey);
+            if (is_array($cached) && !empty($cached['b64']) && !empty($cached['mime']) && !empty($cached['name'])) {
+                $decoded = base64_decode((string) $cached['b64'], true);
+                if (is_string($decoded) && $decoded !== '') {
+                    return [
+                        'data' => $decoded,
+                        'mime' => (string) $cached['mime'],
+                        'name' => (string) $cached['name'],
+                    ];
+                }
+            }
+        } catch (\Throwable $e) {
+            // Proceed without cache on cache failure
+        }
+
+        $bytes = null;
+        try {
+            $parsedPath = parse_url($url, PHP_URL_PATH);
+            $parsedHost = strtolower((string) parse_url($url, PHP_URL_HOST));
+            $appHost = strtolower((string) parse_url((string) config('app.url'), PHP_URL_HOST));
+
+            $isLocalUploadPath = is_string($parsedPath)
+                && (str_starts_with($parsedPath, '/uploads/') || str_starts_with($parsedPath, '/storage/'));
+
+            if ($isLocalUploadPath && (!preg_match('#^https?://#i', $url) || ($appHost !== '' && $parsedHost === $appHost) || self::isLocalhostUrl($url))) {
+                $localFile = public_path(ltrim($parsedPath, '/'));
+                if (is_file($localFile) && is_readable($localFile)) {
+                    $readBytes = @file_get_contents($localFile);
+                    if (is_string($readBytes) && $readBytes !== '') {
+                        $bytes = $readBytes;
+                    }
+                }
+            }
+
+            if ($bytes === null && preg_match('#^https?://#i', $url) && !self::isLocalhostUrl($url)) {
+                $response = Http::timeout(5)->get($url);
+                if ($response->successful()) {
+                    $body = $response->body();
+                    if (is_string($body) && $body !== '') {
+                        $bytes = $body;
+                    }
+                }
+            }
+        } catch (\Throwable $e) {
+            return null;
+        }
+
+        if (!is_string($bytes) || $bytes === '' || strlen($bytes) > 2 * 1024 * 1024) {
+            return null;
+        }
+
+        $info = @getimagesizefromstring($bytes);
+        if (!is_array($info) || empty($info['mime'])) {
+            return null;
+        }
+
+        $mime = strtolower((string) $info['mime']);
+        if ($mime === 'image/webp' || ($info[2] ?? null) === IMAGETYPE_WEBP) {
+            if (!function_exists('imagecreatefromstring') || !function_exists('imagepng')) {
+                return null;
+            }
+
+            $gd = @imagecreatefromstring($bytes);
+            if ($gd === false) {
+                return null;
+            }
+
+            imagealphablending($gd, false);
+            imagesavealpha($gd, true);
+            ob_start();
+            $ok = imagepng($gd, null, 6);
+            $pngBytes = ob_get_clean();
+            imagedestroy($gd);
+
+            if (!$ok || !is_string($pngBytes) || $pngBytes === '') {
+                return null;
+            }
+
+            $bytes = $pngBytes;
+            $mime = 'image/png';
+        }
+
+        $allowedMimes = [
+            'image/png' => 'logo.png',
+            'image/jpeg' => 'logo.jpg',
+            'image/gif' => 'logo.gif',
+        ];
+        if (!isset($allowedMimes[$mime])) {
+            return null;
+        }
+
+        $filename = $allowedMimes[$mime];
+
+        try {
+            Cache::put($cacheKey, [
+                'b64' => base64_encode($bytes),
+                'mime' => $mime,
+                'name' => $filename,
+            ], now()->addHours(6));
+        } catch (\Throwable $e) {
+            // Ignore cache write errors
+        }
+
+        return [
+            'data' => $bytes,
+            'mime' => $mime,
+            'name' => $filename,
         ];
     }
 

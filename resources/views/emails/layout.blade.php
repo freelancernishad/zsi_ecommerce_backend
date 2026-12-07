@@ -144,12 +144,21 @@
         <div class="email-card">
             <!-- Header -->
             <div class="email-header">
-                @if(!empty($logoUrl))
-                    <a href="{{ $storeUrl ?? config('app.url') }}" style="display: inline-block; text-decoration: none;">
-                        <img src="{{ $logoUrl }}" alt="{{ $storeName ?? config('app.name') }}" style="height: 45px; width: auto; display: block; margin: 0 auto;" />
+                @php
+                    $resolvedLogoSrc = $logoUrl ?? null;
+                    if (!empty($logoUrl) && isset($message) && method_exists($message, 'embedData')) {
+                        $inlineLogo = \App\Providers\AppServiceProvider::resolveInlineEmailLogo($logoUrl);
+                        if ($inlineLogo !== null) {
+                            $resolvedLogoSrc = $message->embedData($inlineLogo['data'], $inlineLogo['name'], $inlineLogo['mime']);
+                        }
+                    }
+                @endphp
+                @if(!empty($resolvedLogoSrc))
+                    <a href="{{ $storeUrl ?? config('app.url') }}" target="_blank" rel="noopener noreferrer" style="display: inline-block; text-decoration: none;">
+                        <img src="{{ $resolvedLogoSrc }}" alt="{{ $storeName ?? config('app.name') }}" height="45" border="0" style="height: 45px; max-height: 45px; width: auto; display: block; margin: 0 auto; border: 0;" />
                     </a>
                 @else
-                    <a href="{{ $storeUrl ?? config('app.url') }}" style="font-size: 24px; font-weight: 800; color: #eab308; text-decoration: none; letter-spacing: -0.5px;">
+                    <a href="{{ $storeUrl ?? config('app.url') }}" target="_blank" rel="noopener noreferrer" style="font-size: 24px; font-weight: 800; color: #eab308; text-decoration: none; letter-spacing: -0.5px;">
                         {{ $storeName ?? config('app.name') }}
                     </a>
                 @endif

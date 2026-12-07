@@ -3,13 +3,18 @@
 namespace Tests\Feature;
 
 use App\Http\Controllers\Admin\Settings\AdminSiteSettingController;
+use App\Mail\PasswordResetMail;
 use App\Models\SiteSetting;
 use App\Models\SystemSetting;
+use App\Models\User;
+use App\Providers\AppServiceProvider;
 use App\Services\TenantSettingsLoader;
 use Illuminate\Database\Schema\Blueprint;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Config;
+use Illuminate\Support\Facades\Http;
+use Illuminate\Support\Facades\Mail;
 use Illuminate\Support\Facades\Schema;
 use Tests\TestCase;
 
@@ -187,5 +192,43 @@ class EmailSettingsConfigTest extends TestCase
         $this->assertSame('env-secret', Config::get('mail.mailers.smtp.password'));
         $this->assertSame('developer@zsi.ai', Config::get('mail.from.address'));
         $this->assertSame('Ecommerce', Config::get('mail.from.name'));
+    }
+
+    public function test_webp_email_logo_is_converted_to_png_and_embedded_inline_in_sent_email(): void
+    {
+        $img = imagecreatetruecolor(10, 10);
+        ob_start();
+        imagewebp($img);
+        $webpBytes = (string) ob_get_clean();
+        imagedestroy($img);
+
+        Http::fake([
+            'https://cdn.example.com/logo.webp' => Http::response($webpBytes, 200, ['Content-Type' => 'image/webp']),
+        ]);
+
+        $inline = AppServiceProvider::resolveInlineEmailLogo('https://cdn.example.com/logo.webp');
+        $this->assertNotNull($inline);
+        $this->assertSame('image/png', $inline['mime']);
+        $this->assertSame('logo.png', $inline['name']);
+        $this->assertStringStartsWith("\x89PNG\r\n\x1a\n", $inline['data']);
+
+        SiteSetting::setValue('store_name', 'GoldenMark');
+        SiteSetting::setValue('store_url', 'https://goldenmarkstore.com');
+        SiteSetting::setValue('site_logo', 'https://cdn.example.com/logo.webp');
+
+        $user = new User(['name' => 'Nishad', 'email' => 'nishad@example.com']);
+        $mailer = Mail::mailer('array');
+        $mailer->getSymfonyTransport()->flush();
+        $mailer->to('nishad@example.com')->send(new PasswordResetMail($user, 'https://goldenmarkstore.com/reset', '289096'));
+
+        $messages = $mailer->getSymfonyTransport()->messages();
+        $this->assertCount(1, $messages);
+
+        $rawMessage = $messages[0]->toString();
+        $htmlBody = (string) $messages[0]->getOriginalMessage()->getHtmlBody();
+        $this->assertStringContainsString('src="cid:', $htmlBody);
+        $this->assertStringContainsString('Content-Type: image/png', $rawMessage);
+        $this->assertStringContainsString('Content-Disposition: inline', $rawMessage);
+        $this->assertStringNotContainsString('https://cdn.example.com/logo.webp', $htmlBody);
     }
 }
