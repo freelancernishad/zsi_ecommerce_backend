@@ -3,6 +3,7 @@
 namespace App\Services;
 
 use App\Models\AllowedOrigin;
+use App\Models\SiteSetting;
 use App\Models\SystemSetting;
 use Illuminate\Database\QueryException;
 use Illuminate\Support\Collection;
@@ -31,11 +32,21 @@ class TenantSettingsLoader
     }
 
     /**
+     * Cache key for the current or specified tenant's site_settings (email group).
+     */
+    public static function siteEmailCacheKey(?string $database = null): string
+    {
+        $db = $database ?: TenantDatabaseManager::currentDatabase();
+        return 'site_email_settings:' . ($db !== '' ? $db : 'default');
+    }
+
+    /**
      * Clear the cached system settings for the current or specified tenant.
      */
     public static function clearSettingsCache(?string $database = null): void
     {
         Cache::forget(self::settingsCacheKey($database));
+        Cache::forget(self::siteEmailCacheKey($database));
         Cache::forget('system_settings');
     }
 
@@ -64,8 +75,18 @@ class TenantSettingsLoader
                 Config::set($key, $value);
             }
 
+            $siteEmailSettings = collect();
+            try {
+                $siteEmailSettings = Cache::rememberForever(self::siteEmailCacheKey($dbKey), function () {
+                    return SiteSetting::where('group', 'email')->get()->pluck('value', 'key');
+                });
+            } catch (\Throwable $e) {
+                // Ignore when site_settings table is not available yet.
+            }
+
+            self::configureMailSettings($settings, $siteEmailSettings);
+
             if ($settings->isNotEmpty()) {
-                self::configureMailSettings($settings);
                 self::configureStripeSettings($settings);
                 self::configureAwsSettings($settings);
                 self::configureJwtSettings($settings);
@@ -81,27 +102,112 @@ class TenantSettingsLoader
     }
 
     /**
-     * Configure mail settings dynamically.
+     * Configure mail settings dynamically (preferring tenant site_settings email config over system_settings).
      */
-    protected static function configureMailSettings(Collection $settings): void
+    protected static function configureMailSettings(Collection $settings, ?Collection $siteEmailSettings = null): void
     {
-        $mailer = $settings->get('MAIL_MAILER', 'smtp');
+        $pick = static function (string $siteKey, string $sysKey, $default = null, bool $trimValue = true) use ($settings, $siteEmailSettings) {
+            $siteVal = $siteEmailSettings?->get($siteKey);
+            if (is_scalar($siteVal)) {
+                $str = (string) $siteVal;
+                if (($trimValue ? trim($str) : $str) !== '') {
+                    return $trimValue ? trim($str) : $str;
+                }
+            }
+
+            $sysVal = $settings->get($sysKey);
+            if (is_scalar($sysVal)) {
+                $str = (string) $sysVal;
+                if (($trimValue ? trim($str) : $str) !== '') {
+                    return $trimValue ? trim($str) : $str;
+                }
+            }
+
+            return $default;
+        };
+
+        $fallback = config('mail.fallback', []);
+
+        $mailer = $pick('mail_mailer', 'MAIL_MAILER', null);
+        $host = $pick('mail_host', 'MAIL_HOST');
+        $port = $pick('mail_port', 'MAIL_PORT');
+        $username = $pick('mail_username', 'MAIL_USERNAME');
+        $password = $pick('mail_password', 'MAIL_PASSWORD', null, false);
+        $rawEncryption = $pick('mail_encryption', 'MAIL_ENCRYPTION');
+        $fromAddress = $pick('mail_from_address', 'MAIL_FROM_ADDRESS');
+        $fromName = $pick('mail_from_name', 'MAIL_FROM_NAME');
+
+        $hasCustomHost = $host !== null;
+        if (!$hasCustomHost) {
+            $mailer = $mailer ?? ($fallback['mailer'] ?? 'smtp');
+            $host = $fallback['host'] ?? 'mail.privateemail.com';
+            $port = $port ?? ($fallback['port'] ?? 465);
+            $rawEncryption = $rawEncryption ?? ($fallback['encryption'] ?? 'ssl');
+            $username = $username ?? ($fallback['username'] ?? 'developer@zsi.ai');
+
+            $fallbackPassword = $fallback['password'] ?? null;
+            if ($password === null && is_scalar($fallbackPassword) && (string) $fallbackPassword !== '') {
+                $password = (string) $fallbackPassword;
+            }
+        } else {
+            $mailer = $mailer ?? ($fallback['mailer'] ?? 'smtp');
+        }
+
+        if ($fromAddress === null && !empty($fallback['from_address'])) {
+            $fromAddress = (string) $fallback['from_address'];
+        }
+        if ($fromName === null && !empty($fallback['from_name'])) {
+            $fromName = (string) $fallback['from_name'];
+        }
+
         Config::set('mail.default', $mailer);
 
         if ($mailer === 'smtp') {
-            Config::set('mail.mailers.smtp.host', $settings->get('MAIL_HOST'));
-            Config::set('mail.mailers.smtp.port', $settings->get('MAIL_PORT'));
-            Config::set('mail.mailers.smtp.username', $settings->get('MAIL_USERNAME'));
-            Config::set('mail.mailers.smtp.password', $settings->get('MAIL_PASSWORD'));
-            Config::set('mail.mailers.smtp.encryption', $settings->get('MAIL_ENCRYPTION'));
+            if ($host !== null) {
+                Config::set('mail.mailers.smtp.host', $host);
+            }
+            if ($port !== null) {
+                Config::set('mail.mailers.smtp.port', is_numeric($port) ? (int) $port : $port);
+            }
+            if ($username !== null) {
+                Config::set('mail.mailers.smtp.username', $username);
+            }
+            if ($password !== null) {
+                Config::set('mail.mailers.smtp.password', $password);
+            }
+
+            $encryption = is_string($rawEncryption) ? strtolower($rawEncryption) : null;
+            if ($encryption === '' || $encryption === 'null' || $encryption === 'none') {
+                $encryption = null;
+            }
+
+            if ($encryption === 'ssl' || $encryption === 'smtps') {
+                $scheme = 'smtps';
+            } elseif ($encryption === 'tls') {
+                $scheme = 'smtp';
+            } else {
+                $scheme = ((int) $port === 465) ? 'smtps' : 'smtp';
+            }
+
+            Config::set('mail.mailers.smtp.scheme', $scheme);
+            Config::set('mail.mailers.smtp.encryption', $encryption);
         }
 
-        Config::set('mail.from.address', $settings->get('MAIL_FROM_ADDRESS'));
-        Config::set('mail.from.name', $settings->get('MAIL_FROM_NAME'));
+        if ($fromAddress !== null) {
+            Config::set('mail.from.address', $fromAddress);
+        }
+        if ($fromName !== null) {
+            Config::set('mail.from.name', $fromName);
+        }
 
         if (app()->resolved('mail.manager')) {
             try {
-                app('mail.manager')->purge();
+                $mailManager = app('mail.manager');
+                if (method_exists($mailManager, 'forgetMailers')) {
+                    $mailManager->forgetMailers();
+                }
+                $mailManager->purge($mailer);
+                $mailManager->purge();
             } catch (\Throwable $e) {
                 Log::warning('Failed to purge mail manager after tenant switch: ' . $e->getMessage());
             }

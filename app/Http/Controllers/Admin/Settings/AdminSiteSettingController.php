@@ -4,12 +4,24 @@ namespace App\Http\Controllers\Admin\Settings;
 
 use App\Http\Controllers\Controller;
 use App\Models\SiteSetting;
+use App\Models\SystemSetting;
+use App\Services\TenantSettingsLoader;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Validator;
 use Illuminate\Support\Str;
 
 class AdminSiteSettingController extends Controller
 {
+    private const EMAIL_SETTING_MAP = [
+        'mail_mailer' => 'MAIL_MAILER',
+        'mail_host' => 'MAIL_HOST',
+        'mail_port' => 'MAIL_PORT',
+        'mail_username' => 'MAIL_USERNAME',
+        'mail_password' => 'MAIL_PASSWORD',
+        'mail_encryption' => 'MAIL_ENCRYPTION',
+        'mail_from_address' => 'MAIL_FROM_ADDRESS',
+        'mail_from_name' => 'MAIL_FROM_NAME',
+    ];
     /**
      * Display a listing of site settings by group.
      *
@@ -32,6 +44,21 @@ class AdminSiteSettingController extends Controller
                 ->first();
             $jitRaw = $jitSetting ? $jitSetting->value : '0';
             $formattedSettings['amazon_sync_on_product_view'] = in_array((string) $jitRaw, ['1', 'true'], true) ? '1' : '0';
+        }
+
+        if ($group === 'email') {
+            $systemEmailSettings = SystemSetting::whereIn('key', array_values(self::EMAIL_SETTING_MAP))
+                ->pluck('value', 'key');
+
+            foreach (self::EMAIL_SETTING_MAP as $siteKey => $sysKey) {
+                $current = $formattedSettings[$siteKey] ?? null;
+                if ($current === null || trim((string) $current) === '') {
+                    $fallback = $systemEmailSettings->get($sysKey);
+                    if ($fallback !== null && (string) $fallback !== '') {
+                        $formattedSettings[$siteKey] = (string) $fallback;
+                    }
+                }
+            }
         }
 
         return response()->json([
@@ -57,6 +84,20 @@ class AdminSiteSettingController extends Controller
                 ['key' => $key],
                 ['value' => $value, 'group' => $group]
             );
+        }
+
+        if ($group === 'email') {
+            foreach (self::EMAIL_SETTING_MAP as $siteKey => $sysKey) {
+                if (array_key_exists($siteKey, $settingsData)) {
+                    SystemSetting::updateOrCreate(
+                        ['key' => $sysKey],
+                        ['value' => (string) ($settingsData[$siteKey] ?? '')]
+                    );
+                }
+            }
+
+            TenantSettingsLoader::clearSettingsCache();
+            TenantSettingsLoader::applyForCurrentTenant();
         }
 
         if ($group === 'amazon' && array_key_exists('amazon_sync_on_product_view', $settingsData)) {

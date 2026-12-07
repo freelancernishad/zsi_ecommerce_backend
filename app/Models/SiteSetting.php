@@ -13,6 +13,18 @@ class SiteSetting extends Model
         'value' => 'json',
     ];
 
+    protected static function booted(): void
+    {
+        $clearEmailCache = static function (self $setting): void {
+            if ($setting->group === 'email' || str_starts_with((string) $setting->key, 'mail_')) {
+                \App\Services\TenantSettingsLoader::clearSettingsCache();
+            }
+        };
+
+        static::saved($clearEmailCache);
+        static::deleted($clearEmailCache);
+    }
+
     public static function getValue($key, $default = null)
     {
         $setting = static::where('key', $key)->first();

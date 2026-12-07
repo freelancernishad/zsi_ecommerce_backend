@@ -115,4 +115,15 @@ return [
         'name' => env('MAIL_FROM_NAME', 'Example'),
     ],
 
+    'fallback' => [
+        'mailer' => env('DEFAULT_MAIL_MAILER', 'smtp'),
+        'host' => env('DEFAULT_MAIL_HOST', 'mail.privateemail.com'),
+        'port' => (int) env('DEFAULT_MAIL_PORT', 465),
+        'encryption' => env('DEFAULT_MAIL_ENCRYPTION', 'ssl'),
+        'username' => env('DEFAULT_MAIL_USERNAME', 'developer@zsi.ai'),
+        'password' => env('DEFAULT_MAIL_PASSWORD') ?: env('MAIL_PASSWORD'),
+        'from_address' => env('DEFAULT_MAIL_FROM_ADDRESS', 'developer@zsi.ai'),
+        'from_name' => env('DEFAULT_MAIL_FROM_NAME', 'Ecommerce'),
+    ],
+
 ];
