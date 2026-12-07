@@ -67,45 +67,41 @@ class OrderController extends Controller
 
     public function show(Request $request, $id)
     {
-        $user = auth('api')->user() ?? Auth::user();
-        // Base query for orders with relationships
-        $baseQuery = Order::with(['items.product.images', 'items.variant', 'shippingAddress', 'statusHistories']);
-
-        if ($user) {
-            $this->scopeOrdersToUser($baseQuery, $user, true);
+        $cleanId = ltrim(trim((string) $id), '#');
+        if ($cleanId === '') {
+            return response()->json(['status' => 'error', 'message' => 'Order not found'], 404);
         }
+
+        $user = auth('api')->user() ?? Auth::user();
+        $relations = ['items.product.images', 'items.variant', 'shippingAddress', 'statusHistories'];
 
         $order = null;
 
-        // 1. If numeric, search by ID
-        if (is_numeric($id)) {
-            $order = (clone $baseQuery)->where('id', (int) $id)->first();
+        // 1. Numeric ID lookup remains scoped to the authenticated user (plus guest orders)
+        if (ctype_digit($cleanId)) {
+            $numericQuery = Order::with($relations);
+            if ($user) {
+                $this->scopeOrdersToUser($numericQuery, $user, true);
+            }
+            $order = $numericQuery->where('id', (int) $cleanId)->first();
         }
 
-        // 2. Search by order_number or transaction_id or payment_details
+        // 2. Lookup by order_number (case-insensitive) or gateway transaction/session IDs
+        // without user scoping so email tracking links work even if logged into a different account.
         if (!$order) {
-            $order = (clone $baseQuery)->where(function($q) use ($id) {
-                $q->where('order_number', $id)
-                  ->orWhere('transaction_id', $id)
-                  ->orWhere('payment_details->zsi_pay_session_id', $id)
-                  ->orWhere('payment_details->zsi_pay_provider_tx_id', $id);
+            $lowerId = strtolower($cleanId);
+            $order = Order::with($relations)->where(function ($q) use ($cleanId, $lowerId) {
+                $q->whereRaw('LOWER(order_number) = ?', [$lowerId])
+                  ->orWhere('transaction_id', $cleanId)
+                  ->orWhere('payment_details->zsi_pay_session_id', $cleanId)
+                  ->orWhere('payment_details->zsi_pay_provider_tx_id', $cleanId);
             })->first();
-        }
-
-        // 3. Fallback for ZSI Pay / external gateway redirects without direct order ID
-        if (!$order) {
-            $order = (clone $baseQuery)->latest('id')->first();
-        }
-
-        // 4. Absolute fallback for guest / anonymous checkout redirects
-        if (!$order) {
-            $order = Order::with(['items.product.images', 'items.variant', 'shippingAddress', 'statusHistories'])->latest('id')->first();
         }
 
         if (!$order) {
             return response()->json(['status' => 'error', 'message' => 'Order not found'], 404);
         }
-        
+
         return response()->json(['status' => 'success', 'data' => $order]);
     }
 

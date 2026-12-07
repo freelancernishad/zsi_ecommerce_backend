@@ -68,13 +68,22 @@ class AppServiceProvider extends ServiceProvider
             return null;
         }
 
-        $trimmed = trim($raw);
+        $trimmed = trim($raw, " \t\n\r\0\x0B\"'");
         if ($trimmed === '') {
             return null;
         }
 
         if (!preg_match('#^https?://#i', $trimmed)) {
             $trimmed = 'https://' . ltrim($trimmed, '/');
+        }
+
+        if (filter_var($trimmed, FILTER_VALIDATE_URL) === false) {
+            return null;
+        }
+
+        $host = parse_url($trimmed, PHP_URL_HOST);
+        if (!is_string($host) || trim($host) === '') {
+            return null;
         }
 
         return rtrim($trimmed, '/');
@@ -113,19 +122,22 @@ class AppServiceProvider extends ServiceProvider
 
         $storeUrl = null;
         $storeCandidates = [
-            $systemSettings->get('FRONTEND_URL'),
-            $systemSettings->get('STORE_URL'),
-            $systemSettings->get('store_url'),
             $settings->get('store_url'),
             $settings->get('canonical_url'),
+            $systemSettings->get('STORE_URL'),
+            $systemSettings->get('store_url'),
+            $systemSettings->get('FRONTEND_URL'),
         ];
 
         foreach ($storeCandidates as $candidate) {
             if (is_string($candidate)) {
                 $normalized = self::normalizeBaseUrl($candidate);
-                if ($normalized !== null && !self::isLocalhostUrl($normalized)) {
-                    $storeUrl = $normalized;
-                    break;
+                if ($normalized !== null) {
+                    $candidateHost = (string) parse_url($normalized, PHP_URL_HOST);
+                    if (!self::isLocalhostUrl($normalized) && self::isPublicStorefrontHost($candidateHost)) {
+                        $storeUrl = $normalized;
+                        break;
+                    }
                 }
             }
         }
@@ -140,8 +152,11 @@ class AppServiceProvider extends ServiceProvider
             }
             if (is_array($siteFooter) && !empty($siteFooter['website']) && is_string($siteFooter['website'])) {
                 $normalizedFooterUrl = self::normalizeBaseUrl($siteFooter['website']);
-                if ($normalizedFooterUrl !== null && !self::isLocalhostUrl($normalizedFooterUrl)) {
-                    $storeUrl = $normalizedFooterUrl;
+                if ($normalizedFooterUrl !== null) {
+                    $footerHost = (string) parse_url($normalizedFooterUrl, PHP_URL_HOST);
+                    if (!self::isLocalhostUrl($normalizedFooterUrl) && self::isPublicStorefrontHost($footerHost)) {
+                        $storeUrl = $normalizedFooterUrl;
+                    }
                 }
             }
         }

@@ -108,13 +108,17 @@
     </div>
     @endif
 
-    <div class="btn-container">
-        <a href="{{ $trackOrderUrl }}" class="btn-primary">Track Your Order</a>
-    </div>
+    <table role="presentation" cellpadding="0" cellspacing="0" border="0" align="center" style="margin: 28px auto 16px auto;">
+        <tr>
+            <td align="center" bgcolor="#eab308" style="border-radius: 10px; background-color: #eab308;">
+                <a href="{{ $trackOrderUrl }}" target="_blank" rel="noopener noreferrer" class="btn-primary" style="display: inline-block; background-color: #eab308; color: #ffffff !important; font-size: 15px; font-weight: 700; text-decoration: none; padding: 13px 32px; border-radius: 10px; border: 1px solid #eab308; mso-padding-alt: 0;">Track Your Order</a>
+            </td>
+        </tr>
+    </table>
 
     @if(!empty($order->user_id))
-    <p style="text-align: center; font-size: 13px; margin-top: -10px;">
-        Or <a href="{{ $myOrdersUrl }}" style="color: #2563eb; text-decoration: none; font-weight: 600;">view your order history</a> in your account.
+    <p style="text-align: center; font-size: 13px; margin-top: 8px; margin-bottom: 20px;">
+        Or <a href="{{ $myOrdersUrl }}" target="_blank" rel="noopener noreferrer" style="color: #2563eb; text-decoration: none; font-weight: 600;">view your order history</a> in your account.
     </p>
     @endif
 
