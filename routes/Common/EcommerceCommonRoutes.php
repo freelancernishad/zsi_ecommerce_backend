@@ -25,4 +25,6 @@ Route::prefix('ecommerce')->group(function () {
     Route::get('tax-rates', [\App\Http\Controllers\Ecommerce\EcommerceSettingController::class, 'getTaxRates']);
     Route::post('track', [ActivityController::class, 'track']);
     Route::get('pages/{slug}', [\App\Http\Controllers\Admin\Pages\PageController::class, 'getBySlug']);
+    Route::get('page-meta', [\App\Http\Controllers\Ecommerce\EcommercePageSeoController::class, 'showByPath']);
+    Route::post('page-meta/discover', [\App\Http\Controllers\Ecommerce\EcommercePageSeoController::class, 'autoDiscover']);
 });

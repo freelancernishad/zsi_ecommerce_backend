@@ -4,8 +4,12 @@ namespace App\Providers;
 
 use App\Events\StripePaymentEvent;
 use App\Listeners\CheckStripePaymentStatus;
+use App\Models\Blog\BlogPost;
+use App\Models\Page;
 use App\Models\SiteSetting;
 use App\Models\SystemSetting;
+use App\Observers\PageSeoBlogPostObserver;
+use App\Observers\PageSeoPageObserver;
 use App\Services\TenantDatabaseManager;
 use App\Services\TenantSettingsLoader;
 use Illuminate\Support\Collection;
@@ -62,6 +66,10 @@ class AppServiceProvider extends ServiceProvider
             StripePaymentEvent::class,
             [CheckStripePaymentStatus::class, 'handle']
         );
+
+        // Auto-sync CMS pages & blog posts to page_seo_metas per tenant
+        Page::observe(PageSeoPageObserver::class);
+        BlogPost::observe(PageSeoBlogPostObserver::class);
     }
 
     private static function normalizeBaseUrl(?string $raw): ?string

@@ -32,6 +32,14 @@ Route::prefix('admin/settings')->group(function () {
     Route::post('/site-settings/update', [\App\Http\Controllers\Admin\Settings\AdminSiteSettingController::class, 'update']);
     Route::post('/site-settings/upload-font', [\App\Http\Controllers\Admin\Settings\AdminSiteSettingController::class, 'uploadFont']);
 
+    // Page Meta & Schema (JSON-LD) SEO Routes
+    Route::get('/page-meta', [\App\Http\Controllers\Admin\Settings\AdminPageSeoMetaController::class, 'index']);
+    Route::get('/page-meta/product-overrides', [\App\Http\Controllers\Admin\Settings\AdminPageSeoMetaController::class, 'productOverrides']);
+    Route::post('/page-meta', [\App\Http\Controllers\Admin\Settings\AdminPageSeoMetaController::class, 'upsert']);
+    Route::put('/page-meta/{id}', [\App\Http\Controllers\Admin\Settings\AdminPageSeoMetaController::class, 'upsert']);
+    Route::delete('/page-meta/{id}', [\App\Http\Controllers\Admin\Settings\AdminPageSeoMetaController::class, 'destroy']);
+    Route::post('/page-meta/sync', [\App\Http\Controllers\Admin\Settings\AdminPageSeoMetaController::class, 'sync']);
+
     // Inventory Auto-Sync & Stock Monitoring Routes
     Route::prefix('inventory-sync')->group(function () {
         Route::get('/status', [\App\Http\Controllers\Admin\InventorySyncController::class, 'status']);
