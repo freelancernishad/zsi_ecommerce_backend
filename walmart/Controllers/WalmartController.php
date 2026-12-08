@@ -179,6 +179,25 @@ class WalmartController extends Controller
     }
 
     /**
+     * GET /api/admin/walmart/categories
+     */
+    public function categories(): JsonResponse
+    {
+        try {
+            /** @var \Walmart\Services\Providers\WalmartIoProvider $ioProvider */
+            $ioProvider = app(\Walmart\Services\Providers\WalmartIoProvider::class);
+            $categories = $ioProvider->getTaxonomyCategories();
+
+            return response()->json([
+                'success' => true,
+                'data' => $categories,
+            ]);
+        } catch (Throwable $e) {
+            return $this->errorResponse($e);
+        }
+    }
+
+    /**
      * GET /api/admin/walmart/search
      */
     public function search(Request $request): JsonResponse
@@ -195,6 +214,11 @@ class WalmartController extends Controller
             'page' => 'nullable|integer|min:1|max:100',
             'size' => 'nullable|integer|min:1|max:50',
             'sort' => 'nullable|string|max:50',
+            'category_id' => 'nullable|string|max:80',
+            'brand' => 'nullable|string|max:120',
+            'min_price' => 'nullable|numeric|min:0|max:1000000',
+            'max_price' => 'nullable|numeric|min:0|max:1000000',
+            'in_stock_only' => 'nullable',
         ]);
 
         if (empty($validated['query']) && !empty($validated['keyword'])) {

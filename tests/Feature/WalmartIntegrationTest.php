@@ -926,6 +926,88 @@ class WalmartIntegrationTest extends TestCase
         $this->assertSame(0, (int) $checkoutRes['stock_quantity']);
     }
 
+    public function test_walmart_search_filters_and_taxonomy_categories(): void
+    {
+        $this->configureMockWalmartIo();
+
+        Http::fake([
+            'https://developer.api.walmart.com/api-proxy/service/affil/product/v2/taxonomy*' => Http::response([
+                'categories' => [
+                    ['id' => '4044', 'name' => 'Home', 'path' => 'Home', 'children' => []],
+                    ['id' => '5438', 'name' => 'Clothing', 'path' => 'Clothing', 'children' => []],
+                ],
+            ], 200),
+            'https://developer.api.walmart.com/api-proxy/service/affil/product/v2/search*' => Http::response([
+                'totalResults' => 3,
+                'items' => [
+                    [
+                        'itemId' => 810001,
+                        'name' => 'Hanes Hoodie Mid',
+                        'brandName' => 'Hanes',
+                        'salePrice' => 24.00,
+                        'availableOnline' => true,
+                        'maxItemsInOrder' => 12,
+                    ],
+                    [
+                        'itemId' => 810002,
+                        'name' => 'Hanes Hoodie Low',
+                        'brandName' => 'Hanes',
+                        'salePrice' => 15.00,
+                        'availableOnline' => true,
+                        'maxItemsInOrder' => 12,
+                    ],
+                    [
+                        'itemId' => 810003,
+                        'name' => 'Hanes Hoodie OOS',
+                        'brandName' => 'Hanes',
+                        'salePrice' => 18.00,
+                        'availableOnline' => false,
+                        'stock' => 'Not available',
+                    ],
+                ],
+            ], 200),
+        ]);
+
+        // 1. Taxonomy categories endpoint (sorted alphabetically)
+        $catRes = $this->getJson('/api/admin/walmart/categories');
+        $catRes->assertOk()
+            ->assertJsonPath('isError', false)
+            ->assertJsonPath('data.0.id', '5438')
+            ->assertJsonPath('data.0.name', 'Clothing')
+            ->assertJsonPath('data.1.id', '4044');
+
+        // 2. Search with category_id, brand, min/max price, in_stock_only, and price_asc sort
+        /** @var WalmartProductService $productService */
+        $productService = app(WalmartProductService::class);
+        $res = $productService->search([
+            'query' => 'hoodie',
+            'category_id' => '5438',
+            'brand' => 'Hanes',
+            'min_price' => 10,
+            'max_price' => 30,
+            'in_stock_only' => true,
+            'sort' => 'price_asc',
+        ]);
+
+        $this->assertCount(2, $res->items);
+        $this->assertSame('810002', $res->items[0]->productId);
+        $this->assertSame(15.00, $res->items[0]->price);
+        $this->assertSame('810001', $res->items[1]->productId);
+        $this->assertSame(24.00, $res->items[1]->price);
+
+        Http::assertSent(function ($request) {
+            if (!str_contains($request->url(), '/search')) {
+                return false;
+            }
+            $data = $request->data();
+            return ($data['categoryId'] ?? null) === '5438'
+                && ($data['facet'] ?? null) === 'on'
+                && ($data['facet.filter'] ?? null) === 'brand:Hanes'
+                && ($data['facet.range'] ?? null) === 'price:[10 TO 30]'
+                && !array_key_exists('order', $data);
+        });
+    }
+
     protected function configureMockWalmartIo(): void
     {
         app(WalmartAuthService::class)->saveSettings([

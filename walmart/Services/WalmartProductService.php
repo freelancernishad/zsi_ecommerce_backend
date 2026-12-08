@@ -27,6 +27,11 @@ class WalmartProductService
             'page' => max(1, (int) ($criteria['page'] ?? 1)),
             'size' => max(1, min(50, (int) ($criteria['size'] ?? 20))),
             'sort' => isset($criteria['sort']) && trim((string) $criteria['sort']) !== '' ? trim((string) $criteria['sort']) : null,
+            'category_id' => isset($criteria['category_id']) && trim((string) $criteria['category_id']) !== '' ? trim((string) $criteria['category_id']) : null,
+            'brand' => isset($criteria['brand']) && trim((string) $criteria['brand']) !== '' ? WalmartHelper::sanitizeText((string) $criteria['brand'], 120) : null,
+            'min_price' => isset($criteria['min_price']) && $criteria['min_price'] !== '' && is_numeric($criteria['min_price']) ? (float) $criteria['min_price'] : null,
+            'max_price' => isset($criteria['max_price']) && $criteria['max_price'] !== '' && is_numeric($criteria['max_price']) ? (float) $criteria['max_price'] : null,
+            'in_stock_only' => filter_var($criteria['in_stock_only'] ?? false, FILTER_VALIDATE_BOOLEAN),
         ];
 
         if (!empty($criteria['url'])) {

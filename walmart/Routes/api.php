@@ -10,6 +10,7 @@ Route::prefix('api/admin/walmart')->middleware(AuthenticateAdmin::class)->group(
     Route::get('/status', [WalmartController::class, 'status']);
     Route::post('/test-connection', [WalmartController::class, 'testConnection']);
     Route::get('/stores', [WalmartController::class, 'nearbyStores']);
+    Route::get('/categories', [WalmartController::class, 'categories']);
 
     Route::get('/search', [WalmartController::class, 'search']);
     Route::get('/preview', [WalmartController::class, 'preview']);

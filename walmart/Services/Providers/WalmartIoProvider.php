@@ -142,9 +142,37 @@ class WalmartIoProvider extends AbstractWalmartProvider
             'responseGroup' => 'full',
             'format' => 'json',
         ];
-        if (!empty($criteria['sort'])) {
-            $queryParams['sort'] = (string) $criteria['sort'];
+
+        $requestedSort = strtolower(trim((string) ($criteria['sort'] ?? '')));
+        // Only send Walmart I/O gateway-allowed server sorts (price/order triggers 403 on v2 gateway)
+        if (in_array($requestedSort, ['relevance', 'bestseller', 'new'], true) && $requestedSort !== 'relevance') {
+            $queryParams['sort'] = $requestedSort;
         }
+
+        $categoryId = trim((string) ($criteria['category_id'] ?? ''));
+        if ($categoryId !== '') {
+            $queryParams['categoryId'] = $categoryId;
+        }
+
+        $brandFilter = trim((string) ($criteria['brand'] ?? ''));
+        if ($brandFilter !== '') {
+            $queryParams['facet'] = 'on';
+            $queryParams['facet.filter'] = 'brand:' . $brandFilter;
+        }
+
+        $minPrice = isset($criteria['min_price']) && $criteria['min_price'] !== '' && is_numeric($criteria['min_price'])
+            ? max(0.0, (float) $criteria['min_price'])
+            : null;
+        $maxPrice = isset($criteria['max_price']) && $criteria['max_price'] !== '' && is_numeric($criteria['max_price'])
+            ? max(0.0, (float) $criteria['max_price'])
+            : null;
+        if ($minPrice !== null || $maxPrice !== null) {
+            $minToken = $minPrice !== null ? (string) $minPrice : '*';
+            $maxToken = $maxPrice !== null ? (string) $maxPrice : '*';
+            $queryParams['facet'] = 'on';
+            $queryParams['facet.range'] = "price:[{$minToken} TO {$maxToken}]";
+        }
+
         if (!empty($config['publisher_id'])) {
             $queryParams['publisherId'] = $config['publisher_id'];
         }
@@ -170,8 +198,31 @@ class WalmartIoProvider extends AbstractWalmartProvider
             }
         }
 
+        // Exact post-filtering for price range & localized in-stock status
+        $inStockOnly = filter_var($criteria['in_stock_only'] ?? false, FILTER_VALIDATE_BOOLEAN);
+        if ($minPrice !== null || $maxPrice !== null || $inStockOnly) {
+            $dtos = array_values(array_filter($dtos, function (WalmartProductDTO $dto) use ($minPrice, $maxPrice, $inStockOnly) {
+                if ($inStockOnly && ($dto->availability !== true || ($dto->stock !== null && $dto->stock <= 0))) {
+                    return false;
+                }
+                if ($minPrice !== null && ($dto->price === null || $dto->price < $minPrice)) {
+                    return false;
+                }
+                if ($maxPrice !== null && ($dto->price === null || $dto->price > $maxPrice)) {
+                    return false;
+                }
+                return true;
+            }));
+        }
+
+        if ($requestedSort === 'price_asc') {
+            usort($dtos, fn (WalmartProductDTO $a, WalmartProductDTO $b) => ($a->price ?? PHP_FLOAT_MAX) <=> ($b->price ?? PHP_FLOAT_MAX));
+        } elseif ($requestedSort === 'price_desc') {
+            usort($dtos, fn (WalmartProductDTO $a, WalmartProductDTO $b) => ($b->price ?? -1.0) <=> ($a->price ?? -1.0));
+        }
+
         $total = (int) ($payload['totalResults'] ?? count($dtos));
-        $hasMore = ($startOffset + count($dtos) - 1) < $total;
+        $hasMore = ($startOffset + count($rawItems) - 1) < $total;
 
         return new WalmartSearchResultDTO(
             items: $dtos,
@@ -253,6 +304,61 @@ class WalmartIoProvider extends AbstractWalmartProvider
         }
 
         return $dto;
+    }
+
+    /**
+     * Fetch official Walmart departments/categories via /taxonomy (cached 24h per tenant).
+     *
+     * @return array<int, array<string, mixed>>
+     */
+    public function getTaxonomyCategories(): array
+    {
+        $cacheKey = 'walmart_io_taxonomy:' . WalmartHelper::tenantKey();
+        $cached = Cache::get($cacheKey);
+        if (is_array($cached) && !empty($cached)) {
+            return $cached;
+        }
+
+        $config = $this->authService->getConfiguration();
+        $baseUrl = $this->resolveValidatedBaseUrl($config);
+
+        $payload = $this->requestJson(
+            "{$baseUrl}/taxonomy",
+            ['format' => 'json'],
+            fn () => $this->authService->buildWalmartIoHeaders($config),
+            $config
+        );
+
+        $categories = [];
+        foreach (is_array($payload['categories'] ?? null) ? $payload['categories'] : [] as $cat) {
+            if (!is_array($cat) || empty($cat['id']) || empty($cat['name'])) {
+                continue;
+            }
+            $children = [];
+            foreach (is_array($cat['children'] ?? null) ? $cat['children'] : [] as $child) {
+                if (is_array($child) && !empty($child['id']) && !empty($child['name'])) {
+                    $children[] = [
+                        'id' => (string) $child['id'],
+                        'name' => (string) $child['name'],
+                        'path' => (string) ($child['path'] ?? $child['name']),
+                    ];
+                }
+            }
+            $categories[] = [
+                'id' => (string) $cat['id'],
+                'name' => (string) $cat['name'],
+                'path' => (string) ($cat['path'] ?? $cat['name']),
+                'children' => $children,
+            ];
+        }
+
+        usort($categories, fn ($a, $b) => strcasecmp($a['name'], $b['name']));
+
+        if (!empty($categories)) {
+            Cache::put($cacheKey, $categories, now()->addHours(24));
+        }
+
+        return $categories;
     }
 
     /**
