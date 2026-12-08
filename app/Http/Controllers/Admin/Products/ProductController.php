@@ -3,9 +3,11 @@
 namespace App\Http\Controllers\Admin\Products;
 
 use App\Http\Controllers\Controller;
+use App\Models\Category;
 use App\Models\Product;
 use App\Models\ProductImage;
 use App\Models\ProductVariant;
+use App\Services\CategoryMismatchDetector;
 use App\Services\FileSystem\FileUploadService;
 use App\Services\InventorySyncService;
 use App\Services\ProductVariantSyncService;
@@ -170,12 +172,18 @@ class ProductController extends Controller
             });
         }
 
+        $categoriesById = Category::all(['id', 'name', 'slug', 'parent_id'])->keyBy('id');
+
+        if ($request->boolean('category_mismatch')) {
+            CategoryMismatchDetector::applyMismatchFilter($query, $categoriesById);
+        }
+
         $products = $query->paginate($perPage);
 
         $cooldownHours = InventorySyncService::DETAIL_VIEW_COOLDOWN_HOURS;
         $nowUtc = Carbon::now('UTC');
 
-        $products->getCollection()->transform(function ($product) use ($cooldownHours, $nowUtc) {
+        $products->getCollection()->transform(function ($product) use ($cooldownHours, $nowUtc, $categoriesById) {
             $product->total_sale = (int) ($product->order_items_sum_quantity ?? 0);
             $product->revenue    = (float) ($product->revenue ?? 0);
             unset($product->order_items_sum_quantity);
@@ -207,6 +215,14 @@ class ProductController extends Controller
             $product->can_auto_sync_now = $syncSupplier !== null
                 ? ($nextSyncCarbon === null || $nextSyncCarbon->lte($nowUtc))
                 : false;
+
+            $mismatch = CategoryMismatchDetector::detectForProduct(
+                (string) ($product->name ?? ''),
+                $product->category_id ? (int) $product->category_id : null,
+                $categoriesById
+            );
+            $product->category_mismatch = $mismatch['is_mismatch'];
+            $product->suggested_category = $mismatch['suggested_category'];
 
             return $product;
         });
