@@ -10,7 +10,7 @@ use Illuminate\Support\Facades\Cache;
 
 class CategoryMismatchDetector
 {
-    public const CACHE_KEY = 'admin_category_mismatch_map_v4';
+    public const CACHE_KEY = 'admin_category_mismatch_map_v7';
     private const CACHE_TTL_SECONDS = 600;
 
     /**
@@ -240,35 +240,6 @@ class CategoryMismatchDetector
                     $nextExcluded[$productId] = true;
 
                     if ($pass === 2) {
-                        // Refine suggested_category using Top-5 Nearest Neighbors (excluding flagged outliers)
-                        // so a single shared color/material word (e.g. "quartz") doesn't beat actual sibling products
-                        $neighborScores = [];
-                        foreach ($productVectors as $otherId => $otherVec) {
-                            if ($otherId === $productId || isset($nextExcluded[$otherId])) {
-                                continue;
-                            }
-                            $otherCatId = $productTokens[$otherId]['cat_id'];
-                            if (($rootOf[$otherCatId] ?? null) === $assignedRootId || isset($hasChildren[$otherCatId])) {
-                                continue;
-                            }
-                            $sim = self::cosineDot($pVec, $otherVec);
-                            if ($sim >= 0.15) {
-                                $neighborScores[] = ['cat_id' => $otherCatId, 'sim' => $sim];
-                            }
-                        }
-
-                        if (!empty($neighborScores)) {
-                            usort($neighborScores, fn($a, $b) => $b['sim'] <=> $a['sim']);
-                            $topK = array_slice($neighborScores, 0, 5);
-                            $catVotes = [];
-                            foreach ($topK as $n) {
-                                $catVotes[$n['cat_id']] = ($catVotes[$n['cat_id']] ?? 0.0) + $n['sim'];
-                            }
-                            arsort($catVotes);
-                            $knnCatId = (int) array_key_first($catVotes);
-                            $bestOtherCatId = $knnCatId;
-                        }
-
                         $suggestedName = $categories->get($bestOtherCatId)?->name;
                         if ($suggestedName) {
                             $mismatches[(int) $productId] = $suggestedName;
@@ -280,7 +251,99 @@ class CategoryMismatchDetector
             $excludedIds = $nextExcluded;
         }
 
-        return $mismatches;
+        return self::refineWithGemini($mismatches, $categories, $productTokens);
+    }
+
+    /**
+     * Use Gemini AI (in a single batched JSON call) to verify TF-IDF candidate mismatches
+     * and pick the most semantically accurate category from the store's real category list.
+     * Falls back gracefully to TF-IDF suggestions if Gemini is unconfigured or fails.
+     *
+     * @param array<int, string> $candidates [product_id => tfidf_suggested_category]
+     * @param Collection<int, Category> $categories
+     * @param array<int, array{cat_id: int, root_id: int, tokens: string[]}> $productTokens
+     * @return array<int, string>
+     */
+    private static function refineWithGemini(array $candidates, Collection $categories, array $productTokens): array
+    {
+        if (empty($candidates)) {
+            return [];
+        }
+
+        // Build compact category list (prefer leaf/child categories + top-level categories)
+        $catList = $categories->map(fn($c) => [
+            'id' => (int) $c->id,
+            'name' => (string) $c->name,
+        ])->values()->all();
+
+        $candidateIds = array_slice(array_keys($candidates), 0, 80);
+        $products = Product::whereIn('id', $candidateIds)->get(['id', 'name', 'category_id'])->keyBy('id');
+
+        $itemsPayload = [];
+        foreach ($candidateIds as $pid) {
+            $p = $products->get($pid);
+            if (!$p) {
+                continue;
+            }
+            $assignedName = $categories->get((int) $p->category_id)?->name ?? 'Unknown';
+            $itemsPayload[] = [
+                'id' => (int) $p->id,
+                'title' => mb_substr((string) $p->name, 0, 140),
+                'current_category' => $assignedName,
+            ];
+        }
+
+        if (empty($itemsPayload)) {
+            return $candidates;
+        }
+
+        $prompt = "You are an e-commerce catalog auditor.\n"
+            . "Given the store's valid categories and a list of products, determine for EACH product whether its current_category is clearly WRONG.\n"
+            . "Only mark mismatch=true when the product clearly belongs in a different category (do not flag reasonable parent/child or giftable overlaps unless clearly wrong).\n"
+            . "If mismatch=true, pick the single best matching category_name from the valid categories list.\n\n"
+            . "Valid categories:\n" . json_encode($catList, JSON_UNESCAPED_UNICODE) . "\n\n"
+            . "Products:\n" . json_encode($itemsPayload, JSON_UNESCAPED_UNICODE) . "\n\n"
+            . "Return ONLY a raw JSON array (no markdown fences) with objects: "
+            . '[{"id": 123, "mismatch": true, "suggested_category": "Kitchen & Dining"}]';
+
+        try {
+            /** @var GeminiAIService $gemini */
+            $gemini = app(GeminiAIService::class);
+            $raw = $gemini->generateContent($prompt);
+            if (!$raw) {
+                return $candidates;
+            }
+
+            $cleaned = trim(preg_replace('/^```(?:json)?|```$/m', '', $raw) ?? $raw);
+            $decoded = json_decode($cleaned, true);
+            if (!is_array($decoded)) {
+                return $candidates;
+            }
+
+            $validNamesLower = [];
+            foreach ($categories as $c) {
+                $validNamesLower[strtolower(trim((string) $c->name))] = (string) $c->name;
+            }
+
+            $refined = [];
+            foreach ($decoded as $row) {
+                if (!is_array($row) || empty($row['id']) || empty($row['mismatch'])) {
+                    continue;
+                }
+                $pid = (int) $row['id'];
+                $suggested = trim((string) ($row['suggested_category'] ?? ''));
+                $canonical = $validNamesLower[strtolower($suggested)] ?? null;
+                if ($canonical) {
+                    $refined[$pid] = $canonical;
+                } elseif (isset($candidates[$pid])) {
+                    $refined[$pid] = $candidates[$pid];
+                }
+            }
+
+            return $refined;
+        } catch (\Throwable $e) {
+            return $candidates;
+        }
     }
 
     private static function resolveRootId(int $categoryId, Collection $categories): int
