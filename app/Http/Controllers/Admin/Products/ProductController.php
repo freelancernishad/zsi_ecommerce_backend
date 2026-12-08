@@ -3,7 +3,6 @@
 namespace App\Http\Controllers\Admin\Products;
 
 use App\Http\Controllers\Controller;
-use App\Models\Category;
 use App\Models\Product;
 use App\Models\ProductImage;
 use App\Models\ProductVariant;
@@ -172,10 +171,8 @@ class ProductController extends Controller
             });
         }
 
-        $categoriesById = Category::all(['id', 'name', 'slug', 'parent_id'])->keyBy('id');
-
         if ($request->boolean('category_mismatch')) {
-            CategoryMismatchDetector::applyMismatchFilter($query, $categoriesById);
+            CategoryMismatchDetector::applyMismatchFilter($query);
         }
 
         $products = $query->paginate($perPage);
@@ -183,7 +180,7 @@ class ProductController extends Controller
         $cooldownHours = InventorySyncService::DETAIL_VIEW_COOLDOWN_HOURS;
         $nowUtc = Carbon::now('UTC');
 
-        $products->getCollection()->transform(function ($product) use ($cooldownHours, $nowUtc, $categoriesById) {
+        $products->getCollection()->transform(function ($product) use ($cooldownHours, $nowUtc) {
             $product->total_sale = (int) ($product->order_items_sum_quantity ?? 0);
             $product->revenue    = (float) ($product->revenue ?? 0);
             unset($product->order_items_sum_quantity);
@@ -216,11 +213,7 @@ class ProductController extends Controller
                 ? ($nextSyncCarbon === null || $nextSyncCarbon->lte($nowUtc))
                 : false;
 
-            $mismatch = CategoryMismatchDetector::detectForProduct(
-                (string) ($product->name ?? ''),
-                $product->category_id ? (int) $product->category_id : null,
-                $categoriesById
-            );
+            $mismatch = CategoryMismatchDetector::detectForProduct((int) $product->id);
             $product->category_mismatch = $mismatch['is_mismatch'];
             $product->suggested_category = $mismatch['suggested_category'];
 
@@ -585,6 +578,8 @@ class ProductController extends Controller
                 }
             }
         });
+
+        CategoryMismatchDetector::clearCache();
 
         return response()->json([
             'status' => 'success',

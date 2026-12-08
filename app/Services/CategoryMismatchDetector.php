@@ -3,204 +3,373 @@
 namespace App\Services;
 
 use App\Models\Category;
+use App\Models\Product;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Support\Collection;
+use Illuminate\Support\Facades\Cache;
 
 class CategoryMismatchDetector
 {
+    public const CACHE_KEY = 'admin_category_mismatch_map_v4';
+    private const CACHE_TTL_SECONDS = 600;
+
     /**
-     * Domain keyword groups used to detect obvious category mismatches.
-     *
-     * @return array<string, array{label: string, keywords: string[]}>
+     * Linguistic stopwords only (no domain/category keywords).
      */
-    private const DOMAIN_KEYWORDS = [
-        'kitchen' => [
-            'label' => 'Kitchen & Dining',
-            'keywords' => [
-                'slow cooker', 'crock-pot', 'toaster', 'immersion blender', 'hand blender',
-                'air fryer', 'oven mitt', 'pot holder', 'can opener', 'bottle opener',
-                'kitchen scale', 'food scale', 'vacuum sealer', 'vegetable chopper',
-                'spiralizer', 'kitchen shears', 'meat thermometer', 'lunch box',
-                'food warmer', 'water bottle', 'tumbler', 'coffee mug', 'travel mug',
-                'table runner', 'dish cloth', 'dish towel', 'air fryer liner',
-                'parchment paper', 'sponge holder', 'sink caddy', 'cookware', 'frying pan',
-                'skillet', 'espresso', 'coffee maker', 'kettle', 'microwave',
-            ],
-        ],
-        'electronics' => [
-            'label' => 'Home & Electronics',
-            'keywords' => [
-                'bluetooth speaker', 'wireless earbuds', 'headphones', 'smartwatch',
-                'smart watch', 'usb-c', 'hdmi', 'power bank', 'wireless charger',
-                'laptop stand', 'mechanical keyboard', 'gaming mouse', 'webcam',
-                'router', 'projector', 'led strip', 'security camera', 'dash cam',
-                'tablet', 'ssd', 'flash drive',
-            ],
-        ],
-        'clothing' => [
-            'label' => 'Clothing',
-            'keywords' => [
-                't-shirt', 'hoodie', 'sweatshirt', 'jacket', 'blazer', 'suit set',
-                'jeans', 'denim', 'leggings', 'trousers', 'cargo pants', 'midi dress',
-                'maxi dress', 'mini dress', 'jumpsuit', 'romper', 'cardigan',
-                'sweater', 'blouse', 'skirt', 'lingerie', 'bra ', 'bikini',
-                'swimsuit', 'sneakers', 'running shoes', 'high heels', 'ankle boots',
-            ],
-        ],
-        'beauty' => [
-            'label' => 'Health & Beauty',
-            'keywords' => [
-                'lipstick', 'lip gloss', 'mascara', 'eyeshadow', 'foundation',
-                'concealer', 'facial cleanser', 'moisturizer', 'vitamin c serum',
-                'hyaluronic acid', 'retinol', 'sunscreen', 'shampoo', 'conditioner',
-                'hair dryer', 'curling iron', 'straightener', 'makeup brush',
-                'nail polish', 'perfume', 'cologne',
-            ],
-        ],
+    private const STOPWORDS = [
+        'the', 'and', 'for', 'with', 'from', 'that', 'this', 'your', 'our',
+        'are', 'was', 'were', 'has', 'have', 'had', 'not', 'but', 'all',
+        'one', 'two', 'three', 'four', 'five', 'pack', 'pcs', 'piece', 'pieces',
+        'set', 'sets', 'new', 'pro', 'plus', 'max', 'mini', 'inch', 'inches',
+        'size', 'color', 'colors', 'black', 'white', 'grey', 'gray', 'blue',
+        'red', 'pink', 'green', 'brown', 'beige', 'silver', 'gold', 'dark',
+        'light', 'soft', 'large', 'small', 'medium', 'extra', 'style', 'design',
+        'perfect', 'great', 'best', 'high', 'quality', 'easy', 'use', 'made',
+        'free', 'gift', 'gifts', 'home', 'decor',
     ];
 
-    /**
-     * Map a Category (including its parent chain) to a domain key.
-     */
-    public static function resolveCategoryDomain(?Category $category, Collection $categoriesById): ?string
+    public static function clearCache(): void
     {
-        $visited = [];
-        $current = $category;
-
-        while ($current && !in_array($current->id, $visited, true)) {
-            $visited[] = $current->id;
-            $text = strtolower(($current->name ?? '') . ' ' . ($current->slug ?? ''));
-
-            if (str_contains($text, 'kitchen') || str_contains($text, 'dining')) {
-                return 'kitchen';
-            }
-            if (str_contains($text, 'electronic') || str_contains($text, 'home-essentials') || str_contains($text, 'home essentials')) {
-                return 'electronics';
-            }
-            if (
-                str_contains($text, 'clothing') ||
-                str_contains($text, 'fashion') ||
-                str_contains($text, 'shoes') ||
-                str_contains($text, 'footwear') ||
-                str_contains($text, 'apparel')
-            ) {
-                return 'clothing';
-            }
-            if (
-                str_contains($text, 'beauty') ||
-                str_contains($text, 'health') ||
-                str_contains($text, 'skin care') ||
-                str_contains($text, 'skincare') ||
-                str_contains($text, 'makeup') ||
-                str_contains($text, 'cosmetic') ||
-                str_contains($text, 'hair')
-            ) {
-                return 'beauty';
-            }
-
-            $current = $current->parent_id ? $categoriesById->get($current->parent_id) : null;
-        }
-
-        return null;
+        Cache::forget(self::CACHE_KEY);
     }
 
     /**
-     * Detect if a product's name strongly suggests a different category domain than its assigned category.
-     *
      * @return array{is_mismatch: bool, suggested_category: string|null}
      */
-    public static function detectForProduct(string $productName, ?int $categoryId, Collection $categoriesById): array
+    public static function detectForProduct(int $productId): array
     {
-        if (!$categoryId) {
-            return ['is_mismatch' => false, 'suggested_category' => null];
+        $map = self::getMismatchMap();
+        if (isset($map[$productId])) {
+            return [
+                'is_mismatch' => true,
+                'suggested_category' => $map[$productId],
+            ];
         }
 
-        $category = $categoriesById->get($categoryId);
-        $assignedDomain = self::resolveCategoryDomain($category, $categoriesById);
-        if (!$assignedDomain) {
-            return ['is_mismatch' => false, 'suggested_category' => null];
+        return [
+            'is_mismatch' => false,
+            'suggested_category' => null,
+        ];
+    }
+
+    public static function applyMismatchFilter(Builder $query): void
+    {
+        $ids = array_keys(self::getMismatchMap());
+        if (empty($ids)) {
+            $query->whereRaw('1 = 0');
+            return;
         }
 
-        $lowerName = strtolower($productName);
-
-        foreach (self::DOMAIN_KEYWORDS as $domain => $meta) {
-            if ($domain === $assignedDomain) {
-                continue;
-            }
-            // Kitchen and Electronics both sit under Home & Electronics; don't flag kitchen items inside electronics/home-essentials
-            if ($assignedDomain === 'electronics' && $domain === 'kitchen') {
-                continue;
-            }
-
-            foreach ($meta['keywords'] as $kw) {
-                if (str_contains($lowerName, $kw)) {
-                    return [
-                        'is_mismatch' => true,
-                        'suggested_category' => $meta['label'],
-                    ];
-                }
-            }
-        }
-
-        return ['is_mismatch' => false, 'suggested_category' => null];
+        $query->whereIn('id', $ids);
     }
 
     /**
-     * Apply SQL filtering so pagination works natively when category_mismatch=1.
+     * @return array<int, string>
      */
-    public static function applyMismatchFilter(Builder $query, Collection $categoriesById): void
+    public static function getMismatchMap(): array
     {
-        $domainCategoryIds = [
-            'kitchen' => [],
-            'electronics' => [],
-            'clothing' => [],
-            'beauty' => [],
-        ];
+        return Cache::remember(self::CACHE_KEY, self::CACHE_TTL_SECONDS, function () {
+            return self::computeMismatchMap();
+        });
+    }
 
-        foreach ($categoriesById as $cat) {
-            $domain = self::resolveCategoryDomain($cat, $categoriesById);
-            if ($domain && isset($domainCategoryIds[$domain])) {
-                $domainCategoryIds[$domain][] = (int) $cat->id;
+    /**
+     * Fully dynamic 2-pass TF-IDF + Cosine Similarity mismatch detector (zero hardcoded domain keywords).
+     *
+     * @return array<int, string>
+     */
+    private static function computeMismatchMap(): array
+    {
+        $categories = Category::all(['id', 'name', 'parent_id'])->keyBy('id');
+        if ($categories->isEmpty()) {
+            return [];
+        }
+
+        $rootOf = [];
+        foreach ($categories as $cat) {
+            $rootOf[$cat->id] = self::resolveRootId((int) $cat->id, $categories);
+        }
+
+        $products = Product::query()
+            ->whereNotNull('category_id')
+            ->where('category_id', '>', 0)
+            ->get(['id', 'name', 'category_id']);
+
+        if ($products->isEmpty()) {
+            return [];
+        }
+
+        $productTokens = [];
+        $df = [];
+        $totalDocs = 0;
+
+        foreach ($products as $product) {
+            $catId = (int) $product->category_id;
+            if (!isset($rootOf[$catId])) {
+                continue;
+            }
+            $tokens = self::tokenize((string) $product->name);
+            if (count($tokens) < 2) {
+                continue;
+            }
+            $totalDocs++;
+            $productTokens[$product->id] = [
+                'cat_id' => $catId,
+                'root_id' => $rootOf[$catId],
+                'tokens' => $tokens,
+            ];
+            foreach (array_unique($tokens) as $term) {
+                $df[$term] = ($df[$term] ?? 0) + 1;
             }
         }
 
-        $query->where(function (Builder $outer) use ($domainCategoryIds) {
-            $hasAnyBranch = false;
+        if ($totalDocs < 10) {
+            return [];
+        }
 
-            foreach ($domainCategoryIds as $assignedDomain => $catIds) {
-                if (empty($catIds)) {
+        $idf = [];
+        foreach ($df as $term => $count) {
+            if ($count < 2 || ($count / $totalDocs) > 0.40) {
+                continue;
+            }
+            $idf[$term] = log(($totalDocs + 1) / ($count + 1)) + 1.0;
+        }
+
+        // Precompute normalized TF-IDF vector for each product
+        $productVectors = [];
+        foreach ($productTokens as $productId => $info) {
+            $vec = self::toNormalizedTfIdf(array_count_values($info['tokens']), $idf);
+            if (!empty($vec)) {
+                $productVectors[$productId] = $vec;
+            }
+        }
+
+        $hasChildren = [];
+        foreach ($categories as $cat) {
+            if ($cat->parent_id) {
+                $hasChildren[(int) $cat->parent_id] = true;
+            }
+        }
+
+        // 2-pass focused per-category centroid refinement (avoids diluting subcategories into giant root centroids)
+        $excludedIds = [];
+        $mismatches = [];
+
+        for ($pass = 1; $pass <= 2; $pass++) {
+            $catTermTotals = [];
+            $catDocCounts = [];
+
+            foreach ($productTokens as $productId => $info) {
+                if (isset($excludedIds[$productId])) {
                     continue;
                 }
+                $cId = $info['cat_id'];
+                $catDocCounts[$cId] = ($catDocCounts[$cId] ?? 0) + 1;
 
-                $foreignKeywords = [];
-                foreach (self::DOMAIN_KEYWORDS as $foreignDomain => $meta) {
-                    if ($foreignDomain === $assignedDomain) {
+                foreach ($info['tokens'] as $term) {
+                    if (!isset($idf[$term])) {
                         continue;
                     }
-                    if ($assignedDomain === 'electronics' && $foreignDomain === 'kitchen') {
-                        continue;
-                    }
-                    $foreignKeywords = array_merge($foreignKeywords, $meta['keywords']);
+                    $catTermTotals[$cId][$term] = ($catTermTotals[$cId][$term] ?? 0) + 1;
                 }
+            }
 
-                if (empty($foreignKeywords)) {
+            // Seed category names as priors
+            foreach ($categories as $cat) {
+                foreach (self::tokenize((string) $cat->name) as $term) {
+                    if (isset($idf[$term])) {
+                        $catTermTotals[$cat->id][$term] = ($catTermTotals[$cat->id][$term] ?? 0) + 5;
+                    }
+                }
+            }
+
+            $catVectors = [];
+            foreach ($catTermTotals as $cId => $termCounts) {
+                // Skip parent categories that have children (their true domain is defined by their child categories)
+                if (isset($hasChildren[$cId]) || ($catDocCounts[$cId] ?? 0) < 5) {
                     continue;
                 }
+                $vec = self::toNormalizedTfIdf($termCounts, $idf);
+                if (!empty($vec)) {
+                    $catVectors[$cId] = $vec;
+                }
+            }
 
-                $hasAnyBranch = true;
-                $outer->orWhere(function (Builder $branch) use ($catIds, $foreignKeywords) {
-                    $branch->whereIn('category_id', $catIds)
-                        ->where(function (Builder $kwQuery) use ($foreignKeywords) {
-                            foreach ($foreignKeywords as $kw) {
-                                $kwQuery->orWhereRaw('LOWER(name) LIKE ?', ['%' . $kw . '%']);
+            if (count($catVectors) < 2) {
+                return [];
+            }
+
+            $mismatches = [];
+            $nextExcluded = [];
+
+            foreach ($productVectors as $productId => $pVec) {
+                $assignedCatId = $productTokens[$productId]['cat_id'];
+                $assignedRootId = $productTokens[$productId]['root_id'];
+
+                // Best score within the product's own root branch
+                $assignedBranchMaxScore = 0.0;
+                foreach ($catVectors as $cId => $cVec) {
+                    if (($rootOf[$cId] ?? null) === $assignedRootId) {
+                        $s = self::cosineDot($pVec, $cVec);
+                        if ($s > $assignedBranchMaxScore) {
+                            $assignedBranchMaxScore = $s;
+                        }
+                    }
+                }
+
+                // Best score in any OTHER root branch
+                $bestOtherCatId = null;
+                $bestOtherScore = 0.0;
+                foreach ($catVectors as $cId => $cVec) {
+                    if (($rootOf[$cId] ?? null) === $assignedRootId) {
+                        continue;
+                    }
+                    $s = self::cosineDot($pVec, $cVec);
+                    if ($s > $bestOtherScore) {
+                        $bestOtherScore = $s;
+                        $bestOtherCatId = $cId;
+                    }
+                }
+
+                if (
+                    $bestOtherCatId !== null &&
+                    $bestOtherScore >= 0.055 &&
+                    $bestOtherScore > ($assignedBranchMaxScore * 1.4) &&
+                    ($bestOtherScore - $assignedBranchMaxScore) >= 0.025
+                ) {
+                    $nextExcluded[$productId] = true;
+
+                    if ($pass === 2) {
+                        // Refine suggested_category using Top-5 Nearest Neighbors (excluding flagged outliers)
+                        // so a single shared color/material word (e.g. "quartz") doesn't beat actual sibling products
+                        $neighborScores = [];
+                        foreach ($productVectors as $otherId => $otherVec) {
+                            if ($otherId === $productId || isset($nextExcluded[$otherId])) {
+                                continue;
                             }
-                        });
-                });
+                            $otherCatId = $productTokens[$otherId]['cat_id'];
+                            if (($rootOf[$otherCatId] ?? null) === $assignedRootId || isset($hasChildren[$otherCatId])) {
+                                continue;
+                            }
+                            $sim = self::cosineDot($pVec, $otherVec);
+                            if ($sim >= 0.15) {
+                                $neighborScores[] = ['cat_id' => $otherCatId, 'sim' => $sim];
+                            }
+                        }
+
+                        if (!empty($neighborScores)) {
+                            usort($neighborScores, fn($a, $b) => $b['sim'] <=> $a['sim']);
+                            $topK = array_slice($neighborScores, 0, 5);
+                            $catVotes = [];
+                            foreach ($topK as $n) {
+                                $catVotes[$n['cat_id']] = ($catVotes[$n['cat_id']] ?? 0.0) + $n['sim'];
+                            }
+                            arsort($catVotes);
+                            $knnCatId = (int) array_key_first($catVotes);
+                            $bestOtherCatId = $knnCatId;
+                        }
+
+                        $suggestedName = $categories->get($bestOtherCatId)?->name;
+                        if ($suggestedName) {
+                            $mismatches[(int) $productId] = $suggestedName;
+                        }
+                    }
+                }
             }
 
-            if (!$hasAnyBranch) {
-                $outer->whereRaw('1 = 0');
+            $excludedIds = $nextExcluded;
+        }
+
+        return $mismatches;
+    }
+
+    private static function resolveRootId(int $categoryId, Collection $categories): int
+    {
+        $visited = [];
+        $currentId = $categoryId;
+
+        while ($currentId && !in_array($currentId, $visited, true)) {
+            $visited[] = $currentId;
+            $cat = $categories->get($currentId);
+            if (!$cat || !$cat->parent_id || !$categories->has((int) $cat->parent_id)) {
+                return $currentId;
             }
-        });
+            $currentId = (int) $cat->parent_id;
+        }
+
+        return $categoryId;
+    }
+
+    /**
+     * @return string[]
+     */
+    private static function tokenize(string $text): array
+    {
+        $lower = strtolower($text);
+        $clean = preg_replace('/[^a-z0-9]+/', ' ', $lower) ?? '';
+        $parts = preg_split('/\s+/', trim($clean)) ?: [];
+
+        $stop = array_flip(self::STOPWORDS);
+        $tokens = [];
+
+        foreach ($parts as $word) {
+            if (strlen($word) < 3 || is_numeric($word) || isset($stop[$word])) {
+                continue;
+            }
+            $tokens[] = $word;
+        }
+
+        return $tokens;
+    }
+
+    /**
+     * @param array<string, int|float> $termCounts
+     * @param array<string, float> $idf
+     * @return array<string, float>
+     */
+    private static function toNormalizedTfIdf(array $termCounts, array $idf): array
+    {
+        $vec = [];
+        $normSq = 0.0;
+
+        foreach ($termCounts as $term => $count) {
+            if (!isset($idf[$term]) || $count <= 0) {
+                continue;
+            }
+            $w = (1.0 + log((float) $count)) * $idf[$term];
+            $vec[$term] = $w;
+            $normSq += $w * $w;
+        }
+
+        if ($normSq <= 0.0) {
+            return [];
+        }
+
+        $invNorm = 1.0 / sqrt($normSq);
+        foreach ($vec as $term => $w) {
+            $vec[$term] = $w * $invNorm;
+        }
+
+        return $vec;
+    }
+
+    /**
+     * @param array<string, float> $a
+     * @param array<string, float> $b
+     */
+    private static function cosineDot(array $a, array $b): float
+    {
+        if (count($a) > count($b)) {
+            [$a, $b] = [$b, $a];
+        }
+
+        $sum = 0.0;
+        foreach ($a as $term => $w) {
+            if (isset($b[$term])) {
+                $sum += $w * $b[$term];
+            }
+        }
+
+        return $sum;
     }
 }
