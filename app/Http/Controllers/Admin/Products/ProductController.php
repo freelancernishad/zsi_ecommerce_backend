@@ -146,12 +146,20 @@ class ProductController extends Controller
 
         if ($request->has('category_id') && $request->get('category_id') !== null && $request->get('category_id') !== '') {
             $catId = $request->get('category_id');
-            $query->where(function ($q) use ($catId) {
-                $q->where('category_id', $catId)
-                  ->orWhereHas('categories', function ($sq) use ($catId) {
-                      $sq->where('categories.id', $catId);
-                  });
-            });
+            if (in_array((string) $catId, ['uncategorized', 'none', '0'], true)) {
+                $query->where(function ($q) {
+                    $q->whereNull('category_id')
+                      ->orWhere('category_id', 0)
+                      ->orWhereDoesntHave('category');
+                })->whereDoesntHave('categories');
+            } else {
+                $query->where(function ($q) use ($catId) {
+                    $q->where('category_id', $catId)
+                      ->orWhereHas('categories', function ($sq) use ($catId) {
+                          $sq->where('categories.id', $catId);
+                      });
+                });
+            }
         }
 
         if ($search) {
