@@ -10,7 +10,7 @@ use Illuminate\Support\Facades\Cache;
 
 class CategoryMismatchDetector
 {
-    public const CACHE_KEY = 'admin_category_mismatch_map_v7';
+    public const CACHE_KEY = 'admin_category_mismatch_map_v8';
     private const CACHE_TTL_SECONDS = 600;
 
     /**
@@ -34,7 +34,7 @@ class CategoryMismatchDetector
     }
 
     /**
-     * @return array{is_mismatch: bool, suggested_category: string|null}
+     * @return array{is_mismatch: bool, suggested_category: string|null, suggested_category_id: int|null}
      */
     public static function detectForProduct(int $productId): array
     {
@@ -42,13 +42,15 @@ class CategoryMismatchDetector
         if (isset($map[$productId])) {
             return [
                 'is_mismatch' => true,
-                'suggested_category' => $map[$productId],
+                'suggested_category' => $map[$productId]['name'],
+                'suggested_category_id' => $map[$productId]['id'],
             ];
         }
 
         return [
             'is_mismatch' => false,
             'suggested_category' => null,
+            'suggested_category_id' => null,
         ];
     }
 
@@ -240,9 +242,12 @@ class CategoryMismatchDetector
                     $nextExcluded[$productId] = true;
 
                     if ($pass === 2) {
-                        $suggestedName = $categories->get($bestOtherCatId)?->name;
-                        if ($suggestedName) {
-                            $mismatches[(int) $productId] = $suggestedName;
+                        $suggestedCat = $categories->get($bestOtherCatId);
+                        if ($suggestedCat) {
+                            $mismatches[(int) $productId] = [
+                                'id' => (int) $suggestedCat->id,
+                                'name' => (string) $suggestedCat->name,
+                            ];
                         }
                     }
                 }
@@ -320,9 +325,12 @@ class CategoryMismatchDetector
                 return $candidates;
             }
 
-            $validNamesLower = [];
+            $validCatsByLowerName = [];
             foreach ($categories as $c) {
-                $validNamesLower[strtolower(trim((string) $c->name))] = (string) $c->name;
+                $validCatsByLowerName[strtolower(trim((string) $c->name))] = [
+                    'id' => (int) $c->id,
+                    'name' => (string) $c->name,
+                ];
             }
 
             $refined = [];
@@ -332,7 +340,7 @@ class CategoryMismatchDetector
                 }
                 $pid = (int) $row['id'];
                 $suggested = trim((string) ($row['suggested_category'] ?? ''));
-                $canonical = $validNamesLower[strtolower($suggested)] ?? null;
+                $canonical = $validCatsByLowerName[strtolower($suggested)] ?? null;
                 if ($canonical) {
                     $refined[$pid] = $canonical;
                 } elseif (isset($candidates[$pid])) {

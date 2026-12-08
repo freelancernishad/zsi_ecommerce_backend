@@ -216,6 +216,7 @@ class ProductController extends Controller
             $mismatch = CategoryMismatchDetector::detectForProduct((int) $product->id);
             $product->category_mismatch = $mismatch['is_mismatch'];
             $product->suggested_category = $mismatch['suggested_category'];
+            $product->suggested_category_id = $mismatch['suggested_category_id'];
 
             return $product;
         });
@@ -584,6 +585,49 @@ class ProductController extends Controller
         return response()->json([
             'status' => 'success',
             'message' => count($request->product_ids) . ' products assigned to categories successfully.'
+        ]);
+    }
+
+    public function bulkFixSuggestedCategories(Request $request)
+    {
+        $request->validate([
+            'product_ids' => 'required|array|min:1',
+            'product_ids.*' => 'integer|exists:products,id',
+        ]);
+
+        $updatedCount = 0;
+
+        DB::transaction(function () use ($request, &$updatedCount) {
+            foreach ($request->product_ids as $productId) {
+                $pid = (int) $productId;
+                $mismatch = CategoryMismatchDetector::detectForProduct($pid);
+                $targetCategoryId = $mismatch['suggested_category_id'] ?? null;
+
+                if (!$targetCategoryId) {
+                    continue;
+                }
+
+                $product = Product::find($pid);
+                if (!$product) {
+                    continue;
+                }
+
+                $product->update([
+                    'category_id' => $targetCategoryId,
+                    'sub_category_id' => null,
+                    'sub_sub_category_id' => null,
+                ]);
+                $product->categories()->sync([$targetCategoryId]);
+                $updatedCount++;
+            }
+        });
+
+        CategoryMismatchDetector::clearCache();
+
+        return response()->json([
+            'status' => 'success',
+            'updated_count' => $updatedCount,
+            'message' => $updatedCount . ' product(s) moved to their suggested categories.',
         ]);
     }
 
