@@ -52,6 +52,7 @@ class InventorySyncController extends Controller
             'sync_aliexpress' => 'nullable|string|in:0,1',
             'sync_cjdropshipping' => 'nullable|string|in:0,1',
             'sync_amazon' => 'nullable|string|in:0,1',
+            'sync_walmart' => 'nullable|string|in:0,1',
             'batch_limit' => 'nullable|integer|min:5|max:200',
             'request_timeout_seconds' => 'nullable|integer|min:5|max:120',
             'retry_attempts' => 'nullable|integer|min:0|max:5',
@@ -141,7 +142,8 @@ class InventorySyncController extends Controller
         $products = Product::where(function ($q) {
             $q->where('is_aliexpress_product', true)
               ->orWhere('is_cj_product', true)
-              ->orWhere('is_amazon_product', true);
+              ->orWhere('is_amazon_product', true)
+              ->orWhere('is_walmart_product', true);
         })
         ->where(function ($q) {
             $q->where('stock_quantity', '<=', 0)
@@ -190,6 +192,8 @@ class InventorySyncController extends Controller
                     $rawSyncedAt = $freshProduct->cj_synced_at;
                 } elseif ($freshProduct->is_aliexpress_product && !empty($freshProduct->aliexpress_product_id)) {
                     $rawSyncedAt = $freshProduct->aliexpress_synced_at;
+                } elseif ($freshProduct->is_walmart_product && !empty($freshProduct->walmart_item_id)) {
+                    $rawSyncedAt = $freshProduct->walmart_synced_at;
                 }
             }
 
@@ -249,10 +253,11 @@ class InventorySyncController extends Controller
                 'product' => function ($q) {
                     $q->select([
                         'id', 'name', 'slug', 'sku', 'price', 'stock_quantity', 'status',
-                        'is_amazon_product', 'is_cj_product', 'is_aliexpress_product',
+                        'is_amazon_product', 'is_cj_product', 'is_aliexpress_product', 'is_walmart_product',
                         'amazon_asin', 'amazon_url', 'cj_product_id',
                         'aliexpress_product_id', 'aliexpress_url',
-                        'amazon_synced_at', 'cj_synced_at', 'aliexpress_synced_at',
+                        'walmart_item_id', 'walmart_product_url',
+                        'amazon_synced_at', 'cj_synced_at', 'aliexpress_synced_at', 'walmart_synced_at',
                     ])->with(['images' => function ($imgQ) {
                         $imgQ->orderByDesc('is_primary')->orderBy('id');
                     }]);
@@ -309,6 +314,9 @@ class InventorySyncController extends Controller
             } elseif ($supplierKey === 'cjdropshipping' || $supplierKey === 'cj') {
                 $cjPid = $supplierId ?: ($product?->cj_product_id ?? '');
                 $supplierUrl = $cjPid !== '' ? "https://cjdropshipping.com/product/-p-{$cjPid}.html" : null;
+            } elseif ($supplierKey === 'walmart') {
+                $wmtId = $supplierId ?: ($product?->walmart_item_id ?? '');
+                $supplierUrl = $product?->walmart_product_url ?: ($wmtId !== '' ? "https://www.walmart.com/ip/{$wmtId}" : null);
             }
 
             $rawProductSyncedAt = null;
@@ -319,6 +327,8 @@ class InventorySyncController extends Controller
                     $rawProductSyncedAt = $product->cj_synced_at;
                 } elseif ($supplierKey === 'aliexpress' || $product->is_aliexpress_product) {
                     $rawProductSyncedAt = $product->aliexpress_synced_at;
+                } elseif ($supplierKey === 'walmart' || $product->is_walmart_product) {
+                    $rawProductSyncedAt = $product->walmart_synced_at;
                 }
             }
             if (!$rawProductSyncedAt && $log->status === 'success') {
@@ -399,6 +409,7 @@ class InventorySyncController extends Controller
 
         $cjViewToggle = in_array((string) SiteSetting::getValue('cj_sync_on_product_view', '0'), ['1', 'true'], true);
         $aliViewToggle = in_array((string) SiteSetting::getValue('aliexpress_sync_on_product_view', '0'), ['1', 'true'], true);
+        $walmartViewToggle = in_array((string) SiteSetting::getValue('walmart_sync_on_product_view', '0'), ['1', 'true'], true);
 
         return response()->json([
             'success' => true,
@@ -413,6 +424,7 @@ class InventorySyncController extends Controller
                     'amazon' => $amazonViewToggle,
                     'cjdropshipping' => $cjViewToggle,
                     'aliexpress' => $aliViewToggle,
+                    'walmart' => $walmartViewToggle,
                 ],
             ],
             'data' => [

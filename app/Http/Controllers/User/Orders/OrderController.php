@@ -152,6 +152,8 @@ class OrderController extends Controller
                         $sub->where('is_cj_product', true)->whereNotNull('cj_product_id');
                     })->orWhere(function ($sub) {
                         $sub->where('is_aliexpress_product', true)->whereNotNull('aliexpress_product_id');
+                    })->orWhere(function ($sub) {
+                        $sub->where('is_walmart_product', true)->whereNotNull('walmart_item_id');
                     });
                 })
                 ->get();

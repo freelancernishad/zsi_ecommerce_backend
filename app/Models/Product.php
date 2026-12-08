@@ -70,6 +70,11 @@ class Product extends Model
         'is_aliexpress_product',
         'aliexpress_synced_at',
         'aliexpress_store_name',
+        'walmart_item_id',
+        'walmart_product_url',
+        'walmart_synced_at',
+        'is_walmart_product',
+        'walmart_upc',
     ];
 
     public function brand()

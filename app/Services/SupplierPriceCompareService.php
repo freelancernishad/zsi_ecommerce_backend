@@ -7,6 +7,8 @@ use Amazon\Services\AmazonScraperService;
 use App\Models\SiteSetting;
 use App\Models\SystemSetting;
 use CjDropshipping\Services\CjDropshippingService;
+use Walmart\Services\WalmartApiService;
+use Walmart\Services\WalmartProductService;
 use Illuminate\Http\Client\Pool;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Http;
@@ -62,8 +64,14 @@ class SupplierPriceCompareService
         protected AliExpressService $aliExpressService,
         protected AmazonScraperService $amazonScraperService,
         protected CjDropshippingService $cjService,
-        protected GeminiAIService $geminiService
+        protected GeminiAIService $geminiService,
+        protected ?WalmartProductService $walmartProductService = null
     ) {
+    }
+
+    protected function walmartProducts(): WalmartProductService
+    {
+        return $this->walmartProductService ??= app(WalmartProductService::class);
     }
 
     /**
@@ -79,6 +87,8 @@ class SupplierPriceCompareService
         $image = isset($input['image']) ? trim((string) $input['image']) : null;
         $url = isset($input['url']) ? trim((string) $input['url']) : null;
         $brand = isset($input['brand']) ? trim((string) $input['brand']) : null;
+        $sourceUpc = isset($input['upc']) ? trim((string) $input['upc']) : null;
+        $sourceGtin = isset($input['gtin']) ? trim((string) $input['gtin']) : null;
         $customQuery = isset($input['custom_query']) ? trim((string) $input['custom_query']) : '';
         $limit = max(1, min(25, (int) ($input['limit'] ?? 12)));
         $page = max(1, min(5, (int) ($input['page'] ?? 1)));
@@ -175,7 +185,7 @@ class SupplierPriceCompareService
 
         $suppliers = [];
 
-        foreach (['aliexpress', 'cj', 'amazon'] as $supplier) {
+        foreach (['aliexpress', 'cj', 'amazon', 'walmart'] as $supplier) {
             // Only treat a supplier as "source" when comparing directly from that supplier on page 1 without custom query
             if ($supplier === $sourceSupplier && $customQuery === '' && $page === 1) {
                 $suppliers[$supplier] = [
@@ -191,17 +201,38 @@ class SupplierPriceCompareService
                 continue;
             }
 
+            if ($supplier === 'walmart' && !app(WalmartApiService::class)->isEnabled()) {
+                $suppliers[$supplier] = [
+                    'supplier' => $supplier,
+                    'label' => $this->supplierLabel($supplier),
+                    'status' => 'empty',
+                    'scanned_count' => 0,
+                    'used_query' => null,
+                    'best_match' => null,
+                    'items' => [],
+                    'error' => null,
+                ];
+                continue;
+            }
+
             try {
                 $fetchSize = match ($supplier) {
                     'amazon' => 60,
                     'aliexpress' => 25,
                     'cj' => 25,
+                    'walmart' => 20,
                     default => 25,
                 };
 
-                $searchOutcome = $this->searchSupplierWithFallback($supplier, $query, $fetchSize, $page);
-                $rawItems = $searchOutcome['items'];
-                $usedQuery = $searchOutcome['used_query'];
+                if ($supplier === 'walmart' && ($sourceUpc || $sourceGtin) && $customQuery === '' && $page === 1) {
+                    $walmartRes = $this->searchWalmartByIdentifierOrQuery($sourceUpc, $sourceGtin, $query, $fetchSize, $page);
+                    $rawItems = $walmartRes['items'];
+                    $usedQuery = $walmartRes['used_query'];
+                } else {
+                    $searchOutcome = $this->searchSupplierWithFallback($supplier, $query, $fetchSize, $page);
+                    $rawItems = $searchOutcome['items'];
+                    $usedQuery = $searchOutcome['used_query'];
+                }
 
                 $normalized = [];
                 foreach ($rawItems as $rawItem) {
@@ -215,7 +246,11 @@ class SupplierPriceCompareService
                     $measComparison = $this->compareMeasurements($sourceMeasurements, $candMeas);
 
                     $score = $lex['score'];
-                    if ($measComparison['status'] === 'match') {
+                    $upcMatched = ($sourceUpc && !empty($item['upc']) && $sourceUpc === $item['upc'])
+                        || ($sourceGtin && !empty($item['gtin']) && $sourceGtin === $item['gtin']);
+                    if ($upcMatched) {
+                        $score = max($score, 97);
+                    } elseif ($measComparison['status'] === 'match') {
                         $score = min(99, $score + 8);
                     } elseif ($measComparison['status'] === 'mismatch') {
                         $score = max(0, $score - 8);
@@ -223,7 +258,8 @@ class SupplierPriceCompareService
 
                     $item['lexical_score'] = $lex['score'];
                     $item['match_score'] = $score;
-                    $item['match_reason'] = $lex['reason'];
+                    $item['confidence_level'] = $upcMatched || $score >= 80 ? 'high' : ($score >= 55 ? 'medium' : 'low');
+                    $item['match_reason'] = $upcMatched ? 'Exact UPC/GTIN match' : $lex['reason'];
                     $item['detected_size'] = $candMeas['label'] ?? null;
                     $item['size_matched'] = ($measComparison['status'] === 'match');
                     $item['unit_price_label'] = $this->formatUnitPrice($item['total_cost'], $candMeas);
@@ -472,6 +508,20 @@ class SupplierPriceCompareService
                 $warnings[] = 'AliExpress API does not expose live freight quote; showing verified item cost & stock';
             } catch (\Throwable $e) {
                 $warnings[] = 'AliExpress detail check skipped: ' . $e->getMessage();
+            }
+        } elseif ($supplier === 'walmart') {
+            try {
+                $dto = $this->walmartProducts()->getProductDetail($productId, 'item_id');
+                $verifiedPrice = $dto->price;
+                $stock = $dto->stock;
+                $available = $dto->availability;
+                $rating = $dto->rating;
+                $variantsCount = count($dto->variants);
+                if (!empty($dto->warnings)) {
+                    $warnings = array_merge($warnings, $dto->warnings);
+                }
+            } catch (\Throwable $e) {
+                $warnings[] = 'Walmart detail check skipped: ' . $e->getMessage();
             }
         }
 
@@ -1425,8 +1475,31 @@ class SupplierPriceCompareService
             'aliexpress' => ($this->aliExpressService->searchProducts($query, $page, $fetchSize))['items'] ?? [],
             'cj' => ($this->cjService->searchProducts($query, $page, $fetchSize))['products'] ?? [],
             'amazon' => ($this->amazonScraperService->searchProducts($query, $page, $fetchSize))['products'] ?? [],
+            'walmart' => $this->walmartProducts()->search(['query' => $query, 'page' => $page, 'size' => $fetchSize])->toArray()['items'] ?? [],
             default => [],
         };
+    }
+
+    protected function searchWalmartByIdentifierOrQuery(?string $upc, ?string $gtin, string $query, int $fetchSize, int $page = 1): array
+    {
+        try {
+            if ($upc) {
+                $res = $this->walmartProducts()->search(['upc' => $upc, 'page' => 1, 'size' => $fetchSize])->toArray();
+                if (!empty($res['items'])) {
+                    return ['items' => $res['items'], 'used_query' => $upc];
+                }
+            }
+            if ($gtin) {
+                $res = $this->walmartProducts()->search(['gtin' => $gtin, 'page' => 1, 'size' => $fetchSize])->toArray();
+                if (!empty($res['items'])) {
+                    return ['items' => $res['items'], 'used_query' => $gtin];
+                }
+            }
+        } catch (\Throwable) {
+            // Fall back to keyword search below
+        }
+
+        return $this->searchSupplierWithFallback('walmart', $query, $fetchSize, $page);
     }
 
     /**
@@ -1540,6 +1613,50 @@ class SupplierPriceCompareService
                 'rating' => null,
                 'available' => true,
                 'stock' => null,
+                'match_score' => 0,
+                'lexical_score' => 0,
+                'visual_score' => null,
+                'ai_verified' => false,
+                'detected_size' => null,
+                'unit_price_label' => null,
+                'size_warning' => null,
+                'quality_warning' => null,
+                'match_reason' => '',
+                'is_source' => false,
+                'is_lowest_cost' => false,
+                'is_best_value' => false,
+                'details_checked' => false,
+            ];
+        }
+
+        if ($supplier === 'walmart') {
+            $pid = (string) ($raw['product_id'] ?? '');
+            $itemTitle = trim((string) ($raw['title'] ?? ''));
+            if ($pid === '' || $itemTitle === '') {
+                return null;
+            }
+            $price = $this->parsePrice($raw['price'] ?? null);
+            return [
+                'supplier' => 'walmart',
+                'product_id' => $pid,
+                'title' => $itemTitle,
+                'price' => $price,
+                'currency' => (string) ($raw['currency'] ?? 'USD'),
+                'shipping' => null,
+                'total_cost' => $price,
+                'free_shipping' => false,
+                'delivery_estimate' => null,
+                'image' => $raw['main_image'] ?? null,
+                'url' => $raw['product_url'] ?? "https://www.walmart.com/ip/{$pid}",
+                'store_name' => $raw['brand'] ?? 'Walmart',
+                'upc' => $raw['upc'] ?? null,
+                'gtin' => $raw['gtin'] ?? null,
+                'rating' => isset($raw['rating']) ? (float) $raw['rating'] : null,
+                'available' => array_key_exists('availability', $raw) ? $raw['availability'] : null,
+                'stock' => isset($raw['stock']) ? (int) $raw['stock'] : null,
+                'data_source' => $raw['data_source'] ?? 'walmart',
+                'last_updated_at' => $raw['retrieved_at'] ?? now()->toIso8601String(),
+                'confidence_level' => 'low',
                 'match_score' => 0,
                 'lexical_score' => 0,
                 'visual_score' => null,
@@ -2306,6 +2423,7 @@ class SupplierPriceCompareService
             'aliexpress' => 'AliExpress',
             'cj' => 'CJ Dropshipping',
             'amazon' => 'Amazon',
+            'walmart' => 'Walmart',
             'store' => 'Store Catalog',
             default => ucfirst($supplier),
         };

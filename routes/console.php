@@ -104,6 +104,18 @@ Schedule::call(function () {
             }
         }
     }
+
+    // Process pending/stale Walmart imports
+    $wmtFiles = Storage::disk('local')->files('walmart_imports');
+    foreach ($wmtFiles as $file) {
+        if (str_ends_with($file, '.json')) {
+            $data = json_decode(Storage::disk('local')->get($file), true);
+            if ($data && !empty($data['batch_id']) && (($data['status'] ?? '') === 'pending' || (($data['status'] ?? '') === 'processing' && empty($data['completed_at']) && (time() - (int) Storage::disk('local')->lastModified($file)) > 180))) {
+                Artisan::call('walmart:process-bulk-import', ['batchId' => $data['batch_id']]);
+                break;
+            }
+        }
+    }
 })->everyMinute()->name('process-pending-bulk-imports')->withoutOverlapping();
 
 // Automatic Supplier Inventory, Stock & Variant Sync (Checks hourly, runs according to configured frequency)
@@ -119,6 +131,13 @@ Schedule::command('amazon:smart-sync --all-tenants')
     ->withoutOverlapping()
     ->appendOutputTo(storage_path('logs/amazon_smart_sync.log'))
     ->name('auto-amazon-smart-sync');
+
+// Walmart Retail Inventory & Price Sync (Checks hourly, runs only when enabled per tenant)
+Schedule::command('walmart:sync-inventory --all-tenants')
+    ->hourly()
+    ->withoutOverlapping()
+    ->appendOutputTo(storage_path('logs/walmart_inventory_sync.log'))
+    ->name('auto-sync-walmart-inventory');
 
 // Automatically index visual image signatures for newly imported/published products across all tenant DBs
 Schedule::command('products:index-image-signatures --all-tenants')

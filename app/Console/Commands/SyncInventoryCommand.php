@@ -17,7 +17,7 @@ class SyncInventoryCommand extends Command
      * @var string
      */
     protected $signature = 'inventory:sync 
-                            {--channel=all : Channels to sync (all, aliexpress, cjdropshipping, amazon)}
+                            {--channel=all : Channels to sync (all, aliexpress, cjdropshipping, amazon, walmart)}
                             {--limit= : Maximum products to process per channel}
                             {--force : Force sync even if auto-sync is disabled}
                             {--all-tenants : Run across all configured tenant databases}

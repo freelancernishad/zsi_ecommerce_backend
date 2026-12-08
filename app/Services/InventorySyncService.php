@@ -11,6 +11,7 @@ use App\Support\SyncClock;
 use AliExpress\Services\AliExpressService;
 use CjDropshipping\Services\CjDropshippingService;
 use Amazon\Services\AmazonScraperService;
+use Walmart\Services\WalmartInventoryService;
 use Carbon\Carbon;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Log;
@@ -23,15 +24,23 @@ class InventorySyncService
     protected AliExpressService $aliExpressService;
     protected CjDropshippingService $cjService;
     protected AmazonScraperService $amazonService;
+    protected ?WalmartInventoryService $walmartInventoryService;
 
     public function __construct(
         AliExpressService $aliExpressService,
         CjDropshippingService $cjService,
-        AmazonScraperService $amazonService
+        AmazonScraperService $amazonService,
+        ?WalmartInventoryService $walmartInventoryService = null
     ) {
         $this->aliExpressService = $aliExpressService;
         $this->cjService = $cjService;
         $this->amazonService = $amazonService;
+        $this->walmartInventoryService = $walmartInventoryService;
+    }
+
+    protected function walmartSync(): WalmartInventoryService
+    {
+        return $this->walmartInventoryService ??= app(WalmartInventoryService::class);
     }
 
     /**
@@ -53,6 +62,7 @@ class InventorySyncService
             'sync_aliexpress' => (string)$getVal('sync_aliexpress', '1') === '1',
             'sync_cjdropshipping' => (string)$getVal('sync_cjdropshipping', '1') === '1',
             'sync_amazon' => (string)$getVal('sync_amazon', '1') === '1',
+            'sync_walmart' => (string)$getVal('sync_walmart', '1') === '1',
             'batch_limit' => (int)$getVal('batch_limit', 50),
             'request_timeout_seconds' => (int)$getVal('request_timeout_seconds', 20),
             'retry_attempts' => (int)$getVal('retry_attempts', 2),
@@ -157,6 +167,27 @@ class InventorySyncService
                     usleep($config['rate_limit_delay_ms'] * 1000);
                 }
                 $result = $this->syncSingleAmazonProduct($prod, $config);
+                $this->accumulateSummary($summary, $result);
+                if (is_callable($onProgress)) {
+                    $onProgress($summary);
+                }
+            }
+        }
+
+        // 4. Walmart Products
+        if (($channel === 'all' || $channel === 'walmart') && !empty($config['sync_walmart']) && app(\Walmart\Services\WalmartApiService::class)->isEnabled()) {
+            $walmartProducts = Product::where('is_walmart_product', true)
+                ->whereNotNull('walmart_item_id')
+                ->with('variants')
+                ->orderBy('walmart_synced_at', 'asc')
+                ->take($batchLimit)
+                ->get();
+
+            foreach ($walmartProducts as $idx => $prod) {
+                if ($idx > 0 && $config['rate_limit_delay_ms'] > 0) {
+                    usleep($config['rate_limit_delay_ms'] * 1000);
+                }
+                $result = $this->syncSingleWalmartProduct($prod, $config);
                 $this->accumulateSummary($summary, $result);
                 if (is_callable($onProgress)) {
                     $onProgress($summary);
@@ -419,6 +450,64 @@ class InventorySyncService
             }
         }
 
+        if ($product->is_walmart_product && !empty($product->walmart_item_id)) {
+            $enabled = in_array((string) SiteSetting::getValue('walmart_sync_on_product_view', '0'), ['1', 'true'], true);
+            if (!$enabled) {
+                return ['synced' => false, 'reason' => 'walmart_view_sync_disabled'];
+            }
+
+            if (!app(\Walmart\Services\WalmartApiService::class)->isEnabled()) {
+                return ['synced' => false, 'reason' => 'walmart_api_disabled'];
+            }
+
+            $isBroken = $this->isProductStructurallyBroken($product);
+            if ($this->isDetailViewSyncFresh($product->walmart_synced_at ? (string) $product->walmart_synced_at : null, $product->id, $isBroken)) {
+                return ['synced' => false, 'fresh' => true, 'reason' => 'recently_synced'];
+            }
+
+            $lock = Cache::lock("{$tenant}_walmart_view_sync_product_{$product->id}", 30);
+            if (!$lock->get()) {
+                return ['synced' => false, 'reason' => 'sync_in_progress'];
+            }
+
+            try {
+                $product->refresh();
+                $isBroken = $this->isProductStructurallyBroken($product);
+                if ($this->isDetailViewSyncFresh($product->walmart_synced_at ? (string) $product->walmart_synced_at : null, $product->id, $isBroken)) {
+                    return ['synced' => false, 'fresh' => true, 'reason' => 'recently_synced'];
+                }
+
+                if ($isBroken) {
+                    Cache::put("{$tenant}_detail_view_repair_cooldown_{$product->id}", true, now()->addMinutes(10));
+                }
+
+                $config = $this->getConfig();
+                $viewConfig = array_merge($config, [
+                    'retry_attempts' => 1,
+                    'request_timeout_seconds' => min(12, max(5, (int) ($config['request_timeout_seconds'] ?? 12))),
+                    '_trigger' => 'detail_view',
+                    '_repaired' => $isBroken,
+                ]);
+                $product->loadMissing('variants');
+                $res = $this->syncSingleWalmartProduct($product, $viewConfig);
+
+                if (($res['status'] ?? '') === 'success') {
+                    Cache::put("{$tenant}_detail_view_sync_recent_{$product->id}", true, now()->addHours(self::DETAIL_VIEW_COOLDOWN_HOURS));
+                } else {
+                    Cache::put("{$tenant}_detail_view_sync_recent_{$product->id}", true, 60);
+                }
+
+                return [
+                    'synced' => ($res['status'] ?? '') === 'success',
+                    'repaired' => $isBroken && (($res['status'] ?? '') === 'success'),
+                    'supplier' => 'walmart',
+                    'result' => $res,
+                ];
+            } finally {
+                optional($lock)->release();
+            }
+        }
+
         return ['synced' => false, 'reason' => 'not_dropship_product'];
     }
 
@@ -460,6 +549,20 @@ class InventorySyncService
                 'disabledReason' => 'aliexpress_sync_disabled',
                 'lockPrefix' => 'aliexpress_jit_sync_product_',
                 'method' => 'syncSingleAliExpressProduct',
+            ];
+        } elseif ($product->is_walmart_product && !empty($product->walmart_item_id)) {
+            if (!app(\Walmart\Services\WalmartApiService::class)->isEnabled()) {
+                return ['synced' => false, 'reason' => 'walmart_api_disabled', 'supplier' => 'walmart'];
+            }
+            $supplierSpec = [
+                'supplier' => 'walmart',
+                'syncedCol' => 'walmart_synced_at',
+                'enabledKey' => 'sync_walmart',
+                'cartKey' => 'walmart_sync_on_add_to_cart',
+                'checkoutKey' => 'walmart_sync_on_checkout',
+                'disabledReason' => 'walmart_sync_disabled',
+                'lockPrefix' => 'walmart_jit_sync_product_',
+                'method' => 'syncSingleWalmartProduct',
             ];
         }
 
@@ -643,6 +746,14 @@ class InventorySyncService
         }
 
         return $this->applyStockAndPriceChanges($product, $rawDetail, 'amazon', $supplierId, $config);
+    }
+
+    /**
+     * Synchronize a single Walmart product availability and pricing via the independent Walmart module.
+     */
+    public function syncSingleWalmartProduct(Product $product, array $config): array
+    {
+        return $this->walmartSync()->syncSingleProduct($product, $config);
     }
 
     /**
@@ -1135,11 +1246,13 @@ class InventorySyncService
         $totalAli = Product::where('is_aliexpress_product', true)->count();
         $totalCj = Product::where('is_cj_product', true)->count();
         $totalAmazon = Product::where('is_amazon_product', true)->count();
+        $totalWalmart = Product::where('is_walmart_product', true)->count();
 
         $outOfStockCount = Product::where(function ($q) {
             $q->where('is_aliexpress_product', true)
               ->orWhere('is_cj_product', true)
-              ->orWhere('is_amazon_product', true);
+              ->orWhere('is_amazon_product', true)
+              ->orWhere('is_walmart_product', true);
         })->where(function ($q) {
             $q->where('stock_quantity', '<=', 0)
               ->orWhere('status', 'out_of_stock');
@@ -1150,10 +1263,11 @@ class InventorySyncService
         return [
             'config' => $config,
             'statistics' => [
-                'total_dropship_products' => $totalAli + $totalCj + $totalAmazon,
+                'total_dropship_products' => $totalAli + $totalCj + $totalAmazon + $totalWalmart,
                 'aliexpress_products' => $totalAli,
                 'cjdropshipping_products' => $totalCj,
                 'amazon_products' => $totalAmazon,
+                'walmart_products' => $totalWalmart,
                 'out_of_stock_products' => $outOfStockCount,
             ],
             'recent_logs' => $recentLogs,
@@ -1193,9 +1307,15 @@ class InventorySyncService
             return $res;
         } elseif ($product->is_amazon_product && $product->amazon_asin) {
             return app(AmazonSmartSyncService::class)->syncSingleManualProduct($product);
+        } elseif ($product->is_walmart_product && $product->walmart_item_id) {
+            $res = $this->syncSingleWalmartProduct($product, $config);
+            if (($res['status'] ?? '') === 'success') {
+                Cache::put("{$tenant}_detail_view_sync_recent_{$product->id}", true, now()->addHours(self::DETAIL_VIEW_COOLDOWN_HOURS));
+            }
+            return $res;
         }
 
-        throw new Exception("Product #{$productId} is not associated with AliExpress, CJ Dropshipping, or Amazon.");
+        throw new Exception("Product #{$productId} is not associated with AliExpress, CJ Dropshipping, Amazon, or Walmart.");
     }
 
     /**
@@ -1231,6 +1351,8 @@ class InventorySyncService
                     $res = $this->syncSingleCjProduct($product, $config);
                 } elseif ($product->is_amazon_product && $product->amazon_asin) {
                     $res = $this->syncSingleAmazonProduct($product, $config);
+                } elseif ($product->is_walmart_product && $product->walmart_item_id) {
+                    $res = $this->syncSingleWalmartProduct($product, $config);
                 } else {
                     continue;
                 }

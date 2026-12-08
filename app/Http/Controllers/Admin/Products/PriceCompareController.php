@@ -21,13 +21,15 @@ class PriceCompareController extends Controller
     public function compare(Request $request): JsonResponse
     {
         $validated = $request->validate([
-            'source_supplier' => 'required|string|in:aliexpress,amazon,cj,store',
+            'source_supplier' => 'required|string|in:aliexpress,amazon,cj,walmart,store',
             'product_id' => 'nullable|string|max:150',
             'title' => 'required|string|max:500',
             'price' => 'nullable|numeric|min:0',
             'image' => 'nullable|string|max:2000',
             'url' => 'nullable|string|max:2000',
             'brand' => 'nullable|string|max:200',
+            'upc' => 'nullable|string|max:32',
+            'gtin' => 'nullable|string|max:32',
             'custom_query' => 'nullable|string|max:250',
             'limit' => 'nullable|integer|min:1|max:25',
             'page' => 'nullable|integer|min:1|max:5',
@@ -60,7 +62,7 @@ class PriceCompareController extends Controller
     public function checkDetails(Request $request): JsonResponse
     {
         $validated = $request->validate([
-            'supplier' => 'required|string|in:aliexpress,amazon,cj',
+            'supplier' => 'required|string|in:aliexpress,amazon,cj,walmart',
             'product_id' => 'required|string|max:150',
             'country_code' => 'nullable|string|size:2',
         ]);

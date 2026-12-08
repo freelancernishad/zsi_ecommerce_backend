@@ -355,6 +355,7 @@ class ProductController extends Controller
         $product->setAttribute('amazon_synced_at_utc', SyncClock::toIsoUtc($product->amazon_synced_at));
         $product->setAttribute('cj_synced_at_utc', SyncClock::toIsoUtc($product->cj_synced_at));
         $product->setAttribute('aliexpress_synced_at_utc', SyncClock::toIsoUtc($product->aliexpress_synced_at));
+        $product->setAttribute('walmart_synced_at_utc', SyncClock::toIsoUtc($product->walmart_synced_at));
 
         return $product;
     }

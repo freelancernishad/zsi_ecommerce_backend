@@ -36,6 +36,7 @@
             "CjDropshipping\\": "cjdropshipping/",
             "Amazon\\": "amazon/",
             "AliExpress\\": "aliexpress/",
+            "Walmart\\": "walmart/",
             "Database\\Factories\\": "database/factories/",
             "Database\\Seeders\\": "database/seeders/"
         },

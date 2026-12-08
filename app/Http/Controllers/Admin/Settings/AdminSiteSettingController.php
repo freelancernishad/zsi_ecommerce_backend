@@ -35,6 +35,15 @@ class AdminSiteSettingController extends Controller
         // Transform to key-value object for easier frontend consumption
         $formattedSettings = [];
         foreach ($settings as $setting) {
+            if ($group === 'walmart' && in_array($setting->key, [
+                'walmart_client_secret',
+                'walmart_access_token',
+                'walmart_private_key',
+                'walmart_api_key',
+            ], true)) {
+                $formattedSettings['has_' . str_replace('walmart_', '', $setting->key)] = !empty($setting->value);
+                continue;
+            }
             $formattedSettings[$setting->key] = $setting->value;
         }
 

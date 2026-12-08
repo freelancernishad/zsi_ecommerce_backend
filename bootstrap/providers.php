@@ -5,4 +5,5 @@ return [
     CjDropshipping\CjDropshippingServiceProvider::class,
     Amazon\AmazonServiceProvider::class,
     AliExpress\AliExpressServiceProvider::class,
+    Walmart\WalmartServiceProvider::class,
 ];

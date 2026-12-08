@@ -166,7 +166,8 @@ class CartController extends Controller
             $isDropship = $targetProduct && (
                 ($targetProduct->is_amazon_product && !empty($targetProduct->amazon_asin)) ||
                 ($targetProduct->is_cj_product && !empty($targetProduct->cj_product_id)) ||
-                ($targetProduct->is_aliexpress_product && !empty($targetProduct->aliexpress_product_id))
+                ($targetProduct->is_aliexpress_product && !empty($targetProduct->aliexpress_product_id)) ||
+                ($targetProduct->is_walmart_product && !empty($targetProduct->walmart_item_id))
             );
             if ($isDropship) {
                 $jitRes = app(\App\Services\InventorySyncService::class)->jitSyncProduct($targetProduct->id, 'cart');
