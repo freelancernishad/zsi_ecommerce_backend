@@ -636,4 +636,10 @@ class SecurityAndRegressionFixesTest extends TestCase
         $reviews = $res->json('data.data') ?? $res->json('data');
         $this->assertSame('Great quality!', $reviews[0]['comment'] ?? null);
     }
+
+    public function test_unauthenticated_user_routes_return_401_not_500(): void
+    {
+        $this->getJson('/api/user/orders')->assertStatus(401);
+        $this->getJson('/api/user/addresses')->assertStatus(401);
+    }
 }

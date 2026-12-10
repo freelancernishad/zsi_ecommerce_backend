@@ -44,11 +44,11 @@ $app = Application::configure(basePath: dirname(__DIR__))
             }
         });
 
-        $exceptions->render(function (\Throwable $e, $request) {
-            if ($request->is('api/*')) {
+        $exceptions->render(function (\Illuminate\Auth\AuthenticationException $e, $request) {
+            if ($request->is('api/*') || $request->expectsJson()) {
                 return response()->json([
-                    'message' => config('app.debug') ? ($e->getMessage() ?: 'Server Error') : 'Server Error',
-                ], 500);
+                    'message' => 'Unauthenticated.',
+                ], 401);
             }
         });
 
@@ -57,6 +57,22 @@ $app = Application::configure(basePath: dirname(__DIR__))
                 return response()->json([
                     'message' => 'The ' . $request->getMethod() . ' method is not supported for this route. Supported methods: ' . (method_exists($e, 'getAllowedMethods') ? implode(', ', $e->getAllowedMethods()) : 'N/A') . '.',
                 ], 405);
+            }
+        });
+
+        $exceptions->render(function (\Symfony\Component\HttpKernel\Exception\HttpExceptionInterface $e, $request) {
+            if ($request->is('api/*')) {
+                return response()->json([
+                    'message' => $e->getMessage() ?: 'Request failed.',
+                ], $e->getStatusCode(), $e->getHeaders());
+            }
+        });
+
+        $exceptions->render(function (\Throwable $e, $request) {
+            if ($request->is('api/*')) {
+                return response()->json([
+                    'message' => config('app.debug') ? ($e->getMessage() ?: 'Server Error') : 'Server Error',
+                ], 500);
             }
         });
 
