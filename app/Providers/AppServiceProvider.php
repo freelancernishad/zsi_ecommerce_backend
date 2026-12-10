@@ -70,6 +70,26 @@ class AppServiceProvider extends ServiceProvider
         // Auto-sync CMS pages & blog posts to page_seo_metas per tenant
         Page::observe(PageSeoPageObserver::class);
         BlogPost::observe(PageSeoBlogPostObserver::class);
+
+        // Auto-clear storefront public home cache whenever catalog or settings change
+        $clearHomeCache = function () {
+            try {
+                $db = TenantDatabaseManager::currentDatabase() ?: 'default';
+                Cache::store('file')->forget('home_public_v3_' . $db);
+            } catch (\Throwable $e) {
+                // Ignore cache clear failures during CLI/setup
+            }
+        };
+
+        foreach ([
+            \App\Models\Product::class,
+            \App\Models\Category::class,
+            \App\Models\Brand::class,
+            \App\Models\SiteSetting::class,
+        ] as $modelClass) {
+            $modelClass::saved($clearHomeCache);
+            $modelClass::deleted($clearHomeCache);
+        }
     }
 
     private static function normalizeBaseUrl(?string $raw): ?string

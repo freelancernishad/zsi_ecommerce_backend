@@ -27,6 +27,8 @@ class CachePublicApiResponse
             $request->isMethod('GET') &&
             $response->getStatusCode() === 200 &&
             !$request->headers->has('Authorization') &&
+            !$request->headers->has('X-Session-Id') &&
+            !$request->filled('session_id') &&
             $request->is(
                 'api/home',
                 'api/ecommerce/products*',
@@ -40,7 +42,7 @@ class CachePublicApiResponse
                 'api/public/*'
             )
         ) {
-            $response->headers->set('Cache-Control', 'public, s-maxage=60, stale-while-revalidate=30');
+            $response->headers->set('Cache-Control', 'public, s-maxage=15, stale-while-revalidate=5');
         }
 
         return $response;

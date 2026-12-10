@@ -696,11 +696,11 @@ class SecurityAndRegressionFixesTest extends TestCase
         $crossTenant = $this->withHeaders(['X-Tenant-Domain' => 'everythingpet.org'])
             ->getJson('/api/ecommerce/products?sort=newest&limit=1')
             ->assertStatus(200);
-        $this->assertStringNotContainsString('s-maxage=60', (string) $crossTenant->headers->get('Cache-Control'));
+        $this->assertStringNotContainsString('s-maxage=15', (string) $crossTenant->headers->get('Cache-Control'));
 
         $explicitQuery = $this->withHeaders(['X-Tenant-Domain' => 'everythingpet.org'])
             ->getJson('/api/ecommerce/products?sort=newest&limit=1&tenant=everythingpet.org')
             ->assertStatus(200);
-        $this->assertStringContainsString('s-maxage=60', (string) $explicitQuery->headers->get('Cache-Control'));
+        $this->assertStringContainsString('s-maxage=15', (string) $explicitQuery->headers->get('Cache-Control'));
     }
 }

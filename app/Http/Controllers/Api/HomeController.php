@@ -25,7 +25,7 @@ class HomeController extends Controller
 
         if ($isAnonymousPublic) {
             $cacheKey = 'home_public_v4_' . (TenantDatabaseManager::currentDatabase() ?: 'default');
-            $payload = Cache::store('file')->remember($cacheKey, 60, function () use ($recommender) {
+            $payload = Cache::store('file')->remember($cacheKey, 15, function () use ($recommender) {
                 return $this->buildHomePayload($recommender, null, null);
             });
 
