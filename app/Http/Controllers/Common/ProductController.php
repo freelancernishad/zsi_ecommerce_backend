@@ -336,6 +336,145 @@ class ProductController extends Controller
         ]);
     }
 
+    /**
+     * Resolve a storefront URL path (e.g. "accessories/bag-purses" or
+     * "accessories/bag-purses/corduroy-tote-bag") in a single API call,
+     * with full-path disambiguation if a category and product share a slug.
+     */
+    public function resolvePath(Request $request)
+    {
+        $rawPath = trim((string) $request->query('path', ''), " \t\n\r\0\x0B/");
+        if ($rawPath === '') {
+            return response()->json([
+                'status' => 'error',
+                'type' => 'not_found',
+                'message' => 'Path not found',
+            ], 404);
+        }
+
+        $segments = array_values(array_filter(
+            explode('/', $rawPath),
+            fn ($s) => $s !== ''
+        ));
+
+        if (empty($segments)) {
+            return response()->json([
+                'status' => 'error',
+                'type' => 'not_found',
+                'message' => 'Path not found',
+            ], 404);
+        }
+
+        $requestedPath = '/' . implode('/', $segments);
+        $lastSegment = $segments[count($segments) - 1];
+
+        $category = \App\Models\Category::where('slug', $lastSegment)
+            ->with([
+                'parent:id,name,slug,parent_id',
+                'parent.parent:id,name,slug,parent_id',
+                'parent.parent.parent:id,name,slug,parent_id',
+            ])
+            ->first();
+
+        $productStub = Product::where('slug', $lastSegment)
+            ->select('id', 'slug', 'category_id')
+            ->with([
+                'category:id,name,slug,parent_id',
+                'category.parent:id,name,slug,parent_id',
+                'category.parent.parent:id,name,slug,parent_id',
+                'category.parent.parent.parent:id,name,slug,parent_id',
+            ])
+            ->first();
+
+        if (!$category && !$productStub) {
+            return response()->json([
+                'status' => 'error',
+                'type' => 'not_found',
+                'message' => 'Not found',
+            ], 404);
+        }
+
+        $buildCategorySlugs = function ($cat): array {
+            $slugs = [];
+            $visited = [];
+            $cur = $cat;
+            while ($cur && !isset($visited[$cur->id])) {
+                $visited[$cur->id] = true;
+                if (!empty($cur->slug)) {
+                    array_unshift($slugs, $cur->slug);
+                }
+                $cur = $cur->relationLoaded('parent') ? $cur->parent : null;
+            }
+            return $slugs;
+        };
+
+        $categorySlugs = $category ? $buildCategorySlugs($category) : [];
+        $categoryCanonical = $category ? '/' . implode('/', $categorySlugs) : null;
+
+        $productCategorySlugs = ($productStub && $productStub->category)
+            ? $buildCategorySlugs($productStub->category)
+            : [];
+        $productCanonical = $productStub
+            ? '/' . implode('/', array_merge($productCategorySlugs, [$productStub->slug]))
+            : null;
+
+        // Disambiguate when both a category and a product share the same slug
+        $chosenType = null;
+        if ($category && $productStub) {
+            if ($requestedPath === $productCanonical) {
+                $chosenType = 'product';
+            } elseif ($requestedPath === $categoryCanonical) {
+                $chosenType = 'category';
+            } elseif (count($segments) > count($categorySlugs)) {
+                $chosenType = 'product';
+            } else {
+                $chosenType = 'category';
+            }
+        } elseif ($category) {
+            $chosenType = 'category';
+        } else {
+            $chosenType = 'product';
+        }
+
+        if ($chosenType === 'category') {
+            $category->load(['children' => function ($query) {
+                $query->where('status', 'active')
+                    ->orderBy('home_order', 'asc')
+                    ->orderBy('created_at', 'desc');
+            }]);
+
+            return response()->json([
+                'status' => 'success',
+                'type' => 'category',
+                'canonical_path' => $categoryCanonical,
+                'data' => $category,
+            ]);
+        }
+
+        $product = Product::with(['images', 'category.parent.parent.parent', 'brand', 'variants', 'reviews.user'])
+            ->findOrFail($productStub->id);
+
+        $product->makeHidden([
+            'cost_per_item',
+            'sync_markup_type',
+            'sync_markup_value',
+            'amazon_url',
+            'amazon_asin',
+            'aliexpress_url',
+            'aliexpress_product_id',
+            'cj_product_id',
+            'walmart_item_id',
+            'walmart_url',
+        ]);
+
+        return response()->json([
+            'status' => 'success',
+            'type' => 'product',
+            'canonical_path' => $productCanonical,
+            'data' => $this->attachSyncTimestampsUtc($product),
+        ]);
+    }
+
     public function show($idOrSlug)
     {
         $query = Product::with(['images', 'category.parent.parent.parent', 'brand', 'variants', 'reviews.user']);

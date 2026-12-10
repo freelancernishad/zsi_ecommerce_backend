@@ -7,6 +7,7 @@ use App\Http\Controllers\Common\ActivityController;
 use App\Http\Controllers\Common\ReviewController;
 
 Route::prefix('ecommerce')->group(function () {
+    Route::get('resolve-path', [ProductController::class, 'resolvePath']);
     Route::get('categories', [CategoryController::class, 'index']);
     Route::get('categories/{slug}', [CategoryController::class, 'show']);
     Route::get('products', [ProductController::class, 'index']);
