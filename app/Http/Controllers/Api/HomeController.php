@@ -314,9 +314,7 @@ class HomeController extends Controller
         $siteNavigation = SiteSetting::getValue('site_navigation', []);
         $siteLogo = SiteSetting::getValue('site_logo', null);
 
-        return response()->json([
-            'status' => 'success',
-            'data' => [
+        return [
                 'site_navigation' => $siteNavigation,
                 'site_logo' => $siteLogo,
                 'settings' => [
