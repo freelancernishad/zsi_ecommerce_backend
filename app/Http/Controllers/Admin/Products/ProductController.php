@@ -2,6 +2,7 @@
 
 namespace App\Http\Controllers\Admin\Products;
 
+use App\Exports\ProductsExport;
 use App\Http\Controllers\Controller;
 use App\Models\Product;
 use App\Models\ProductImage;
@@ -12,9 +13,11 @@ use App\Services\InventorySyncService;
 use App\Services\ProductVariantSyncService;
 use App\Support\SyncClock;
 use Carbon\Carbon;
+use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Http\Request;
 use Illuminate\Support\Str;
 use Illuminate\Support\Facades\DB;
+use Maatwebsite\Excel\Facades\Excel;
 
 class ProductController extends Controller
 {
@@ -31,7 +34,179 @@ class ProductController extends Controller
 
     public function index(Request $request)
     {
-        $perPage   = $request->get('per_page', 8);
+        $perPage = $request->get('per_page', 8);
+
+        $query = $this->buildFilteredProductsQuery($request, ['category:id,name', 'images']);
+
+        $products = $query->paginate($perPage);
+
+        $cooldownHours = InventorySyncService::DETAIL_VIEW_COOLDOWN_HOURS;
+        $nowUtc = Carbon::now('UTC');
+
+        $products->getCollection()->transform(function ($product) use ($cooldownHours, $nowUtc) {
+            $product->total_sale = (int) ($product->order_items_sum_quantity ?? 0);
+            $product->revenue    = (float) ($product->revenue ?? 0);
+            unset($product->order_items_sum_quantity);
+
+            $syncSupplier = null;
+            $rawSyncedAt = null;
+            if ($product->is_amazon_product && !empty($product->amazon_asin)) {
+                $syncSupplier = 'amazon';
+                $rawSyncedAt = $product->amazon_synced_at;
+            } elseif ($product->is_cj_product && !empty($product->cj_product_id)) {
+                $syncSupplier = 'cjdropshipping';
+                $rawSyncedAt = $product->cj_synced_at;
+            } elseif ($product->is_aliexpress_product && !empty($product->aliexpress_product_id)) {
+                $syncSupplier = 'aliexpress';
+                $rawSyncedAt = $product->aliexpress_synced_at;
+            }
+
+            $syncedCarbon = SyncClock::parseFromDb($rawSyncedAt);
+            $nextSyncCarbon = $syncedCarbon ? $syncedCarbon->copy()->addHours($cooldownHours) : null;
+
+            $product->sync_supplier = $syncSupplier;
+            $product->sync_cooldown_hours = $cooldownHours;
+            $product->last_synced_at = $syncedCarbon ? $syncedCarbon->toIso8601String() : null;
+            $product->last_synced_ago = $syncedCarbon ? $syncedCarbon->diffForHumans($nowUtc) : null;
+            $product->next_sync_at = $nextSyncCarbon ? $nextSyncCarbon->toIso8601String() : null;
+            $product->next_sync_in_seconds = $syncSupplier !== null
+                ? ($nextSyncCarbon ? max(0, $nowUtc->diffInSeconds($nextSyncCarbon, false)) : 0)
+                : null;
+            $product->can_auto_sync_now = $syncSupplier !== null
+                ? ($nextSyncCarbon === null || $nextSyncCarbon->lte($nowUtc))
+                : false;
+
+            $mismatch = CategoryMismatchDetector::detectForProduct((int) $product->id);
+            $product->category_mismatch = $mismatch['is_mismatch'];
+            $product->suggested_category = $mismatch['suggested_category'];
+            $product->suggested_category_id = $mismatch['suggested_category_id'];
+
+            return $product;
+        });
+
+        return response()->json([
+            'Message' => 'Success',
+            'data'    => $products,
+        ]);
+    }
+
+    public function export(Request $request)
+    {
+        $validColumnKeys = array_keys(ProductsExport::AVAILABLE_COLUMNS);
+
+        $validated = $request->validate([
+            'columns'       => 'required|array|min:1',
+            'columns.*'     => 'string|in:' . implode(',', $validColumnKeys),
+            'scope'         => 'nullable|string|in:filtered,selected,all',
+            'product_ids'   => 'nullable|array',
+            'product_ids.*' => 'integer',
+        ]);
+
+        $columns = array_values(array_unique($validated['columns']));
+        $scope   = $validated['scope'] ?? 'filtered';
+
+        $relations = [];
+        if (array_intersect(['category', 'category_slug', 'all_categories'], $columns)) {
+            $relations[] = 'category:id,name,slug';
+        }
+        if (in_array('all_categories', $columns, true)) {
+            $relations[] = 'categories:id,name';
+        }
+        if (in_array('sub_category', $columns, true)) {
+            $relations[] = 'subCategory:id,name';
+        }
+        if (in_array('sub_sub_category', $columns, true)) {
+            $relations[] = 'subSubCategory:id,name';
+        }
+        if (array_intersect(['brand', 'brand_slug'], $columns)) {
+            $relations[] = 'brand:id,name,slug';
+        }
+        if (array_intersect(['primary_image', 'all_images'], $columns)) {
+            $relations[] = 'images:id,product_id,image_path,is_primary';
+        }
+        if (array_intersect([
+            'variant_skus',
+            'variant_labels',
+            'variant_colors',
+            'variant_sizes',
+            'variant_price_range',
+            'variant_total_stock',
+        ], $columns)) {
+            $relations[] = 'variants:id,product_id,sku,combination_label,color,size,price,discount_price,available_quantity,stock';
+        }
+
+        $withCounts = [];
+        if (in_array('images_count', $columns, true)) {
+            $withCounts[] = 'images';
+        }
+        if (in_array('variants_count', $columns, true)) {
+            $withCounts[] = 'variants';
+        }
+        if (in_array('local_reviews_count', $columns, true)) {
+            $withCounts[] = 'reviews';
+        }
+        if (in_array('orders_count', $columns, true)) {
+            $withCounts[] = 'orderItems';
+        }
+
+        $includeSalesAggregates = in_array('total_sale', $columns, true)
+            || in_array('revenue', $columns, true)
+            || in_array($request->input('sort_by'), ['total_sale', 'revenue'], true);
+
+        if ($scope === 'all') {
+            $query = $this->buildFilteredProductsQuery(
+                new Request([
+                    'sort_by'    => $request->input('sort_by', 'created_at'),
+                    'sort_order' => $request->input('sort_order', 'desc'),
+                ]),
+                $relations,
+                $includeSalesAggregates
+            );
+        } elseif ($scope === 'selected') {
+            $ids = array_values(array_unique(array_map('intval', $validated['product_ids'] ?? [])));
+            if (empty($ids)) {
+                return response()->json([
+                    'Message' => 'No products selected for export.',
+                    'isError' => true,
+                ], 422);
+            }
+
+            $query = $this->buildFilteredProductsQuery(
+                new Request([
+                    'sort_by'    => $request->input('sort_by', 'created_at'),
+                    'sort_order' => $request->input('sort_order', 'desc'),
+                ]),
+                $relations,
+                $includeSalesAggregates
+            )->whereIn('products.id', $ids);
+        } else {
+            $query = $this->buildFilteredProductsQuery($request, $relations, $includeSalesAggregates);
+        }
+
+        if (!empty($withCounts)) {
+            $query->withCount($withCounts);
+        }
+
+        $scopeLabel = match ($scope) {
+            'all'      => 'All Products',
+            'selected' => 'Selected Products',
+            default    => 'Current Filter',
+        };
+
+        $filename = 'products-export-' . now()->format('Y-m-d_His') . '.xlsx';
+
+        return Excel::download(
+            new ProductsExport($query, $columns, $scopeLabel),
+            $filename,
+            \Maatwebsite\Excel\Excel::XLSX
+        );
+    }
+
+    protected function buildFilteredProductsQuery(
+        Request $request,
+        array $relations = ['category:id,name', 'images'],
+        bool $includeSalesAggregates = true
+    ): Builder {
         $status    = $request->get('status');
         $search    = $request->get('search');
         $sortBy    = $request->get('sort_by', 'created_at');
@@ -51,15 +226,21 @@ class ProductController extends Controller
         ];
 
         $sortColumn = $allowedSorts[$sortBy] ?? 'created_at';
-        $sortDir    = in_array(strtolower($sortOrder), ['asc', 'desc']) ? $sortOrder : 'desc';
+        $sortDir    = in_array(strtolower((string) $sortOrder), ['asc', 'desc'], true) ? $sortOrder : 'desc';
 
-        $query = Product::with(['category:id,name', 'images'])
-            ->withSum('orderItems', 'quantity')
-            ->addSelect([
-                'revenue' => DB::table('order_items')
-                    ->selectRaw('COALESCE(SUM(quantity * price), 0)')
-                    ->whereColumn('product_id', 'products.id')
-            ]);
+        $query = Product::query();
+        if (!empty($relations)) {
+            $query->with($relations);
+        }
+
+        if ($includeSalesAggregates) {
+            $query->withSum('orderItems', 'quantity')
+                ->addSelect([
+                    'revenue' => DB::table('order_items')
+                        ->selectRaw('COALESCE(SUM(quantity * price), 0)')
+                        ->whereColumn('product_id', 'products.id')
+                ]);
+        }
         // NOTE: No explicit ->select() here!
         // withSum() appends its subquery to SELECT *. Calling ->select() after withSum
         // overwrites and removes the aggregate subquery, causing total_sale to always be 0.
@@ -175,56 +356,7 @@ class ProductController extends Controller
             CategoryMismatchDetector::applyMismatchFilter($query);
         }
 
-        $products = $query->paginate($perPage);
-
-        $cooldownHours = InventorySyncService::DETAIL_VIEW_COOLDOWN_HOURS;
-        $nowUtc = Carbon::now('UTC');
-
-        $products->getCollection()->transform(function ($product) use ($cooldownHours, $nowUtc) {
-            $product->total_sale = (int) ($product->order_items_sum_quantity ?? 0);
-            $product->revenue    = (float) ($product->revenue ?? 0);
-            unset($product->order_items_sum_quantity);
-
-            $syncSupplier = null;
-            $rawSyncedAt = null;
-            if ($product->is_amazon_product && !empty($product->amazon_asin)) {
-                $syncSupplier = 'amazon';
-                $rawSyncedAt = $product->amazon_synced_at;
-            } elseif ($product->is_cj_product && !empty($product->cj_product_id)) {
-                $syncSupplier = 'cjdropshipping';
-                $rawSyncedAt = $product->cj_synced_at;
-            } elseif ($product->is_aliexpress_product && !empty($product->aliexpress_product_id)) {
-                $syncSupplier = 'aliexpress';
-                $rawSyncedAt = $product->aliexpress_synced_at;
-            }
-
-            $syncedCarbon = SyncClock::parseFromDb($rawSyncedAt);
-            $nextSyncCarbon = $syncedCarbon ? $syncedCarbon->copy()->addHours($cooldownHours) : null;
-
-            $product->sync_supplier = $syncSupplier;
-            $product->sync_cooldown_hours = $cooldownHours;
-            $product->last_synced_at = $syncedCarbon ? $syncedCarbon->toIso8601String() : null;
-            $product->last_synced_ago = $syncedCarbon ? $syncedCarbon->diffForHumans($nowUtc) : null;
-            $product->next_sync_at = $nextSyncCarbon ? $nextSyncCarbon->toIso8601String() : null;
-            $product->next_sync_in_seconds = $syncSupplier !== null
-                ? ($nextSyncCarbon ? max(0, $nowUtc->diffInSeconds($nextSyncCarbon, false)) : 0)
-                : null;
-            $product->can_auto_sync_now = $syncSupplier !== null
-                ? ($nextSyncCarbon === null || $nextSyncCarbon->lte($nowUtc))
-                : false;
-
-            $mismatch = CategoryMismatchDetector::detectForProduct((int) $product->id);
-            $product->category_mismatch = $mismatch['is_mismatch'];
-            $product->suggested_category = $mismatch['suggested_category'];
-            $product->suggested_category_id = $mismatch['suggested_category_id'];
-
-            return $product;
-        });
-
-        return response()->json([
-            'Message' => 'Success',
-            'data'    => $products,
-        ]);
+        return $query;
     }
 
     public function store(Request $request)

@@ -87,6 +87,16 @@ class Product extends Model
         return $this->belongsTo(Category::class);
     }
 
+    public function subCategory()
+    {
+        return $this->belongsTo(Category::class, 'sub_category_id');
+    }
+
+    public function subSubCategory()
+    {
+        return $this->belongsTo(Category::class, 'sub_sub_category_id');
+    }
+
     public function images()
     {
         return $this->hasMany(ProductImage::class);

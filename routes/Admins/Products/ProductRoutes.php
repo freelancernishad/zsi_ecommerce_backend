@@ -7,6 +7,7 @@ use App\Http\Controllers\Admin\Products\ProductImportController;
 Route::prefix('admin/products')->middleware(AuthenticateAdmin::class)->group(function () {
     Route::get('/', [ProductController::class, 'index']);
     Route::post('/', [ProductController::class, 'store']);
+    Route::post('/export', [ProductController::class, 'export']);
     Route::post('/import-shopify', [ProductImportController::class, 'importShopify']);
     Route::post('/fix-inverted-prices', [ProductImportController::class, 'fixInvertedPrices']);
 
