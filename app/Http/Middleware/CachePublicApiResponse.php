@@ -2,6 +2,7 @@
 
 namespace App\Http\Middleware;
 
+use App\Services\TenantDatabaseManager;
 use Closure;
 use Illuminate\Http\Request;
 use Symfony\Component\HttpFoundation\Response;
@@ -15,6 +16,12 @@ class CachePublicApiResponse
     public function handle(Request $request, Closure $next): Response
     {
         $response = $next($request);
+
+        // If a cross-tenant request arrives via X-Tenant-Domain or Origin header without an explicit
+        // ?tenant= query parameter, do not mark it public because CDN cache keys ignore those headers.
+        if (!$request->query->has('tenant') && $this->isCrossTenantHeaderRequest($request)) {
+            return $response;
+        }
 
         if (
             $request->isMethod('GET') &&
@@ -37,5 +44,24 @@ class CachePublicApiResponse
         }
 
         return $response;
+    }
+
+    private function isCrossTenantHeaderRequest(Request $request): bool
+    {
+        $host = TenantDatabaseManager::normalizeDomain($request->getHost());
+        $hostRoot = $host && str_starts_with($host, 'api.') ? substr($host, 4) : $host;
+
+        foreach (['X-Tenant-Domain', 'Origin'] as $headerName) {
+            $raw = $request->header($headerName);
+            if (!$raw) {
+                continue;
+            }
+            $headerDomain = TenantDatabaseManager::normalizeDomain($raw);
+            if ($headerDomain && $hostRoot && $headerDomain !== $hostRoot && $headerDomain !== $host) {
+                return true;
+            }
+        }
+
+        return false;
     }
 }

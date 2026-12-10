@@ -119,7 +119,7 @@ class ProductController extends Controller
 
         // Support for other attributes like 'material'
         $allParams = $request->all();
-        $reserved = ['category', 'brand', 'brand_id', 'color', 'size', 'sort', 'page', 'limit', 'price_min', 'price_max', 'q', 'rating', 'in_stock', 'ids', 'deals'];
+        $reserved = ['category', 'brand', 'brand_id', 'color', 'size', 'sort', 'page', 'limit', 'per_page', 'price_min', 'price_max', 'q', 'rating', 'in_stock', 'ids', 'deals', 'tenant', 'session_id'];
         foreach ($allParams as $key => $val) {
             if (in_array($key, $reserved) || empty($val)) continue;
             

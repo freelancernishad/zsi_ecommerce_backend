@@ -690,4 +690,17 @@ class SecurityAndRegressionFixesTest extends TestCase
         $this->assertSame('slim-card-test', $optRes->json('data.slug'));
         $this->assertArrayNotHasKey('description', $optRes->json('data') ?? []);
     }
+
+    public function test_cache_public_api_skips_public_header_for_cross_tenant_header_without_query(): void
+    {
+        $crossTenant = $this->withHeaders(['X-Tenant-Domain' => 'everythingpet.org'])
+            ->getJson('/api/ecommerce/products?sort=newest&limit=1')
+            ->assertStatus(200);
+        $this->assertStringNotContainsString('s-maxage=60', (string) $crossTenant->headers->get('Cache-Control'));
+
+        $explicitQuery = $this->withHeaders(['X-Tenant-Domain' => 'everythingpet.org'])
+            ->getJson('/api/ecommerce/products?sort=newest&limit=1&tenant=everythingpet.org')
+            ->assertStatus(200);
+        $this->assertStringContainsString('s-maxage=60', (string) $explicitQuery->headers->get('Cache-Control'));
+    }
 }
