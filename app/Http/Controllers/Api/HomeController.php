@@ -24,8 +24,8 @@ class HomeController extends Controller
         $isAnonymousPublic = !$userId && !$sessionId && !$request->headers->has('Authorization');
 
         if ($isAnonymousPublic) {
-            $cacheKey = 'home_public_v2_' . (TenantDatabaseManager::currentDatabase() ?: 'default');
-            $payload = Cache::remember($cacheKey, 60, function () use ($recommender) {
+            $cacheKey = 'home_public_v3_' . (TenantDatabaseManager::currentDatabase() ?: 'default');
+            $payload = Cache::store('file')->remember($cacheKey, 60, function () use ($recommender) {
                 return $this->buildHomePayload($recommender, null, null);
             });
 
@@ -218,42 +218,59 @@ class HomeController extends Controller
                 return $cat;
             });
 
-        // Helper to format slim card product payloads (omit heavy descriptions, reviews, and full variants)
-        $hiddenCardFields = [
-            'description',
-            'short_description',
-            'specifications',
-            'meta_title',
-            'meta_description',
-            'meta_keywords',
-            'cost_per_item',
-            'sync_markup_type',
-            'sync_markup_value',
-            'amazon_url',
-            'amazon_asin',
-            'aliexpress_url',
-            'aliexpress_product_id',
-            'cj_product_id',
-            'walmart_item_id',
-            'walmart_url',
-        ];
-        $formatProduct = function($product) use ($hiddenCardFields) {
+        $formatProduct = function($product) {
             if (!$product) return null;
-            if ($product instanceof \Illuminate\Database\Eloquent\Model) {
-                $product->makeHidden($hiddenCardFields);
-                $product->unsetRelation('reviews');
-                $product->unsetRelation('variants');
-                if ($product->relationLoaded('images')) {
-                    $imgs = $product->images->take(2)->values();
-                    foreach ($imgs as $img) {
-                        if ($img->image_path && !str_starts_with($img->image_path, 'http')) {
-                            $img->image_path = asset('storage/' . $img->image_path);
-                        }
-                    }
-                    $product->setRelation('images', $imgs);
+
+            $rawImages = is_array($product)
+                ? ($product['images'] ?? [])
+                : ($product->relationLoaded('images') ? $product->images->take(2) : []);
+
+            $images = [];
+            foreach ($rawImages as $img) {
+                if (count($images) >= 2) break;
+                $path = is_array($img) ? ($img['image_path'] ?? '') : ($img->image_path ?? '');
+                if ($path && !str_starts_with($path, 'http')) {
+                    $path = asset('storage/' . $path);
+                }
+                if ($path) {
+                    $images[] = ['image_path' => $path];
                 }
             }
-            return $product;
+
+            $get = fn(string $key, $default = null) => is_array($product)
+                ? ($product[$key] ?? $default)
+                : ($product->{$key} ?? $default);
+
+            $category = null;
+            $rawCategory = is_array($product)
+                ? ($product['category'] ?? null)
+                : ($product->relationLoaded('category') ? $product->category : null);
+            if ($rawCategory) {
+                $category = [
+                    'id' => is_array($rawCategory) ? ($rawCategory['id'] ?? null) : ($rawCategory->id ?? null),
+                    'name' => is_array($rawCategory) ? ($rawCategory['name'] ?? null) : ($rawCategory->name ?? null),
+                    'slug' => is_array($rawCategory) ? ($rawCategory['slug'] ?? null) : ($rawCategory->slug ?? null),
+                ];
+            }
+
+            return [
+                'id' => $get('id'),
+                'name' => $get('name'),
+                'slug' => $get('slug'),
+                'price' => $get('price'),
+                'original_price' => $get('original_price'),
+                'sale_price' => $get('sale_price'),
+                'stock_quantity' => $get('stock_quantity'),
+                'continue_selling' => $get('continue_selling'),
+                'rating' => $get('rating'),
+                'review_count' => $get('review_count'),
+                'badge' => $get('badge'),
+                'badge_color' => $get('badge_color'),
+                'variant_options' => $get('variant_options'),
+                'variants_count' => $get('variants_count', 0),
+                'images' => $images,
+                'category' => $category,
+            ];
         };
 
         // 3. Fetch Deal Of The Day / On Sale (Products with highest discount percentage)
@@ -284,9 +301,9 @@ class HomeController extends Controller
             ->get()
             ->map($formatProduct);
 
-        foreach ($springFlingProducts as $p) $formatProduct($p);
-        foreach ($brandSectionProducts as $p) $formatProduct($p);
-        $formatProduct($viralPick);
+        $springFlingProducts = collect($springFlingProducts)->map($formatProduct)->filter()->values();
+        $brandSectionProducts = collect($brandSectionProducts)->map($formatProduct)->filter()->values();
+        $viralPick = $formatProduct($viralPick);
 
         // Fetch Popular Products
         $popularProducts = Product::with(['images:id,product_id,image_path'])
