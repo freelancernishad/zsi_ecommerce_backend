@@ -119,7 +119,7 @@ class ProductController extends Controller
 
         // Support for other attributes like 'material'
         $allParams = $request->all();
-        $reserved = ['category', 'brand', 'brand_id', 'color', 'size', 'sort', 'page', 'limit', 'per_page', 'price_min', 'price_max', 'q', 'rating', 'in_stock', 'ids', 'deals', 'tenant', 'session_id'];
+        $reserved = ['category', 'brand', 'brand_id', 'color', 'size', 'sort', 'page', 'limit', 'per_page', 'price_min', 'price_max', 'q', 'rating', 'in_stock', 'ids', 'deals', 'tenant', 'session_id', 'seed'];
         foreach ($allParams as $key => $val) {
             if (in_array($key, $reserved) || empty($val)) continue;
             
@@ -256,18 +256,25 @@ class ProductController extends Controller
             case 'best_selling':   $query->withCount('orderItems')->orderBy('order_items_count', 'desc')->orderBy('id', 'desc'); break;
             case 'recommended':
             default:
-                // Deterministic ranking (no RAND()) so page-by-page browsing never skips or duplicates products.
-                $dynamicScoreExpr = "(
-                    (CASE WHEN stock_quantity > 0 OR continue_selling = 1 THEN 20 ELSE -30 END)
-                    + (COALESCE(rating, 0) * 4)
-                    + (LEAST(COALESCE(review_count, 0), 50) * 0.5)
-                    + (CASE WHEN created_at >= DATE_SUB(NOW(), INTERVAL 14 DAY) THEN 12 ELSE 0 END)
-                )";
+                // Time-windowed / seeded deterministic ranking: refreshes every 15s on reload
+                // while keeping pagination (page 1 -> page 2 -> ...) duplicate-free.
+                $seed = $request->filled('seed')
+                    ? abs((int) $request->input('seed'))
+                    : (int) floor(time() / 15);
+                $multiplier = ((($seed * 1103515245) + 12345) & 0x7fffffff) | 1;
+                $inStockExpr = "(CASE WHEN stock_quantity > 0 OR continue_selling = 1 THEN 1 ELSE 0 END)";
+                $shuffleExpr = "(((id + 17) * ?) % 2147483647)";
+
                 if ($personalized && !empty($rawOrder)) {
                     $personalExpr = "(" . implode(' + ', $rawOrder) . ")";
-                    $query->orderByRaw("({$personalExpr} + {$dynamicScoreExpr}) DESC", $rawBindings)->orderBy('id', 'desc');
+                    $query->orderByRaw("{$inStockExpr} DESC")
+                          ->orderByRaw("{$personalExpr} DESC", $rawBindings)
+                          ->orderByRaw("{$shuffleExpr} DESC", [$multiplier])
+                          ->orderBy('id', 'desc');
                 } else {
-                    $query->orderByRaw("{$dynamicScoreExpr} DESC")->orderBy('id', 'desc');
+                    $query->orderByRaw("{$inStockExpr} DESC")
+                          ->orderByRaw("{$shuffleExpr} DESC", [$multiplier])
+                          ->orderBy('id', 'desc');
                 }
                 break; 
         }

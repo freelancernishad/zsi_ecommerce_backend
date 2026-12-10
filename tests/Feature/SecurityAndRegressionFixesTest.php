@@ -703,4 +703,26 @@ class SecurityAndRegressionFixesTest extends TestCase
             ->assertStatus(200);
         $this->assertStringContainsString('s-maxage=15', (string) $explicitQuery->headers->get('Cache-Control'));
     }
+
+    public function test_recommended_sort_shuffles_with_seed_without_skipping_pages(): void
+    {
+        for ($i = 1; $i <= 6; $i++) {
+            Product::create([
+                'name' => "Shuffle Product {$i}",
+                'slug' => "shuffle-product-{$i}",
+                'price' => 10 + $i,
+                'stock_quantity' => 5,
+                'status' => 'published',
+            ]);
+        }
+
+        $s1p1 = collect($this->getJson('/api/ecommerce/products?sort=recommended&seed=101&limit=3&page=1')->assertStatus(200)->json('data.data'))->pluck('id')->all();
+        $s1p2 = collect($this->getJson('/api/ecommerce/products?sort=recommended&seed=101&limit=3&page=2')->assertStatus(200)->json('data.data'))->pluck('id')->all();
+        $s2p1 = collect($this->getJson('/api/ecommerce/products?sort=recommended&seed=9999&limit=3&page=1')->assertStatus(200)->json('data.data'))->pluck('id')->all();
+
+        $this->assertCount(3, $s1p1);
+        $this->assertCount(3, $s1p2);
+        $this->assertEmpty(array_intersect($s1p1, $s1p2));
+        $this->assertNotSame($s1p1, $s2p1);
+    }
 }
