@@ -326,7 +326,7 @@ class ProductController extends Controller
 
     public function show($idOrSlug)
     {
-        $query = Product::with(['images', 'category', 'brand', 'variants', 'reviews.user']);
+        $query = Product::with(['images', 'category.parent.parent.parent', 'brand', 'variants', 'reviews.user']);
 
         if (is_numeric($idOrSlug)) {
             $product = $query->findOrFail($idOrSlug);
@@ -483,7 +483,7 @@ class ProductController extends Controller
             $syncResult = app(\App\Services\InventorySyncService::class)->syncProductOnDetailView($product, $stage, $excludeAsins, $variantId);
             if (!empty($syncResult['synced'])) {
                 $product->refresh();
-                $product->load(['images', 'category', 'brand', 'variants', 'reviews.user']);
+                $product->load(['images', 'category.parent.parent.parent', 'brand', 'variants', 'reviews.user']);
 
                 return response()->json([
                     'status' => 'success',
