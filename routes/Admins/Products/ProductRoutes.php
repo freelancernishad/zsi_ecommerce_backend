@@ -8,6 +8,7 @@ Route::prefix('admin/products')->middleware(AuthenticateAdmin::class)->group(fun
     Route::get('/', [ProductController::class, 'index']);
     Route::post('/', [ProductController::class, 'store']);
     Route::post('/export', [ProductController::class, 'export']);
+    Route::post('/import-seo', [ProductController::class, 'importSeo']);
     Route::post('/import-shopify', [ProductImportController::class, 'importShopify']);
     Route::post('/fix-inverted-prices', [ProductImportController::class, 'fixInvertedPrices']);
 

@@ -18,6 +18,7 @@ use Illuminate\Http\Request;
 use Illuminate\Support\Str;
 use Illuminate\Support\Facades\DB;
 use Maatwebsite\Excel\Facades\Excel;
+use PhpOffice\PhpSpreadsheet\IOFactory;
 
 class ProductController extends Controller
 {
@@ -200,6 +201,253 @@ class ProductController extends Controller
             $filename,
             \Maatwebsite\Excel\Excel::XLSX
         );
+    }
+
+    /**
+     * Bulk update ONLY Meta Title, Meta Description (synced to SEO Title/Description),
+     * and optionally Slug (from Meta Title) by re-uploading an exported Excel/CSV file.
+     * No other product columns are modified.
+     */
+    public function importSeo(Request $request)
+    {
+        $request->validate([
+            'file'        => 'required|file|mimes:xlsx,xls,csv,txt|max:20480',
+            'update_slug' => 'nullable|boolean',
+        ]);
+
+        $updateSlug = $request->boolean('update_slug', false);
+        $file = $request->file('file');
+
+        try {
+            $spreadsheet = IOFactory::load($file->getRealPath());
+            $sheet = $spreadsheet->getActiveSheet();
+            $rows = $sheet->toArray(null, true, true, false);
+        } catch (\Throwable $e) {
+            return response()->json([
+                'Message' => 'Could not read the uploaded spreadsheet. Please upload a valid .xlsx, .xls, or .csv file.',
+                'isError' => true,
+            ], 422);
+        }
+
+        if (empty($rows)) {
+            return response()->json([
+                'Message' => 'The uploaded spreadsheet is empty.',
+                'isError' => true,
+            ], 422);
+        }
+
+        // Auto-detect header row (supports both our 4-row styled export and plain 1-row sheets)
+        $headerRowIdx = null;
+        $colMap = [];
+        $maxScan = min(10, count($rows));
+
+        for ($i = 0; $i < $maxScan; $i++) {
+            $candidate = [];
+            foreach ($rows[$i] as $colIdx => $cell) {
+                $norm = strtolower(trim((string) preg_replace('/\s+/', ' ', (string) $cell)));
+                if ($norm === '') {
+                    continue;
+                }
+                if (in_array($norm, ['product id', 'id'], true) && !isset($candidate['id'])) {
+                    $candidate['id'] = $colIdx;
+                } elseif ($norm === 'sku' && !isset($candidate['sku'])) {
+                    $candidate['sku'] = $colIdx;
+                } elseif (in_array($norm, ['meta title', 'meta_title'], true) && !isset($candidate['meta_title'])) {
+                    $candidate['meta_title'] = $colIdx;
+                } elseif (in_array($norm, ['meta description', 'meta_description'], true) && !isset($candidate['meta_description'])) {
+                    $candidate['meta_description'] = $colIdx;
+                } elseif (in_array($norm, ['seo title', 'seo_title'], true) && !isset($candidate['seo_title'])) {
+                    $candidate['seo_title'] = $colIdx;
+                } elseif (in_array($norm, ['seo description', 'seo_description'], true) && !isset($candidate['seo_description'])) {
+                    $candidate['seo_description'] = $colIdx;
+                }
+            }
+
+            $hasIdentifier = isset($candidate['id']) || isset($candidate['sku']);
+            $hasSeoCol = isset($candidate['meta_title'])
+                || isset($candidate['meta_description'])
+                || isset($candidate['seo_title'])
+                || isset($candidate['seo_description']);
+
+            if ($hasIdentifier && $hasSeoCol) {
+                $headerRowIdx = $i;
+                $colMap = $candidate;
+                break;
+            }
+        }
+
+        if ($headerRowIdx === null) {
+            return response()->json([
+                'Message' => 'Required columns not found. Make sure your Excel file includes "Product ID" (or "SKU") and at least "Meta Title" or "Meta Description".',
+                'isError' => true,
+            ], 422);
+        }
+
+        $totalRows = 0;
+        $updated = 0;
+        $slugsUpdated = 0;
+        $skipped = 0;
+        $notFound = 0;
+        $updatedSamples = [];
+        $notFoundSamples = [];
+
+        // Preload existing slugs map when slug updates are requested to guarantee uniqueness
+        $existingSlugs = [];
+        if ($updateSlug) {
+            $existingSlugs = Product::withTrashed()
+                ->pluck('id', 'slug')
+                ->map(fn ($id) => (int) $id)
+                ->all();
+        }
+
+        DB::transaction(function () use (
+            $rows,
+            $headerRowIdx,
+            $colMap,
+            $updateSlug,
+            &$totalRows,
+            &$updated,
+            &$slugsUpdated,
+            &$skipped,
+            &$notFound,
+            &$updatedSamples,
+            &$notFoundSamples,
+            &$existingSlugs
+        ) {
+            $rowCount = count($rows);
+
+            for ($r = $headerRowIdx + 1; $r < $rowCount; $r++) {
+                $row = $rows[$r];
+
+                // Skip completely blank rows
+                $hasAnyValue = false;
+                foreach ($row as $cell) {
+                    if (trim((string) ($cell ?? '')) !== '') {
+                        $hasAnyValue = true;
+                        break;
+                    }
+                }
+                if (!$hasAnyValue) {
+                    continue;
+                }
+
+                $totalRows++;
+
+                $rawId = isset($colMap['id']) ? trim((string) ($row[$colMap['id']] ?? '')) : '';
+                $rawId = ltrim($rawId, '#');
+                $rawSku = isset($colMap['sku']) ? trim((string) ($row[$colMap['sku']] ?? '')) : '';
+
+                $product = null;
+                if ($rawId !== '' && ctype_digit($rawId)) {
+                    $product = Product::find((int) $rawId);
+                }
+                if (!$product && $rawSku !== '') {
+                    $product = Product::where('sku', $rawSku)->first();
+                }
+
+                if (!$product) {
+                    $notFound++;
+                    if (count($notFoundSamples) < 10) {
+                        $notFoundSamples[] = [
+                            'row' => $r + 1,
+                            'id'  => $rawId !== '' ? $rawId : null,
+                            'sku' => $rawSku !== '' ? $rawSku : null,
+                        ];
+                    }
+                    continue;
+                }
+
+                $metaTitle = isset($colMap['meta_title']) ? trim((string) ($row[$colMap['meta_title']] ?? '')) : '';
+                $seoTitle = isset($colMap['seo_title']) ? trim((string) ($row[$colMap['seo_title']] ?? '')) : '';
+                $effectiveTitle = $metaTitle !== '' ? $metaTitle : $seoTitle;
+
+                $metaDesc = isset($colMap['meta_description']) ? trim((string) ($row[$colMap['meta_description']] ?? '')) : '';
+                $seoDesc = isset($colMap['seo_description']) ? trim((string) ($row[$colMap['seo_description']] ?? '')) : '';
+                $effectiveDesc = $metaDesc !== '' ? $metaDesc : $seoDesc;
+
+                $updates = [];
+
+                if ($effectiveTitle !== '') {
+                    if ($product->meta_title !== $effectiveTitle) {
+                        $updates['meta_title'] = $effectiveTitle;
+                    }
+                    if ($product->seo_title !== $effectiveTitle) {
+                        $updates['seo_title'] = $effectiveTitle;
+                    }
+                }
+
+                if ($effectiveDesc !== '') {
+                    if ($product->meta_description !== $effectiveDesc) {
+                        $updates['meta_description'] = $effectiveDesc;
+                    }
+                    if ($product->seo_description !== $effectiveDesc) {
+                        $updates['seo_description'] = $effectiveDesc;
+                    }
+                }
+
+                $newSlug = null;
+                if ($updateSlug && $effectiveTitle !== '') {
+                    $baseSlug = Str::slug($effectiveTitle);
+                    if ($baseSlug !== '') {
+                        $candidateSlug = $baseSlug;
+                        $suffix = 2;
+                        while (
+                            isset($existingSlugs[$candidateSlug])
+                            && $existingSlugs[$candidateSlug] !== (int) $product->id
+                        ) {
+                            $candidateSlug = "{$baseSlug}-{$suffix}";
+                            $suffix++;
+                        }
+
+                        if ($product->slug !== $candidateSlug) {
+                            // Release old slug and reserve new slug in memory map
+                            if (!empty($product->slug) && ($existingSlugs[$product->slug] ?? null) === (int) $product->id) {
+                                unset($existingSlugs[$product->slug]);
+                            }
+                            $existingSlugs[$candidateSlug] = (int) $product->id;
+                            $updates['slug'] = $candidateSlug;
+                            $newSlug = $candidateSlug;
+                        }
+                    }
+                }
+
+                if (empty($updates)) {
+                    $skipped++;
+                    continue;
+                }
+
+                $product->forceFill($updates)->save();
+                $updated++;
+                if ($newSlug !== null) {
+                    $slugsUpdated++;
+                }
+
+                if (count($updatedSamples) < 10) {
+                    $updatedSamples[] = [
+                        'id'               => $product->id,
+                        'name'             => $product->name,
+                        'meta_title'       => $product->meta_title,
+                        'meta_description' => $product->meta_description,
+                        'slug'             => $product->slug,
+                        'slug_changed'     => $newSlug !== null,
+                    ];
+                }
+            }
+        });
+
+        return response()->json([
+            'Message' => "SEO import complete: {$updated} product(s) updated.",
+            'isError' => false,
+            'data'    => [
+                'total_rows'        => $totalRows,
+                'updated'           => $updated,
+                'slugs_updated'     => $slugsUpdated,
+                'skipped'           => $skipped,
+                'not_found'         => $notFound,
+                'updated_samples'   => $updatedSamples,
+                'not_found_samples' => $notFoundSamples,
+            ],
+        ]);
     }
 
     protected function buildFilteredProductsQuery(

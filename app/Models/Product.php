@@ -42,6 +42,8 @@ class Product extends Model
         'width_unit',
         'seo_title',
         'seo_description',
+        'meta_title',
+        'meta_description',
         'url_handle',
         'continue_selling',
         'is_physical',
