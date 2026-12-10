@@ -21,12 +21,15 @@ class CachePublicApiResponse
             $response->getStatusCode() === 200 &&
             !$request->headers->has('Authorization') &&
             $request->is(
+                'api/home',
                 'api/ecommerce/products*',
                 'api/ecommerce/categories*',
                 'api/ecommerce/brands*',
                 'api/ecommerce/settings*',
                 'api/ecommerce/shipping-methods*',
                 'api/ecommerce/tax-rates*',
+                'api/ecommerce/pages*',
+                'api/ecommerce/page-meta*',
                 'api/public/*'
             )
         ) {

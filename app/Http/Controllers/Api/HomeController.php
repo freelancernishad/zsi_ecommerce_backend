@@ -8,7 +8,9 @@ use App\Models\Category;
 use App\Models\Product;
 use App\Models\Brand;
 use App\Services\RecommendationService;
+use App\Services\TenantDatabaseManager;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Cache;
 
 class HomeController extends Controller
 {
@@ -16,6 +18,30 @@ class HomeController extends Controller
      * Get all homepage content in a single request for better performance.
      */
     public function index(Request $request, RecommendationService $recommender)
+    {
+        $sessionId = $request->get('session_id') ?: $request->header('X-Session-Id');
+        $userId = auth('user')->id();
+        $isAnonymousPublic = !$userId && !$sessionId && !$request->headers->has('Authorization');
+
+        if ($isAnonymousPublic) {
+            $cacheKey = 'home_public_' . (TenantDatabaseManager::currentDatabase() ?: 'default');
+            $payload = Cache::remember($cacheKey, 60, function () use ($recommender) {
+                return $this->buildHomePayload($recommender, null, null);
+            });
+
+            return response()->json([
+                'status' => 'success',
+                'data' => $payload,
+            ]);
+        }
+
+        return response()->json([
+            'status' => 'success',
+            'data' => $this->buildHomePayload($recommender, $userId, $sessionId),
+        ]);
+    }
+
+    private function buildHomePayload(RecommendationService $recommender, ?int $userId, ?string $sessionId): array
     {
         // 1. Fetch Dynamic Sections from SiteSettings
         $defaultHero = [
@@ -310,8 +336,8 @@ class HomeController extends Controller
                     ],
                     'viral_pick' => $viralPick,
                     'browsing_history' => $recommender->forUser(
-                        auth('user')->id(),
-                        $request->get('session_id') ?: $request->header('X-Session-Id'),
+                        $userId,
+                        $sessionId,
                         [],
                         [],
                         12
@@ -326,14 +352,13 @@ class HomeController extends Controller
                     'on_sale' => $dealOfTheDay->take(6),
                     'exclusive_deals' => $exclusiveDeals,
                     'recommended_for_you' => $recommender->forUser(
-                        auth('user')->id(),
-                        $request->get('session_id') ?: $request->header('X-Session-Id'),
+                        $userId,
+                        $sessionId,
                         [],
                         [],
                         12
                     ),
                 ]
-            ]
-        ]);
+        ];
     }
 }
