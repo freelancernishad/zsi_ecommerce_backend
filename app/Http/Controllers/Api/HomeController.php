@@ -24,7 +24,7 @@ class HomeController extends Controller
         $isAnonymousPublic = !$userId && !$sessionId && !$request->headers->has('Authorization');
 
         if ($isAnonymousPublic) {
-            $cacheKey = 'home_public_' . (TenantDatabaseManager::currentDatabase() ?: 'default');
+            $cacheKey = 'home_public_v2_' . (TenantDatabaseManager::currentDatabase() ?: 'default');
             $payload = Cache::remember($cacheKey, 60, function () use ($recommender) {
                 return $this->buildHomePayload($recommender, null, null);
             });
@@ -123,7 +123,8 @@ class HomeController extends Controller
         // Fetch actual products for Spring Fling if IDs are provided
         $springFlingProducts = [];
         if (!empty($springFlingConfig['product_ids'])) {
-            $springFlingProducts = Product::with(['images', 'variants'])
+            $springFlingProducts = Product::with(['images:id,product_id,image_path'])
+                ->withCount('variants')
                 ->whereIn('id', $springFlingConfig['product_ids'])
                 ->get();
         }
@@ -136,7 +137,8 @@ class HomeController extends Controller
 
         $viralPick = null;
         if (!empty($trendsConfig['viral_pick_id'])) {
-            $viralPick = Product::with(['images', 'reviews', 'variants'])
+            $viralPick = Product::with(['images:id,product_id,image_path'])
+                ->withCount('variants')
                 ->find($trendsConfig['viral_pick_id']);
         }
 
@@ -162,14 +164,16 @@ class HomeController extends Controller
         $brandSectionProducts = [];
         if ($brands->isNotEmpty()) {
             $firstBrand = $brands->first();
-            $brandSectionProducts = Product::with(['images', 'reviews', 'category', 'variants'])
+            $brandSectionProducts = Product::with(['images:id,product_id,image_path', 'category:id,name,slug'])
+                ->withCount('variants')
                 ->where('brand_id', $firstBrand->id)
                 ->where('status', 'published')
                 ->limit(12)
                 ->get();
         } elseif (!empty($brandSectionConfig['product_ids'])) {
             // Fallback to manual selection if no featured brands exist (or as secondary fallback)
-            $brandSectionProducts = Product::with(['images', 'reviews', 'category', 'variants'])
+            $brandSectionProducts = Product::with(['images:id,product_id,image_path', 'category:id,name,slug'])
+                ->withCount('variants')
                 ->whereIn('id', $brandSectionConfig['product_ids'])
                 ->where('status', 'published')
                 ->get();
@@ -214,19 +218,47 @@ class HomeController extends Controller
                 return $cat;
             });
 
-        // Helper to ensure product images have full URLs
-        $formatProduct = function($product) {
+        // Helper to format slim card product payloads (omit heavy descriptions, reviews, and full variants)
+        $hiddenCardFields = [
+            'description',
+            'short_description',
+            'specifications',
+            'meta_title',
+            'meta_description',
+            'meta_keywords',
+            'cost_per_item',
+            'sync_markup_type',
+            'sync_markup_value',
+            'amazon_url',
+            'amazon_asin',
+            'aliexpress_url',
+            'aliexpress_product_id',
+            'cj_product_id',
+            'walmart_item_id',
+            'walmart_url',
+        ];
+        $formatProduct = function($product) use ($hiddenCardFields) {
             if (!$product) return null;
-            foreach ($product->images as $img) {
-                if ($img->image_path && !str_starts_with($img->image_path, 'http')) {
-                    $img->image_path = asset('storage/' . $img->image_path);
+            if ($product instanceof \Illuminate\Database\Eloquent\Model) {
+                $product->makeHidden($hiddenCardFields);
+                $product->unsetRelation('reviews');
+                $product->unsetRelation('variants');
+                if ($product->relationLoaded('images')) {
+                    $imgs = $product->images->take(2)->values();
+                    foreach ($imgs as $img) {
+                        if ($img->image_path && !str_starts_with($img->image_path, 'http')) {
+                            $img->image_path = asset('storage/' . $img->image_path);
+                        }
+                    }
+                    $product->setRelation('images', $imgs);
                 }
             }
             return $product;
         };
 
         // 3. Fetch Deal Of The Day / On Sale (Products with highest discount percentage)
-        $dealOfTheDay = Product::with(['images', 'variants'])
+        $dealOfTheDay = Product::with(['images:id,product_id,image_path'])
+            ->withCount('variants')
             ->where('status', 'published')
             ->where(function($query) {
                 $query->whereColumn('original_price', '>', 'price')
@@ -245,7 +277,8 @@ class HomeController extends Controller
             ->map($formatProduct);
 
         // 5. Fetch New Arrivals (Last 8 products)
-        $newArrivals = Product::with(['images', 'variants'])
+        $newArrivals = Product::with(['images:id,product_id,image_path'])
+            ->withCount('variants')
             ->orderBy('created_at', 'desc')
             ->limit(8)
             ->get()
@@ -256,7 +289,8 @@ class HomeController extends Controller
         $formatProduct($viralPick);
 
         // Fetch Popular Products
-        $popularProducts = Product::with(['images', 'variants'])
+        $popularProducts = Product::with(['images:id,product_id,image_path'])
+            ->withCount('variants')
             ->where('status', 'published')
             ->orderBy('review_count', 'desc')
             ->limit(6)
@@ -264,7 +298,8 @@ class HomeController extends Controller
             ->map($formatProduct);
             
         // Fetch Exclusive Deals (Products with highest absolute discount amount)
-        $exclusiveDeals = Product::with(['images', 'variants'])
+        $exclusiveDeals = Product::with(['images:id,product_id,image_path'])
+            ->withCount('variants')
             ->where('status', 'published')
             ->where(function($query) {
                 $query->whereColumn('original_price', '>', 'price')
@@ -333,13 +368,13 @@ class HomeController extends Controller
                         'products' => $brandSectionProducts
                     ],
                     'viral_pick' => $viralPick,
-                    'browsing_history' => $recommender->forUser(
+                    'browsing_history' => collect($recommender->forUser(
                         $userId,
                         $sessionId,
                         [],
                         [],
                         12
-                    )
+                    ))->map($formatProduct)->values()
                 ],
                 'categories' => $featuredCategories,
                 'carousel_categories' => $carouselCategories,
@@ -349,13 +384,13 @@ class HomeController extends Controller
                     'popular' => $popularProducts,
                     'on_sale' => $dealOfTheDay->take(6),
                     'exclusive_deals' => $exclusiveDeals,
-                    'recommended_for_you' => $recommender->forUser(
+                    'recommended_for_you' => collect($recommender->forUser(
                         $userId,
                         $sessionId,
                         [],
                         [],
                         12
-                    ),
+                    ))->map($formatProduct)->values(),
                 ]
         ];
     }

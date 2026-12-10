@@ -13,7 +13,9 @@ class ProductController extends Controller
 {
     public function index(Request $request)
     {
-        $query = Product::with(['images', 'category'])->where('status', 'published');
+        $query = Product::with(['images:id,product_id,image_path', 'category:id,name,slug'])
+            ->withCount('variants')
+            ->where('status', 'published');
 
         // Search by name or description
         if ($request->has('q') && !empty($request->q)) {
@@ -268,6 +270,12 @@ class ProductController extends Controller
         $products = $query->paginate($limit);
 
         $hiddenFields = [
+            'description',
+            'short_description',
+            'specifications',
+            'meta_title',
+            'meta_description',
+            'meta_keywords',
             'cost_per_item',
             'sync_markup_type',
             'sync_markup_value',
@@ -279,7 +287,12 @@ class ProductController extends Controller
             'walmart_item_id',
             'walmart_url',
         ];
-        $products->getCollection()->each->makeHidden($hiddenFields);
+        $products->getCollection()->each(function ($p) use ($hiddenFields) {
+            $p->makeHidden($hiddenFields);
+            if ($p->relationLoaded('images')) {
+                $p->setRelation('images', $p->images->take(2)->values());
+            }
+        });
 
         return response()->json([
             'status' => 'success',
@@ -337,6 +350,51 @@ class ProductController extends Controller
         return response()->json([
             'status' => 'success',
             'data' => $this->attachSyncTimestampsUtc($product)
+        ]);
+    }
+
+    /**
+     * Lightweight endpoint for Quick View / "+ Option" modal:
+     * triggers primary JIT sync (if applicable) and returns only variant & pricing data.
+     */
+    public function options(Request $request, $idOrSlug)
+    {
+        $query = Product::with(['images:id,product_id,image_path', 'variants']);
+
+        if (is_numeric($idOrSlug)) {
+            $product = $query->findOrFail($idOrSlug);
+        } else {
+            $product = $query->where('slug', $idOrSlug)->firstOrFail();
+        }
+
+        $synced = false;
+        try {
+            $syncResult = app(\App\Services\InventorySyncService::class)->syncProductOnDetailView($product, 'primary');
+            if (!empty($syncResult['synced'])) {
+                $synced = true;
+                $product->refresh();
+                $product->load(['images:id,product_id,image_path', 'variants']);
+            }
+        } catch (\Throwable $e) {
+            // Fall back gracefully to stored variants/pricing if live sync fails
+        }
+
+        return response()->json([
+            'status' => 'success',
+            'synced' => $synced,
+            'data' => [
+                'id' => $product->id,
+                'name' => $product->name,
+                'slug' => $product->slug,
+                'price' => $product->price,
+                'original_price' => $product->original_price,
+                'sale_price' => $product->sale_price,
+                'stock_quantity' => $product->stock_quantity,
+                'continue_selling' => $product->continue_selling,
+                'variant_options' => $product->variant_options,
+                'variants' => $product->variants,
+                'images' => $product->images->take(5)->values(),
+            ],
         ]);
     }
 

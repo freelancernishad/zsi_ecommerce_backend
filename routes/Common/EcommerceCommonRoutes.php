@@ -15,6 +15,7 @@ Route::prefix('ecommerce')->group(function () {
     Route::get('products/filters', [ProductController::class, 'getFilters']);
     Route::get('recommendations/for-you', [ProductController::class, 'recommendedForYou']);
     Route::get('products/{slug}/recommendations', [ProductController::class, 'recommendations']);
+    Route::get('products/{slug}/options', [ProductController::class, 'options']);
     Route::get('products/{slug}', [ProductController::class, 'show']);
     Route::post('products/{slug}/view-sync', [ProductController::class, 'syncOnDetailView']);
     Route::get('products/{id}/reviews', [ReviewController::class, 'productReviews']);

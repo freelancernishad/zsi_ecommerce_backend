@@ -192,6 +192,10 @@ class SecurityAndRegressionFixesTest extends TestCase
             $table->id();
             $table->string('name');
             $table->string('slug')->nullable();
+            $table->unsignedBigInteger('category_id')->nullable();
+            $table->text('description')->nullable();
+            $table->json('variant_options')->nullable();
+            $table->string('status')->default('published');
             $table->decimal('price', 10, 2)->default(0);
             $table->decimal('sale_price', 10, 2)->nullable();
             $table->integer('stock_quantity')->default(10);
@@ -203,6 +207,30 @@ class SecurityAndRegressionFixesTest extends TestCase
             $table->boolean('is_aliexpress_product')->default(false);
             $table->boolean('is_walmart_product')->default(false);
             $table->softDeletes();
+            $table->timestamps();
+        });
+
+        Schema::create('product_images', function (Blueprint $table) {
+            $table->id();
+            $table->unsignedBigInteger('product_id');
+            $table->string('image_path')->nullable();
+            $table->timestamps();
+        });
+
+        Schema::create('product_variants', function (Blueprint $table) {
+            $table->id();
+            $table->unsignedBigInteger('product_id');
+            $table->string('combination_label')->nullable();
+            $table->decimal('price', 10, 2)->default(0);
+            $table->integer('available_quantity')->default(0);
+            $table->softDeletes();
+            $table->timestamps();
+        });
+
+        Schema::create('categories', function (Blueprint $table) {
+            $table->id();
+            $table->string('name');
+            $table->string('slug')->nullable();
             $table->timestamps();
         });
 
@@ -641,5 +669,25 @@ class SecurityAndRegressionFixesTest extends TestCase
     {
         $this->getJson('/api/user/orders')->assertStatus(401);
         $this->getJson('/api/user/addresses')->assertStatus(401);
+    }
+
+    public function test_product_list_is_slim_and_options_endpoint_returns_variants(): void
+    {
+        $product = Product::create([
+            'name' => 'Slim Card Test',
+            'slug' => 'slim-card-test',
+            'description' => '<p>Very long HTML description that should not be on cards</p>',
+            'price' => 45.00,
+            'stock_quantity' => 5,
+            'status' => 'published',
+        ]);
+
+        $listRes = $this->getJson('/api/ecommerce/products?sort=newest&limit=1')->assertStatus(200);
+        $firstItem = $listRes->json('data.data.0');
+        $this->assertArrayNotHasKey('description', $firstItem ?? []);
+
+        $optRes = $this->getJson('/api/ecommerce/products/slim-card-test/options')->assertStatus(200);
+        $this->assertSame('slim-card-test', $optRes->json('data.slug'));
+        $this->assertArrayNotHasKey('description', $optRes->json('data') ?? []);
     }
 }
