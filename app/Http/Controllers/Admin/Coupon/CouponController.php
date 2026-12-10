@@ -21,7 +21,7 @@ class CouponController extends Controller
     public function store(AdminCouponStoreRequest $request)
     {
 
-        $validated = $request->all();
+        $validated = $request->validated();
         $coupon = Coupon::create($validated);
 
         if ($request->has('associations') && !empty($request->associations)) {
@@ -52,7 +52,7 @@ class CouponController extends Controller
     {
         $coupon = Coupon::findOrFail($id);
 
-        $coupon->update($request->all());
+        $coupon->update($request->validated());
 
         if ($request->has('associations')) {
             CouponAssociation::where('coupon_id', $id)->delete(); // Remove old associations

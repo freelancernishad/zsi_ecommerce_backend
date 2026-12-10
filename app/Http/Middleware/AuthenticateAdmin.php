@@ -34,6 +34,19 @@ class AuthenticateAdmin
             return redirect()->route('admin.login.view');
         }
 
+        // Prevent cross-tenant JWT replay (reject tokens missing tenant_db or belonging to another tenant)
+        if ($request->bearerToken()) {
+            try {
+                $tokenTenant = \Tymon\JWTAuth\Facades\JWTAuth::parseToken()->getPayload()->get('tenant_db');
+                $currentDb = \App\Services\TenantDatabaseManager::currentDatabase();
+                if (!$tokenTenant || ($currentDb && $tokenTenant !== $currentDb)) {
+                    return response()->json(['message' => 'Unauthorized (tenant mismatch)'], 401);
+                }
+            } catch (\Throwable $e) {
+                return response()->json(['message' => 'Unauthorized'], 401);
+            }
+        }
+
         return $next($request);
     }
 }

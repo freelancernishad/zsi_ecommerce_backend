@@ -6,7 +6,7 @@ use App\Http\Controllers\Common\SupportAndConnect\ContactMessageController;
 
 
 
-Route::post('/contact/send', [ContactMessageController::class, 'send']);
+Route::post('/contact/send', [ContactMessageController::class, 'send'])->middleware('throttle:10,1');
 
 
 Route::prefix('admin')->group(function () {

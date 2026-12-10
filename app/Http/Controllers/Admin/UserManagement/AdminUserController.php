@@ -27,7 +27,10 @@ class AdminUserController extends Controller
     // List users with filters & pagination
 public function index(Request $request)
 {
-    $query = User::with('addresses')->withCount('orders');
+    $query = User::with(['addresses', 'primaryPhoto'])
+        ->withCount('orders')
+        ->withSum('orders as total_spent_sum', 'total')
+        ->withMax('orders as last_order_at_max', 'created_at');
 
     // Global search across multiple fields
     if ($request->filled('search')) {
@@ -86,6 +89,14 @@ public function index(Request $request)
     public function update(AdminUserUpdateRequest $request, $id)
     {
         $user = User::find($id);
+
+        if (!$user) {
+            return response()->json([
+                'Message' => 'User not found',
+                'isError' => true,
+                'status_code' => 404
+            ], 404);
+        }
 
         // Update fields
         $user->fill($request->only([
@@ -296,6 +307,7 @@ public function index(Request $request)
         // Handle default logic if updated to default
         if (!empty($validated['is_default'])) {
             Address::where('user_id', $address->user_id)
+                ->where('id', '!=', $address->id)
                 ->update(['is_default' => false]);
             
             LogAction::record($address->user_id, 'address_set_default', "Admin set a new default address");

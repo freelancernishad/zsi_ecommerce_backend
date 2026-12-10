@@ -152,8 +152,29 @@ public function show($id)
         $extension = strtolower($file->getClientOriginalExtension());
         $originalName = pathinfo($file->getClientOriginalName(), PATHINFO_FILENAME);
     } else {
-        // Handle remote file
-        $response = Http::get($request->file_url);
+        // Handle remote file with SSRF protection
+        $parsedUrl = parse_url((string) $request->file_url);
+        $scheme = strtolower($parsedUrl['scheme'] ?? '');
+        $host = $parsedUrl['host'] ?? '';
+
+        if (!in_array($scheme, ['http', 'https'], true) || $host === '') {
+            return response()->json(['message' => 'Invalid URL scheme or host'], 422);
+        }
+
+        $resolvedIps = @gethostbynamel($host) ?: [];
+        if (filter_var($host, FILTER_VALIDATE_IP)) {
+            $resolvedIps[] = $host;
+        }
+        if (empty($resolvedIps)) {
+            return response()->json(['message' => 'Could not resolve remote host'], 422);
+        }
+        foreach ($resolvedIps as $ip) {
+            if (!filter_var($ip, FILTER_VALIDATE_IP, FILTER_FLAG_NO_PRIV_RANGE | FILTER_FLAG_NO_RES_RANGE)) {
+                return response()->json(['message' => 'Remote URL resolves to a restricted network address'], 422);
+            }
+        }
+
+        $response = Http::timeout(10)->withOptions(['allow_redirects' => false])->get($request->file_url);
 
         if (!$response->successful()) {
             return response()->json(['message' => 'Failed to fetch image from URL'], 400);

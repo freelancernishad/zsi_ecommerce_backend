@@ -36,7 +36,10 @@ public function register(AdminRegisterRequest $request)
 
     // Generate JWT token
     try {
-        $token = JWTAuth::fromUser($admin, ['guard' => 'admin']);
+        $token = JWTAuth::customClaims([
+            'guard' => 'admin',
+            'tenant_db' => \App\Services\TenantDatabaseManager::currentDatabase(),
+        ])->fromUser($admin);
     } catch (JWTException $e) {
         return response()->json(['error' => 'Could not create token'], 500);
     }
@@ -102,7 +105,10 @@ public function register(AdminRegisterRequest $request)
 
         try {
             // In JWT guard, attempt() returns the token string on success or false on failure.
-            if ($token = Auth::guard('admin')->attempt($credentials)) {
+            if ($token = Auth::guard('admin')->claims([
+                'guard' => 'admin',
+                'tenant_db' => \App\Services\TenantDatabaseManager::currentDatabase(),
+            ])->attempt($credentials)) {
                 $admin = Auth::guard('admin')->user();
 
                 Log::info('Admin Login Success', ['email' => $admin->email]);

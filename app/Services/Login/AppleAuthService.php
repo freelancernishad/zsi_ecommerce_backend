@@ -56,7 +56,10 @@ class AppleAuthService
 
             // Generate JWT
             try {
-                $token = JWTAuth::fromUser($user, ['guard' => 'user']);
+                $token = JWTAuth::customClaims([
+                    'guard' => 'user',
+                    'tenant_db' => \App\Services\TenantDatabaseManager::currentDatabase(),
+                ])->fromUser($user);
             } catch (JWTException $e) {
                 return response()->json([
                     'error' => 'Could not generate JWT token for Apple login.',

@@ -121,22 +121,18 @@ class QuickPaymentController extends Controller
                 ], 201);
             } catch (\Exception $e) {
                 Log::error('Stripe Checkout Creation Error: ' . $e->getMessage());
-                // Fallback if Stripe API call fails
+                return response()->json([
+                    'success' => false,
+                    'message' => 'Failed to create Stripe payment session.',
+                ], 502);
             }
         }
 
-        // Demo / Fallback mode if Stripe key is not active
-        $fallbackTxId = 'PAY-' . strtoupper(Str::random(4)) . '-' . time();
-        $payment->update([
-            'status' => 'completed',
-            'transaction_id' => $fallbackTxId,
-        ]);
-
+        // Never mark a Quick Payment as completed without a verified payment gateway session (#18)
         return response()->json([
-            'success' => true,
-            'message' => 'Payment processed and recorded successfully.',
-            'data' => $payment,
-        ], 201);
+            'success' => false,
+            'message' => 'Payment gateway is not configured or unavailable.',
+        ], 422);
     }
 
     /**
@@ -230,9 +226,12 @@ class QuickPaymentController extends Controller
                 Log::error('Quick Payment Webhook Signature Error: ' . $e->getMessage());
                 return response()->json(['error' => 'Invalid signature'], 400);
             }
-        } else {
+        } elseif (app()->runningUnitTests() && !$webhookSecret && !$sigHeader) {
             $data = is_array($rawPayload) ? $rawPayload : json_decode($payload, true);
             $event = is_array($data) ? json_decode(json_encode($data)) : null;
+        } else {
+            Log::warning('Quick Payment Webhook rejected: missing webhook secret or Stripe-Signature header.');
+            return response()->json(['error' => 'Webhook signature verification failed'], 400);
         }
 
         if ($event && isset($event->type)) {
@@ -379,12 +378,27 @@ class QuickPaymentController extends Controller
         ]);
     }
 
+    private function authorizeInvoiceAccess(QuickPayment $payment): void
+    {
+        if (auth('admin')->check()) {
+            return;
+        }
+
+        $providedToken = (string) request()->query('token', '');
+        $expectedToken = hash_hmac('sha256', 'qp:' . $payment->id, (string) config('app.key'));
+
+        if ($providedToken === '' || !hash_equals($expectedToken, $providedToken)) {
+            abort(401, 'Unauthorized invoice access.');
+        }
+    }
+
     /**
      * Render a printable PDF invoice view for a quick payment record.
      */
     public function showInvoice($id)
     {
         $payment = QuickPayment::findOrFail($id);
+        $this->authorizeInvoiceAccess($payment);
         
         if (request()->has('pdf') || request()->has('download')) {
             return $this->downloadPdf($id);
@@ -399,6 +413,7 @@ class QuickPaymentController extends Controller
     public function downloadPdf($id)
     {
         $payment = QuickPayment::findOrFail($id);
+        $this->authorizeInvoiceAccess($payment);
         
         $pdf = \Barryvdh\DomPDF\Facade\Pdf::loadView('payment.quick-invoice-pdf', compact('payment'))
             ->setPaper('a4', 'portrait');

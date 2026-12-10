@@ -19,7 +19,8 @@ return [
 
     'allowed_methods' => ['*'],
 
-    'allowed_origins' => ['*'],
+    // Populated dynamically per request from the active tenant's `allowed_origins` DB table.
+    'allowed_origins' => [],
 
     'allowed_origins_patterns' => [],
 

@@ -272,17 +272,17 @@ class TenantSettingsLoader
     protected static function configureCorsSettings(string $dbKey): void
     {
         try {
-            $baseOrigins = Config::get('tenants.base_cors_allowed_origins');
-            if ($baseOrigins === null) {
-                $baseOrigins = Config::get('cors.allowed_origins', []);
-                Config::set('tenants.base_cors_allowed_origins', $baseOrigins);
-            }
+            // Query live allowed_origins on each request so direct DB edits (e.g. phpMyAdmin)
+            // take effect immediately without requiring cache:clear.
+            $origins = AllowedOrigin::pluck('origin_url')
+                ->map(fn ($origin) => is_string($origin) ? trim($origin) : '')
+                ->filter()
+                ->unique()
+                ->values()
+                ->all();
 
-            $origins = Cache::rememberForever(self::originsCacheKey($dbKey), function () {
-                return AllowedOrigin::pluck('origin_url')->toArray();
-            });
-
-            Config::set('cors.allowed_origins', array_values(array_unique(array_merge($baseOrigins, $origins))));
+            Cache::put(self::originsCacheKey($dbKey), $origins, now()->addSeconds(5));
+            Config::set('cors.allowed_origins', $origins);
         } catch (\Throwable $e) {
             Log::error('Error loading allowed origins: ' . $e->getMessage());
         }

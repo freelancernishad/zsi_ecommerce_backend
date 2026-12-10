@@ -29,23 +29,22 @@ class AdminVerificationController extends Controller
         }
 
         if ($admin->hasVerifiedEmail()) {
-            $token = JWTAuth::fromUser($admin);
+            $admin->email_verification_hash = null;
+            $admin->save();
 
             return response()->json([
-                'message' => 'Email already verified.',
-                'admin' => [
-                    'email' => $admin->email,
-                    'name' => $admin->name,
-                    'username' => $admin->username ?? null,
-                    'email_verified' => true,
-                ],
-                'token' => $token
-            ], 200);
+                'message' => 'Email already verified. Please log in.',
+            ], 400);
         }
 
         $admin->markEmailAsVerified();
+        $admin->email_verification_hash = null;
+        $admin->save();
 
-        $token = JWTAuth::fromUser($admin);
+        $token = JWTAuth::customClaims([
+            'guard' => 'admin',
+            'tenant_db' => \App\Services\TenantDatabaseManager::currentDatabase(),
+        ])->fromUser($admin);
 
         return response()->json([
             'message' => 'Email verified successfully.',

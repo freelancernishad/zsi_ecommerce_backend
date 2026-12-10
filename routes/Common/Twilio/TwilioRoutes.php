@@ -10,4 +10,6 @@ Route::prefix('admin')->group(function () {
     });
 });
 
-Route::post('twilio/send-sms', [TwilioController::class, 'send']);
+Route::middleware(AuthenticateAdmin::class)->group(function () {
+    Route::post('twilio/send-sms', [TwilioController::class, 'send']);
+});

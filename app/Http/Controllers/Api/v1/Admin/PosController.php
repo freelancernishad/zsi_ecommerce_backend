@@ -159,6 +159,37 @@ class PosController extends Controller
                 ];
             }
 
+            // Also include simple products without variants in POS search (#36)
+            $simpleQuery = Product::with(['category', 'images'])
+                ->whereDoesntHave('variants')
+                ->where(function ($q) use ($search) {
+                    $q->where('name', 'LIKE', "%{$search}%")
+                      ->orWhere('sku', 'LIKE', "%{$search}%")
+                      ->orWhere('barcode', 'LIKE', "%{$search}%");
+                });
+            if ($categoryId) {
+                $simpleQuery->where('category_id', $categoryId);
+            }
+            foreach ($simpleQuery->limit($perPage)->get() as $simpleProd) {
+                $sPrice = (float) ($simpleProd->sale_price > 0 ? $simpleProd->sale_price : $simpleProd->price);
+                $items[] = [
+                    'variant_id' => null,
+                    'product_id' => $simpleProd->id,
+                    'product_name' => $simpleProd->name,
+                    'combination_label' => 'Default',
+                    'color' => null,
+                    'size' => null,
+                    'sku' => $simpleProd->sku ?: "PROD-{$simpleProd->id}",
+                    'barcode' => $simpleProd->barcode ?: ($simpleProd->sku ?: "BAR-P{$simpleProd->id}"),
+                    'price' => $sPrice,
+                    'regular_price' => (float) $simpleProd->price,
+                    'available_quantity' => (int) $simpleProd->stock_quantity,
+                    'image' => $getImageUrl($simpleProd),
+                    'category' => $simpleProd->category ? $simpleProd->category->name : 'Uncategorized',
+                    'variants' => [],
+                ];
+            }
+
             $currentPage = $variants->currentPage();
             $lastPage = $variants->lastPage();
             $perPageVal = $variants->perPage();

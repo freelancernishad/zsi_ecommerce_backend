@@ -40,8 +40,12 @@ class OrderController extends Controller
         if ($request->has('status') && $request->status !== 'all') {
             $status = $request->status;
             // Map the tab labels to actual column values
-            if (in_array($status, ['pending', 'processing', 'shipped', 'delivered', 'cancelled'])) {
-                $query->where('delivery_status', $status);
+            if (in_array($status, ['pending', 'processing', 'shipped', 'delivered', 'cancelled', 'returned', 'draft'])) {
+                if ($status === 'draft') {
+                    $query->where('status', 'draft');
+                } else {
+                    $query->where('delivery_status', $status);
+                }
             } elseif ($status === 'in_progress') {
                 $query->whereIn('delivery_status', ['pending', 'processing']);
             }
@@ -202,12 +206,27 @@ class OrderController extends Controller
             $updateData['status'] = $request->delivery_status;
         }
 
+        $previousStatus = strtolower((string) ($order->delivery_status ?: $order->status));
+
         // Auto-set shipped_at if delivery_status is 'shipped' and not already set
         if (($request->delivery_status === 'shipped' || $request->status === 'shipped') && !$order->shipped_at) {
             $updateData['shipped_at'] = now();
         }
 
         $order->update($updateData);
+
+        $newStatus = strtolower((string) ($updateData['delivery_status'] ?? $updateData['status'] ?? $previousStatus));
+        // Restore inventory when an order is cancelled for the first time (#12)
+        if ($newStatus === 'cancelled' && $previousStatus !== 'cancelled' && in_array(strtolower((string) $order->payment_status), ['paid', 'processing'], true)) {
+            $order->loadMissing('items');
+            foreach ($order->items as $item) {
+                if ($item->variant_id) {
+                    \App\Models\ProductVariant::where('id', $item->variant_id)->increment('available_quantity', (int) $item->quantity);
+                } else {
+                    \App\Models\Product::where('id', $item->product_id)->increment('stock_quantity', (int) $item->quantity);
+                }
+            }
+        }
 
         if ($request->has('delivery_status') || $request->has('status')) {
             $newStatus = $request->delivery_status ?? $request->status;
@@ -218,6 +237,135 @@ class OrderController extends Controller
             'status' => 'success', 
             'message' => "Order status/tracking updated successfully",
             'data' => $order
+        ]);
+    }
+
+    /**
+     * Update an existing order's items, shipping, discount, or totals (#23).
+     */
+    public function update(Request $request, $id)
+    {
+        $order = Order::with('items')->findOrFail($id);
+
+        $validated = $request->validate([
+            'shipping_cost' => 'nullable|numeric|min:0',
+            'discount' => 'nullable|numeric|min:0',
+            'tax' => 'nullable|numeric|min:0',
+            'notes' => 'nullable|string|max:2000',
+            'items' => 'nullable|array',
+            'items.*.product_id' => 'required_with:items|integer|exists:products,id',
+            'items.*.variant_id' => 'nullable|integer',
+            'items.*.quantity' => 'required_with:items|integer|min:1',
+            'items.*.price' => 'required_with:items|numeric|min:0',
+        ]);
+
+        $subtotal = (float) $order->subtotal;
+        if (isset($validated['items'])) {
+            $subtotal = 0.0;
+            $order->items()->delete();
+            foreach ($validated['items'] as $itemData) {
+                $qty = (int) $itemData['quantity'];
+                $price = (float) $itemData['price'];
+                $subtotal += ($qty * $price);
+                $order->items()->create([
+                    'product_id' => $itemData['product_id'],
+                    'variant_id' => $itemData['variant_id'] ?? null,
+                    'quantity' => $qty,
+                    'price' => $price,
+                ]);
+            }
+        }
+
+        $shippingCost = array_key_exists('shipping_cost', $validated) && $validated['shipping_cost'] !== null
+            ? (float) $validated['shipping_cost']
+            : (float) $order->shipping_cost;
+        $discount = array_key_exists('discount', $validated) && $validated['discount'] !== null
+            ? min((float) $validated['discount'], $subtotal)
+            : (float) $order->discount;
+        $tax = array_key_exists('tax', $validated) && $validated['tax'] !== null
+            ? (float) $validated['tax']
+            : (float) $order->tax;
+
+        $total = max(0, round($subtotal - $discount + $shippingCost + $tax, 2));
+
+        $order->update([
+            'subtotal' => round($subtotal, 2),
+            'shipping_cost' => round($shippingCost, 2),
+            'discount' => round($discount, 2),
+            'tax' => round($tax, 2),
+            'total' => $total,
+            'notes' => array_key_exists('notes', $validated) ? $validated['notes'] : $order->notes,
+        ]);
+
+        return response()->json([
+            'status' => 'success',
+            'message' => 'Order updated successfully.',
+            'data' => $order->fresh('items'),
+        ]);
+    }
+
+    /**
+     * Issue a full or partial Stripe refund for an order (#12).
+     */
+    public function refund(Request $request, $id)
+    {
+        $order = Order::with('items')->findOrFail($id);
+        $validated = $request->validate([
+            'amount' => 'nullable|numeric|min:0.01',
+            'reason' => 'nullable|string|max:255',
+        ]);
+
+        if (!in_array(strtolower((string) $order->payment_status), ['paid', 'partially_refunded'], true)) {
+            return response()->json([
+                'status' => 'error',
+                'message' => 'Only paid orders can be refunded.',
+            ], 422);
+        }
+
+        $txId = (string) ($order->transaction_id ?? '');
+        $refundAmount = isset($validated['amount']) ? (float) $validated['amount'] : (float) $order->total;
+
+        if ($order->payment_gateway === 'stripe' && str_starts_with($txId, 'pi_')) {
+            $stripeSecret = \App\Models\SiteSetting::where('key', 'stripe_secret_key')->value('value')
+                ?: config('services.stripe.secret')
+                ?: env('STRIPE_SECRET');
+
+            if (!$stripeSecret) {
+                return response()->json(['status' => 'error', 'message' => 'Stripe secret key is not configured.'], 422);
+            }
+
+            \Stripe\Stripe::setApiKey($stripeSecret);
+            $refund = \Stripe\Refund::create([
+                'payment_intent' => $txId,
+                'amount' => (int) round($refundAmount * 100),
+            ]);
+            $refundId = $refund->id;
+        } else {
+            $refundId = 'REF-' . strtoupper(uniqid());
+        }
+
+        $isFullRefund = $refundAmount >= (float) $order->total - 0.01;
+        $order->update([
+            'payment_status' => $isFullRefund ? 'refunded' : 'partially_refunded',
+            'status' => $isFullRefund ? 'cancelled' : $order->status,
+            'delivery_status' => $isFullRefund ? 'cancelled' : $order->delivery_status,
+            'payment_details' => array_merge(is_array($order->payment_details) ? $order->payment_details : [], [
+                'refund_id' => $refundId,
+                'refund_amount' => $refundAmount,
+                'refund_reason' => $validated['reason'] ?? 'Admin refund',
+                'refunded_at' => now()->toIso8601String(),
+            ]),
+        ]);
+
+        $order->statusHistories()->create([
+            'status' => $isFullRefund ? 'cancelled' : $order->status,
+            'description' => "Refund of \${$refundAmount} issued ({$refundId}).",
+        ]);
+
+        return response()->json([
+            'status' => 'success',
+            'message' => 'Refund processed successfully.',
+            'data' => $order->fresh(),
         ]);
     }
 

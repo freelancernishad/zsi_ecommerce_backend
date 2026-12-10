@@ -58,7 +58,10 @@ public function register(RegisterRequest $request)
 
     // Generate a JWT token
     try {
-        $token = JWTAuth::fromUser($user, ['guard' => 'user']);
+        $token = JWTAuth::customClaims([
+            'guard' => 'user',
+            'tenant_db' => \App\Services\TenantDatabaseManager::currentDatabase(),
+        ])->fromUser($user);
     } catch (JWTException $e) {
         LogAction::record(
             userId: $user->id,
@@ -179,6 +182,8 @@ public function login(LoginRequest $request)
 
             return response()->json([
                 'message' => 'Email is not verified. ' . $otpResult['emailMessage'],
+                'requires_verification' => true,
+                'email' => $user->email,
                 'emailSent' => $otpResult['emailSent']
             ], 403);
         }
@@ -187,7 +192,10 @@ public function login(LoginRequest $request)
         $user->save();
 
         try {
-            $token = JWTAuth::fromUser($user, ['guard' => 'user']);
+            $token = JWTAuth::customClaims([
+                'guard' => 'user',
+                'tenant_db' => \App\Services\TenantDatabaseManager::currentDatabase(),
+            ])->fromUser($user);
         } catch (JWTException $e) {
             LogAction::record(
                 userId: $user->id,
@@ -279,12 +287,19 @@ public function login(LoginRequest $request)
                 userId: Auth::id(),
                 action: 'logout',
                 description: 'User Logout',
-                metadata: ['token' => (string)$token],
+                metadata: [],
                 category: 'Authentication',
                 isSuccess: true
             );
             if (config('jwt.blacklist_enabled')) {
                 JWTAuth::invalidate($token);
+            }
+            try {
+                if (\Illuminate\Support\Facades\Schema::hasTable('token_blacklists')) {
+                    \App\Models\TokenBlacklist::firstOrCreate(['token' => (string) $token]);
+                }
+            } catch (\Throwable $e) {
+                // Ignore if token_blacklists table is unavailable
             }
             
             return response()->json([

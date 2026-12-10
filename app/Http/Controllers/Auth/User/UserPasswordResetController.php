@@ -101,8 +101,8 @@ class UserPasswordResetController extends Controller
     public function sendOtp(Request $request)
     {
         $validator = Validator::make($request->all(), [
-            'email' => 'required|email|exists:users,email',
-            'redirect_url' => 'required|url',
+            'email' => 'required|email',
+            'redirect_url' => 'nullable|url',
         ]);
 
         if ($validator->fails()) {
@@ -110,12 +110,19 @@ class UserPasswordResetController extends Controller
         }
 
         $email = $request->input('email');
-        $redirectUrlBase = $request->input('redirect_url');
         $user = User::where('email', $email)->first();
 
+        // Always return generic response to prevent account enumeration (#63)
         if (!$user) {
-            return response()->json(['error' => 'User not found.'], 404);
+            return response()->json([
+                'message' => 'If an account exists with that email, an OTP and reset link have been sent.',
+                'email' => $email,
+            ], 200);
         }
+
+        // Build reset URL strictly from the store's own URL (#17)
+        $branding = \App\Providers\AppServiceProvider::resolveEmailBranding();
+        $redirectUrlBase = rtrim((string) ($branding['storeUrl'] ?? config('app.frontend_url', 'http://localhost:3000')), '/') . '/reset-password';
 
         // Generate a password reset token
         $token = Password::createToken($user);
@@ -123,12 +130,11 @@ class UserPasswordResetController extends Controller
 
         // Generate a 6-digit OTP
         $otp = random_int(100000, 999999);
-        Log::info("Generated OTP for {$user->email}: {$otp}");
-        Log::info("Generated Reset Link for {$user->email}: {$resetUrl}");
 
         $user->otp = Hash::make($otp);
         $user->otp_expires_at = now()->addMinutes(10);
         $user->save();
+        \Illuminate\Support\Facades\Cache::forget('otp_attempts:' . strtolower($user->email));
 
         // Send OTP & Link email
         try {
@@ -170,8 +176,20 @@ class UserPasswordResetController extends Controller
         }
 
         if (!Hash::check($request->otp, $user->otp)) {
+            $attemptKey = 'otp_attempts:' . strtolower($user->email);
+            $attempts = (int) \Illuminate\Support\Facades\Cache::increment($attemptKey);
+            \Illuminate\Support\Facades\Cache::put($attemptKey, $attempts, now()->addMinutes(15));
+            if ($attempts >= 5) {
+                $user->otp = null;
+                $user->otp_expires_at = null;
+                $user->save();
+                \Illuminate\Support\Facades\Cache::forget($attemptKey);
+                return ['errorResponse' => response()->json(['error' => 'Too many failed attempts. Please request a new OTP.'], 429)];
+            }
             return ['errorResponse' => response()->json(['error' => 'Invalid OTP code.'], 400)];
         }
+
+        \Illuminate\Support\Facades\Cache::forget('otp_attempts:' . strtolower($user->email));
 
         return ['user' => $user];
     }

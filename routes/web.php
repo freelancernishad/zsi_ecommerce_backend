@@ -24,11 +24,12 @@ Route::get('/', function () {
         $dbConnected = false;
     }
 
+    $isLocal = app()->environment('local');
     $projectInfo = [
-        'php_version' => PHP_VERSION,
-        'laravel_version' => app()->version(),
+        'php_version' => $isLocal ? PHP_VERSION : 'Hidden',
+        'laravel_version' => $isLocal ? app()->version() : 'Hidden',
         'db_connected' => $dbConnected,
-        'db_name' => $dbName,
+        'db_name' => $isLocal ? $dbName : 'Hidden',
         'server_time' => now()->toDateTimeString(),
     ];
 
@@ -42,28 +43,29 @@ Route::get('/', function () {
     return view('welcome', compact('projectInfo', 'aiInfo'));
 });
 
-Route::get('/db-check', function () {
-    try {
-        DB::connection()->getPdo(); // DB connection check
-        return "✅ Database connected successfully!";
-    } catch (\Exception $e) {
-        return "❌ Database connection failed: " . $e->getMessage();
-    }
-});
+Route::middleware([AttachJwtFromCookie::class, AuthenticateAdmin::class])->group(function () {
+    Route::get('/db-check', function () {
+        try {
+            DB::connection()->getPdo(); // DB connection check
+            return "✅ Database connected successfully!";
+        } catch (\Exception $e) {
+            $detail = app()->environment('local') ? ': ' . $e->getMessage() : '.';
+            return "❌ Database connection failed" . $detail;
+        }
+    });
 
-Route::get('/run-migrate', function () {
-    Artisan::call('migrate', ['--force' => true]);
-    return "Migrations completed!";
-});
+    Route::get('/run-migrate', function () {
+        Artisan::call('migrate', ['--force' => true]);
+        return "Migrations completed!";
+    });
 
+    // For web routes
+    Route::get('/clear-cache', [App\Http\Controllers\Common\SystemSettings\SystemSettingController::class, 'clearCache']);
 
-
-// For web routes
-Route::get('/clear-cache', [App\Http\Controllers\Common\SystemSettings\SystemSettingController::class, 'clearCache']);
-
-Route::get('/payment/test-intent', function () {
-    $stripeKey = config('services.stripe.key');
-    return view('payment.stripe-intent', compact('stripeKey'));
+    Route::get('/payment/test-intent', function () {
+        $stripeKey = config('services.stripe.key');
+        return view('payment.stripe-intent', compact('stripeKey'));
+    });
 });
 
 Route::get('/payment/success', function () {
@@ -192,8 +194,10 @@ Route::prefix('user')->middleware([AttachJwtFromCookie::class, AuthenticateUser:
 
 // Route to serve brand images (can be protected with middleware if needed)
 Route::get('storage/brands/{filename}', function ($filename) {
-    $path = storage_path('app/public/brands/' . $filename);
-    if (!file_exists($path)) {
+    $safeFilename = basename($filename);
+    $baseDir = realpath(storage_path('app/public/brands'));
+    $path = $baseDir ? realpath($baseDir . DIRECTORY_SEPARATOR . $safeFilename) : false;
+    if (!$path || !$baseDir || !str_starts_with($path, $baseDir . DIRECTORY_SEPARATOR) || !is_file($path)) {
         abort(404);
     }
     return response()->file($path, [

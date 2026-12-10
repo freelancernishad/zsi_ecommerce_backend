@@ -29,7 +29,7 @@ class EmailTemplateController extends Controller
             'content_json' => 'nullable',
         ]);
 
-        EmailTemplate::create($request->all());
+        EmailTemplate::create($request->only(['name', 'subject', 'content_html', 'content_json']));
 
         return response()->json(['success' => true, 'message' => 'Template saved successfully']);
     }
@@ -65,7 +65,7 @@ class EmailTemplateController extends Controller
             'content_json' => 'nullable',
         ]);
 
-        $emailTemplate->update($request->all());
+        $emailTemplate->update($request->only(['name', 'subject', 'content_html', 'content_json']));
 
         return response()->json(['success' => true, 'message' => 'Template updated successfully']);
     }

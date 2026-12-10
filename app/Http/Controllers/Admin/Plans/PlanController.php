@@ -133,6 +133,10 @@ class PlanController extends Controller
 {
     $plan = Plan::find($id);
 
+    if (!$plan) {
+        return response()->json(['message' => 'Plan not found'], 404);
+    }
+
     // Update the plan
     $plan->update([
         'name' => $request->name,

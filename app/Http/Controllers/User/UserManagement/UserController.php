@@ -29,7 +29,7 @@ class UserController extends Controller
         $user = $request->user();
 
         $user->fill($request->only([
-            'name', 'email', 'notes'
+            'name',
         ]));
 
         $user->save();

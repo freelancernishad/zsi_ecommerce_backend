@@ -100,10 +100,22 @@ class AdminEcommerceDashboardController extends Controller
             ->groupBy('products.id', 'products.name', 'products.price', 'products.original_price')
             ->orderByDesc('total_sold')
             ->take(5)
+            ->get();
+
+        $bestSellingIds = $bestSellingProducts->pluck('id')->all();
+        $bestSellingImages = DB::table('product_images')
+            ->whereIn('product_id', $bestSellingIds)
             ->get()
-            ->map(function ($p) {
-                // Get first image
-                $image = DB::table('product_images')->where('product_id', $p->id)->first();
+            ->groupBy('product_id')
+            ->map->first();
+        $bestSellingReviewStats = Review::whereIn('product_id', $bestSellingIds)
+            ->selectRaw('product_id, AVG(rating) as avg_rating, COUNT(*) as reviews_count')
+            ->groupBy('product_id')
+            ->get()
+            ->keyBy('product_id');
+
+        $bestSellingProducts = $bestSellingProducts->map(function ($p) use ($bestSellingImages, $bestSellingReviewStats) {
+                $image = $bestSellingImages->get($p->id);
                 $imagePath = null;
                 if ($image && $image->image_path) {
                     $imagePath = str_starts_with($image->image_path, 'http')
@@ -111,8 +123,9 @@ class AdminEcommerceDashboardController extends Controller
                         : asset('storage/' . $image->image_path);
                 }
 
-                $avg = Review::where('product_id', $p->id)->avg('rating') ?? 0;
-                $cnt = Review::where('product_id', $p->id)->count();
+                $reviewStat = $bestSellingReviewStats->get($p->id);
+                $avg = $reviewStat ? (float) $reviewStat->avg_rating : 0;
+                $cnt = $reviewStat ? (int) $reviewStat->reviews_count : 0;
                 return [
                     'id'            => $p->id,
                     'name'          => $p->name,
@@ -133,10 +146,17 @@ class AdminEcommerceDashboardController extends Controller
             ->orderByDesc('rating')
             ->orderByDesc('reviews_count')
             ->take(5)
+            ->get();
+
+        $bestRatedIds = $bestRatedProducts->pluck('id')->all();
+        $bestRatedImages = DB::table('product_images')
+            ->whereIn('product_id', $bestRatedIds)
             ->get()
-            ->map(function ($p) {
-                // Get first image
-                $image = DB::table('product_images')->where('product_id', $p->id)->first();
+            ->groupBy('product_id')
+            ->map->first();
+
+        $bestRatedProducts = $bestRatedProducts->map(function ($p) use ($bestRatedImages) {
+                $image = $bestRatedImages->get($p->id);
                 $imagePath = null;
                 if ($image && $image->image_path) {
                     $imagePath = str_starts_with($image->image_path, 'http')

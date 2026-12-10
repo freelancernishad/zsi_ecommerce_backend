@@ -96,6 +96,7 @@ class GoogleAuthService
 
             // Payload for JWT (can be used for additional claims if needed)
             $userPayload = [
+                'id' => $user->id,
                 'email' => $user->email,
                 'name' => $user->name,
                 'category' => $user->category ?? 'default',
@@ -103,7 +104,10 @@ class GoogleAuthService
             ];
 
             try {
-                $token = JWTAuth::fromUser($user, ['guard' => 'user']);
+                $token = JWTAuth::customClaims([
+                    'guard' => 'user',
+                    'tenant_db' => \App\Services\TenantDatabaseManager::currentDatabase(),
+                ])->fromUser($user);
             } catch (JWTException $e) {
                 return response()->json([
                     'error' => 'Could not create JWT token',

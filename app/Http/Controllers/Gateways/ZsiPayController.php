@@ -54,18 +54,17 @@ class ZsiPayController extends Controller
                 ->pluck('value', 'key')
                 ->toArray();
 
-            $isTest = $request->boolean('is_test', false);
             $enabled = filter_var($settings['zsi_pay_enabled'] ?? '0', FILTER_VALIDATE_BOOLEAN) || ($settings['zsi_pay_enabled'] ?? '0') === '1';
-            
-            if (!$enabled && !$isTest) {
+
+            if (!$enabled) {
                 return response()->json([
                     'success' => false,
                     'message' => 'ZSI Pay is currently disabled.'
                 ], 400);
             }
 
-            $apiKey = trim($request->input('api_key') ?: ($settings['zsi_pay_api_key'] ?? ''));
-            $apiSecret = trim($request->input('api_secret') ?: ($settings['zsi_pay_api_secret'] ?? ''));
+            $apiKey = trim((string) ($settings['zsi_pay_api_key'] ?? ''));
+            $apiSecret = trim((string) ($settings['zsi_pay_api_secret'] ?? ''));
 
             if (empty($apiKey) || empty($apiSecret)) {
                 return response()->json([
@@ -154,9 +153,8 @@ class ZsiPayController extends Controller
                 'Content-Type' => 'application/json',
             ];
 
-            $gatewayUrl = $request->input('gateway_url');
-            $payServerBase = $this->resolveServerBase($settings, $gatewayUrl);
-            $v1PaymentsUrl = $this->resolvePaymentsEndpoint($settings, $gatewayUrl);
+            $payServerBase = $this->resolveServerBase($settings, null);
+            $v1PaymentsUrl = $this->resolvePaymentsEndpoint($settings, null);
 
             // PRIMARY SYSTEM (LATEST SYSTEM ADDED IN ZSI-PAY-SERVER): POST /v1/payments
             $v1PaymentsPayload = [
@@ -273,6 +271,29 @@ class ZsiPayController extends Controller
             $tenantMeta['tenant_domain'],
             $tenantMeta['tenant_db']
         );
+
+        // Verify ZSI Pay webhook HMAC-SHA256 signature when secret is configured (or fail closed in production)
+        $webhookSecret = \App\Models\SiteSetting::where('key', 'zsi_pay_webhook_secret')->value('value')
+            ?: env('ZSI_PAY_WEBHOOK_SECRET');
+        $providedSignature = $request->header('X-ZSI-Signature')
+            ?? $request->header('X-Webhook-Signature')
+            ?? $request->header('X-Signature');
+
+        if (!empty($webhookSecret)) {
+            if (empty($providedSignature)) {
+                Log::warning('ZSI Pay Webhook rejected: missing signature header');
+                return response()->json(['success' => false, 'message' => 'Missing webhook signature'], 401);
+            }
+            $normalizedSig = preg_replace('/^sha256=/i', '', trim((string) $providedSignature));
+            $expectedSig = hash_hmac('sha256', $request->getContent(), (string) $webhookSecret);
+            if (!hash_equals($expectedSig, $normalizedSig)) {
+                Log::warning('ZSI Pay Webhook rejected: invalid signature');
+                return response()->json(['success' => false, 'message' => 'Invalid webhook signature'], 401);
+            }
+        } elseif (app()->environment('production')) {
+            Log::error('ZSI Pay Webhook rejected: zsi_pay_webhook_secret is not configured in production');
+            return response()->json(['success' => false, 'message' => 'Webhook secret not configured'], 500);
+        }
 
         Log::info("ZSI Pay Webhook Received: ", [
             'tenant_domain' => $tenantMeta['tenant_domain'],
@@ -495,23 +516,10 @@ class ZsiPayController extends Controller
                 }
             })->with(['items.product.images', 'items.variant'])->first();
 
-            // Fallback: If not found by metadata, search order where transaction_id = trackId or search recent order
             if (!$order) {
                 $order = \App\Models\Order::where('transaction_id', $trackId)
                     ->with(['items.product.images', 'items.variant'])
                     ->first();
-            }
-
-            $authUser = auth('api')->user() ?? \Illuminate\Support\Facades\Auth::user();
-            if (!$order && $authUser) {
-                $order = \App\Models\Order::where('user_id', $authUser->id)
-                    ->latest()
-                    ->with(['items.product.images', 'items.variant'])
-                    ->first();
-            }
-
-            if (!$order) {
-                $order = \App\Models\Order::latest()->with(['items.product.images', 'items.variant'])->first();
             }
 
             if (!$order) {

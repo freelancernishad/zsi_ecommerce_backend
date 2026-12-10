@@ -2,9 +2,10 @@
 
 use App\Http\Controllers\Admin\Settings\ShippingMethodController;
 use App\Http\Controllers\Admin\Settings\TaxController;
+use App\Http\Middleware\AuthenticateAdmin;
 use Illuminate\Support\Facades\Route;
 
-Route::prefix('admin/settings')->group(function () {
+Route::prefix('admin/settings')->middleware(AuthenticateAdmin::class)->group(function () {
     // Tax Routes
     Route::get('/taxes', [TaxController::class, 'index']);
     Route::post('/taxes', [TaxController::class, 'store']);

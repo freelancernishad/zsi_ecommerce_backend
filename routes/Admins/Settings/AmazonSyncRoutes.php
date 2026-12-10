@@ -1,10 +1,11 @@
 <?php
 
 use App\Http\Controllers\Admin\AmazonSyncSettingsController;
+use App\Http\Middleware\AuthenticateAdmin;
 use Illuminate\Support\Facades\Route;
 
 // Admin Amazon Smart Sync Settings Routes (Dedicated & Isolated)
-Route::prefix('admin/settings/amazon-sync')->group(function () {
+Route::prefix('admin/settings/amazon-sync')->middleware(AuthenticateAdmin::class)->group(function () {
     Route::get('/status', [AmazonSyncSettingsController::class, 'status']);
     Route::post('/settings', [AmazonSyncSettingsController::class, 'updateSettings']);
     Route::post('/trigger', [AmazonSyncSettingsController::class, 'triggerSync']);

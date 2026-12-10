@@ -8,7 +8,7 @@ return new class extends Migration
 {
     public function up(): void
     {
-        if (!Schema::hasTable('products') || !Schema::hasTable('product_variants')) {
+        if (DB::getDriverName() === 'sqlite' || !Schema::hasTable('products') || !Schema::hasTable('product_variants')) {
             return;
         }
 

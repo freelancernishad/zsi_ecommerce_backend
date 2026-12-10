@@ -15,6 +15,30 @@ class EcommerceSettingController extends Controller
      */
     public function getSettingsByGroup($group)
     {
+        $allowedPublicGroups = [
+            'general',
+            'homepage',
+            'seo',
+            'font-family',
+            'chat',
+            'footer',
+            'navigation',
+            'store-notice',
+            'policies',
+            'social',
+            'announcement',
+            'payments',
+            'shipping',
+            'tax_sources',
+        ];
+
+        if (!in_array((string) $group, $allowedPublicGroups, true)) {
+            return response()->json([
+                'success' => false,
+                'message' => 'Settings group not found.',
+            ], 404);
+        }
+
         $settings = SiteSetting::where('group', $group)
             ->get()
             ->pluck('value', 'key')
@@ -32,21 +56,9 @@ class EcommerceSettingController extends Controller
             ], $settings, $announcementSettings);
         }
 
-        if ($group === 'payments') {
-            // NEVER expose sensitive secret keys in public API response
-            $sensitiveKeys = [
-                'stripe_secret_key',
-                'stripe_webhook_secret',
-                'bkash_app_key',
-                'bkash_app_secret',
-                'bkash_username',
-                'bkash_password',
-                'sslcommerz_store_id',
-                'sslcommerz_store_passwd',
-                'zsi_pay_api_secret',
-                'zsi_pay_webhook_secret',
-            ];
-            foreach ($sensitiveKeys as $key) {
+        // NEVER expose any secret, password, key, or token in public settings responses
+        foreach (array_keys($settings) as $key) {
+            if (preg_match('/(password|secret|api_key|private_key|access_token|webhook|app_key|app_secret|passwd|token)/i', (string) $key)) {
                 unset($settings[$key]);
             }
         }

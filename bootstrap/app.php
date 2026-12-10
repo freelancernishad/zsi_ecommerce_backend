@@ -14,6 +14,7 @@ $app = Application::configure(basePath: dirname(__DIR__))
     ->withMiddleware(function (Middleware $middleware) {
         $middleware->prepend(\App\Http\Middleware\SwitchTenantDatabase::class);
         $middleware->append(\App\Http\Middleware\ApiResponse::class);
+        $middleware->append(\App\Http\Middleware\CachePublicApiResponse::class);
         $middleware->append(\App\Http\Middleware\CompressionMiddleware::class);
         $middleware->validateCsrfTokens(except: [
             'api/stripe/webhook',
@@ -46,7 +47,7 @@ $app = Application::configure(basePath: dirname(__DIR__))
         $exceptions->render(function (\Throwable $e, $request) {
             if ($request->is('api/*')) {
                 return response()->json([
-                    'message' => $e->getMessage() ?: 'Server Error',
+                    'message' => config('app.debug') ? ($e->getMessage() ?: 'Server Error') : 'Server Error',
                 ], 500);
             }
         });

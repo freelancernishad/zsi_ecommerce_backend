@@ -13,6 +13,15 @@ class Coupon extends Model
         'code', 'type', 'value', 'valid_from', 'valid_until', 'is_active', 'usage_limit', 'min_amount', 'max_amount'
     ];
 
+    protected $casts = [
+        'valid_from' => 'datetime',
+        'valid_until' => 'datetime',
+        'is_active' => 'boolean',
+        'value' => 'decimal:2',
+        'min_amount' => 'decimal:2',
+        'max_amount' => 'decimal:2',
+    ];
+
     // Relationship with coupon associations (many-to-many)
     public function associations()
     {
@@ -32,9 +41,21 @@ class Coupon extends Model
      */
     public function isValid()
     {
+        if (!$this->is_active) {
+            return false;
+        }
+
         $now = now();
 
-        return $this->is_active && ($this->valid_from <= $now && $this->valid_until >= $now);
+        if ($this->valid_from && $this->valid_from->gt($now)) {
+            return false;
+        }
+
+        if ($this->valid_until && $this->valid_until->lt($now)) {
+            return false;
+        }
+
+        return true;
     }
 
     /**
@@ -42,7 +63,7 @@ class Coupon extends Model
      */
     public function hasUsageLimit()
     {
-        return $this->usage_limit && $this->usages->count() >= $this->usage_limit;
+        return $this->usage_limit && $this->usages()->count() >= $this->usage_limit;
     }
 
     /**

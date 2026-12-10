@@ -46,8 +46,17 @@ class AdminSupportTicketApiController extends Controller
         // Find the support ticket by ID
         $ticket = SupportTicket::findOrFail($id);
 
-        // Update ticket status
-        $ticket->status = $request->status;
+        $isAdmin = auth()->guard('admin')->check();
+        $userId = auth()->guard('user')->id();
+
+        if (!$isAdmin && (int) $ticket->user_id !== (int) $userId) {
+            return response()->json(['message' => 'Forbidden'], 403);
+        }
+
+        // Only admins may set arbitrary ticket status
+        if ($isAdmin && $request->filled('status')) {
+            $ticket->status = $request->status;
+        }
 
         // Prepare reply data
         $replyData = [
@@ -55,11 +64,10 @@ class AdminSupportTicketApiController extends Controller
             'reply_id' => $request->reply_id, // Set the parent reply ID if provided
         ];
 
-        // Check if the logged-in user is an admin
-        if (auth()->guard('admin')->check()) {
+        if ($isAdmin) {
             $replyData['admin_id'] = auth()->guard('admin')->id();
         } else {
-            $replyData['user_id'] = auth()->guard('user')->id();
+            $replyData['user_id'] = $userId;
         }
 
         // Create a new reply associated with the support ticket

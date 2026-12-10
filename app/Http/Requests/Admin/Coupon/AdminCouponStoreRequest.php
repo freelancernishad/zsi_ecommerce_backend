@@ -21,10 +21,12 @@ class AdminCouponStoreRequest extends FormRequest
             'valid_from' => 'required|date',
             'valid_until' => 'required|date|after:valid_from',
             'usage_limit' => 'nullable|integer|min:0',
+            'min_amount' => 'nullable|numeric|min:0',
+            'max_amount' => 'nullable|numeric|min:0',
             'is_active' => 'required|boolean',
             'associations' => 'nullable|array',
             'associations.*.item_id' => 'required_with:associations|integer',
-            'associations.*.item_type' => 'required_with:associations|in:user,package,service,plan',
+            'associations.*.item_type' => 'required_with:associations|in:user,package,service,plan,product',
         ];
     }
 }

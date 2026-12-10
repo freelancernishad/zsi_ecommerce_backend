@@ -1,8 +1,9 @@
 <?php
 use Illuminate\Support\Facades\Route;
 use App\Http\Controllers\User\Cart\CartController;
+use App\Http\Middleware\AuthenticateUser;
 
-Route::prefix('user/cart')->middleware('auth:api')->group(function () {
+Route::prefix('user/cart')->middleware(AuthenticateUser::class)->group(function () {
     Route::get('/', [CartController::class, 'index']);
     Route::post('/add', [CartController::class, 'addToCart']);
     Route::post('/sync', [CartController::class, 'syncCart']);
@@ -11,4 +12,5 @@ Route::prefix('user/cart')->middleware('auth:api')->group(function () {
     Route::delete('/', [CartController::class, 'clearCart']);
 });
 
-Route::post('/user/cart/coupons/validate', [\App\Http\Controllers\User\Cart\UserCouponController::class, 'validateCoupon']);
+Route::post('/user/cart/coupons/validate', [\App\Http\Controllers\User\Cart\UserCouponController::class, 'validateCoupon'])
+    ->middleware('throttle:15,1');

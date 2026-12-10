@@ -31,6 +31,20 @@ class ReviewController extends Controller
         ]);
     }
 
+    public function productReviews($productId)
+    {
+        $reviews = Review::where('product_id', $productId)
+            ->where('status', 'active')
+            ->with(['user:id,name'])
+            ->latest()
+            ->get();
+
+        return response()->json([
+            'status' => 'success',
+            'data' => $reviews,
+        ]);
+    }
+
     public function store(Request $request)
     {
         $validator = Validator::make($request->all(), [

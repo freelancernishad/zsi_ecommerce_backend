@@ -286,16 +286,22 @@ class OrderTrackingTest extends TestCase
             'price' => 2.99,
         ]);
 
-        // Unauthenticated lookup by order_number (including soft-deleted product)
-        $res1 = $this->getJson('/api/user/orders/ORD-TEST123456');
+        // Unauthenticated lookup without email is rejected
+        $this->getJson('/api/user/orders/ORD-TEST123456')->assertStatus(401);
+
+        // Unauthenticated lookup by order_number + matching email succeeds (including soft-deleted product)
+        $res1 = $this->getJson('/api/user/orders/ORD-TEST123456?email=owner@example.com');
         $res1->assertStatus(200)
             ->assertJsonPath('data.id', $order->id)
             ->assertJsonPath('data.order_number', 'ORD-TEST123456')
             ->assertJsonPath('data.items.0.product.name', 'Archived Product');
 
-        // Authenticated as a different user, with leading # and lowercase
+        // Authenticated as a different user without matching email cannot read another user's order
         $this->actingAs($otherUser, 'api');
-        $res2 = $this->getJson('/api/user/orders/%23ord-test123456');
+        $this->getJson('/api/user/orders/%23ord-test123456')->assertStatus(404);
+
+        // Authenticated as a different user WITH matching email resolves tracking
+        $res2 = $this->getJson('/api/user/orders/%23ord-test123456?email=owner@example.com');
         $res2->assertStatus(200)
             ->assertJsonPath('data.id', $order->id)
             ->assertJsonPath('data.order_number', 'ORD-TEST123456');

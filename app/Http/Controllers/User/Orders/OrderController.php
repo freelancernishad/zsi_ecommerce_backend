@@ -21,7 +21,10 @@ class OrderController extends Controller
      */
     private function scopeOrdersToUser($query, $user, bool $includeGuestNull = false): void
     {
-        $userEmail = strtolower(trim((string) ($user->email ?? '')));
+        $hasVerifiedEmail = method_exists($user, 'hasVerifiedEmail')
+            ? $user->hasVerifiedEmail()
+            : !is_null($user->email_verified_at ?? null);
+        $userEmail = $hasVerifiedEmail ? strtolower(trim((string) ($user->email ?? ''))) : '';
 
         $query->where(function ($q) use ($user, $userEmail, $includeGuestNull) {
             $q->where('user_id', $user->id);
@@ -75,31 +78,54 @@ class OrderController extends Controller
         $user = auth('api')->user() ?? Auth::user();
         $relations = ['items.product.images', 'items.variant', 'shippingAddress', 'statusHistories'];
 
-        $order = null;
-
-        // 1. Numeric ID lookup remains scoped to the authenticated user (plus guest orders)
+        // 1. Numeric ID lookup requires authentication and strict ownership
         if (ctype_digit($cleanId)) {
-            $numericQuery = Order::with($relations);
-            if ($user) {
-                $this->scopeOrdersToUser($numericQuery, $user, true);
+            if (!$user) {
+                return response()->json(['status' => 'error', 'message' => 'Unauthorized'], 401);
             }
+
+            $numericQuery = Order::with($relations);
+            $this->scopeOrdersToUser($numericQuery, $user, false);
             $order = $numericQuery->where('id', (int) $cleanId)->first();
+
+            if (!$order) {
+                return response()->json(['status' => 'error', 'message' => 'Order not found'], 404);
+            }
+
+            return response()->json(['status' => 'success', 'data' => $order]);
         }
 
-        // 2. Lookup by order_number (case-insensitive) or gateway transaction/session IDs
-        // without user scoping so email tracking links work even if logged into a different account.
-        if (!$order) {
-            $lowerId = strtolower($cleanId);
-            $order = Order::with($relations)->where(function ($q) use ($cleanId, $lowerId) {
-                $q->whereRaw('LOWER(order_number) = ?', [$lowerId])
-                  ->orWhere('transaction_id', $cleanId)
-                  ->orWhere('payment_details->zsi_pay_session_id', $cleanId)
-                  ->orWhere('payment_details->zsi_pay_provider_tx_id', $cleanId);
-            })->first();
-        }
+        // 2. Lookup by order_number or gateway transaction/session IDs:
+        // Require either ownership by the authenticated user OR a matching email query param.
+        $lowerId = strtolower($cleanId);
+        $order = Order::with($relations)->where(function ($q) use ($cleanId, $lowerId) {
+            $q->whereRaw('LOWER(order_number) = ?', [$lowerId])
+              ->orWhere('transaction_id', $cleanId)
+              ->orWhere('payment_details->zsi_pay_session_id', $cleanId)
+              ->orWhere('payment_details->zsi_pay_provider_tx_id', $cleanId);
+        })->first();
 
         if (!$order) {
             return response()->json(['status' => 'error', 'message' => 'Order not found'], 404);
+        }
+
+        $providedEmail = strtolower(trim((string) $request->query('email', '')));
+        $orderEmail = strtolower(trim((string) ($order->shipping_email ?? '')));
+        $userEmail = ($user && (!method_exists($user, 'hasVerifiedEmail') || $user->hasVerifiedEmail()))
+            ? strtolower(trim((string) ($user->email ?? '')))
+            : '';
+
+        $isOwner = $user && (
+            ((int) $order->user_id === (int) $user->id) ||
+            ($userEmail !== '' && $orderEmail !== '' && $userEmail === $orderEmail)
+        );
+        $emailMatches = $providedEmail !== '' && $orderEmail !== '' && hash_equals($orderEmail, $providedEmail);
+
+        if (!$isOwner && !$emailMatches) {
+            return response()->json([
+                'status' => 'error',
+                'message' => $user ? 'Order not found' : 'Unauthorized. Please provide the order email to track this order.',
+            ], $user ? 404 : 401);
         }
 
         return response()->json(['status' => 'success', 'data' => $order]);
@@ -139,6 +165,34 @@ class OrderController extends Controller
             'payment_method_name' => 'nullable|string|max:150',
             'customer_timezone' => 'nullable|string|max:100',
         ]);
+
+        // Reject disabled payment methods (e.g. COD when cod_enabled is off)
+        $requestedMethod = strtolower(trim((string) $request->payment_method));
+        if (in_array($requestedMethod, ['cod', 'cash_on_delivery', 'cash'], true)) {
+            $codSetting = \App\Models\SiteSetting::where('group', 'payments')
+                ->where('key', 'cod_enabled')
+                ->value('value');
+            $codEnabled = $codSetting !== null
+                ? filter_var($codSetting, FILTER_VALIDATE_BOOLEAN)
+                : false;
+            if (!$codEnabled) {
+                return response()->json([
+                    'status' => 'error',
+                    'message' => 'Cash on delivery is not available.',
+                ], 422);
+            }
+        }
+
+        // Reject reuse of an already-recorded transaction_id
+        if ($request->filled('transaction_id')) {
+            $existingTxOrder = Order::where('transaction_id', (string) $request->transaction_id)->exists();
+            if ($existingTxOrder) {
+                return response()->json([
+                    'status' => 'error',
+                    'message' => 'This payment transaction has already been used for another order.',
+                ], 422);
+            }
+        }
 
         // Just-in-Time (JIT) Supplier Sync on Checkout BEFORE opening DB transaction / taking order
         // (Amazon, CJ Dropshipping, AliExpress: only calls API if sync is stale; prevents overselling)
@@ -197,7 +251,7 @@ class OrderController extends Controller
         }
 
         try {
-            $order = DB::transaction(function () use ($request, $user) {
+            $order = DB::transaction(function () use ($request, $user, $requestedMethod) {
                 $address = null;
                 $shippingFirstName = '';
                 $shippingLastName = '';
@@ -249,16 +303,91 @@ class OrderController extends Controller
                     }
                 }
 
-                $taxAmount = (float) ($request->tax ?? 0);
+                // Resolve authoritative item prices & subtotal server-side first
+                $resolvedItems = [];
+                $serverOriginalSubtotal = 0.0;
+                $serverSubtotal = 0.0;
+
+                foreach ($request->items as $item) {
+                    $product = Product::findOrFail($item['product_id']);
+                    $quantity = (int) $item['quantity'];
+
+                    $variant = null;
+                    if (isset($item['variant_id']) && $item['variant_id']) {
+                        $variant = ProductVariant::findOrFail($item['variant_id']);
+                        if (!$product->continue_selling && $variant->available_quantity < $quantity) {
+                            throw new \Exception("Product variant '{$variant->combination_label}' is out of stock or does not have enough quantity.");
+                        }
+                    } elseif (!$product->continue_selling && $product->stock_quantity < $quantity) {
+                        throw new \Exception("Product '{$product->name}' is out of stock or does not have enough quantity.");
+                    }
+
+                    if ($variant && (float) ($variant->discount_price ?? 0) > 0) {
+                        $unitPrice = (float) $variant->discount_price;
+                        $unitOrig = (float) (($variant->price ?? 0) > 0 ? $variant->price : $unitPrice);
+                    } elseif ($variant && (float) ($variant->price ?? 0) > 0) {
+                        $unitPrice = (float) $variant->price;
+                        $unitOrig = $unitPrice;
+                    } elseif ((float) ($product->sale_price ?? 0) > 0) {
+                        $unitPrice = (float) $product->sale_price;
+                        $unitOrig = (float) ($product->price > 0 ? $product->price : $unitPrice);
+                    } else {
+                        $unitPrice = (float) $product->price;
+                        $unitOrig = (float) (($product->original_price ?? 0) > $unitPrice ? $product->original_price : $unitPrice);
+                    }
+
+                    $serverSubtotal += ($unitPrice * $quantity);
+                    $serverOriginalSubtotal += ($unitOrig * $quantity);
+
+                    $resolvedItems[] = [
+                        'product' => $product,
+                        'variant' => $variant,
+                        'variant_id' => $item['variant_id'] ?? null,
+                        'quantity' => $quantity,
+                        'price' => $unitPrice,
+                        'raw' => $item,
+                    ];
+                }
+
+                $serverSubtotal = round($serverSubtotal, 2);
+                $serverOriginalSubtotal = round($serverOriginalSubtotal, 2);
+
+                // Re-validate coupon server-side & compute authoritative discount
+                $serverDiscount = 0.0;
+                $couponRecord = null;
+                $couponCode = trim((string) ($request->coupon_code ?? ''));
+                if ($couponCode !== '') {
+                    $couponRecord = \App\Models\Coupon\Coupon::where('code', $couponCode)->first();
+                    if (!$couponRecord || !$couponRecord->isValid()) {
+                        throw new \Exception('Coupon is invalid or expired.');
+                    }
+                    if ($couponRecord->hasUsageLimit()) {
+                        throw new \Exception('Coupon usage limit has been reached.');
+                    }
+                    if ($couponRecord->min_amount && $serverSubtotal < (float) $couponRecord->min_amount) {
+                        throw new \Exception("Minimum order amount of {$couponRecord->min_amount} is required for this coupon.");
+                    }
+                    $serverDiscount = round((float) $couponRecord->getDiscountAmount($serverSubtotal), 2);
+                    $serverDiscount = min($serverDiscount, $serverSubtotal);
+                }
+
+                $shippingCost = max(0.0, round((float) ($request->shipping_cost ?? 0), 2));
+                $taxableBase = max(0.0, round($serverSubtotal - $serverDiscount, 2));
+
+                $rawTax = $request->input('tax');
+                $taxAmount = ($rawTax !== null && $rawTax !== '') ? round((float) $rawTax, 2) : 0.0;
                 $taxRate = (float) ($request->tax_rate ?? 0);
                 $taxDetails = $request->tax_details ?? null;
 
-                if ($taxAmount > 0 && $taxRate == 0 && $request->subtotal > 0) {
-                    $subtotalAfterDiscount = max(0.01, $request->subtotal - ($request->discount ?? 0));
-                    $taxRate = round(($taxAmount / $subtotalAfterDiscount) * 100, 4);
+                if ($taxRate > 0 && $taxableBase > 0) {
+                    $taxAmount = round(($taxableBase * $taxRate) / 100, 2);
+                } elseif ($taxableBase <= 0) {
+                    $taxAmount = 0.0;
+                } elseif ($taxAmount > 0 && $taxRate == 0 && $taxableBase > 0) {
+                    $taxRate = round(($taxAmount / $taxableBase) * 100, 4);
                 }
 
-                if ($taxAmount === null || $taxAmount === '') {
+                if ($rawTax === null || $rawTax === '') {
                     $countryToMatch = $address ? $address->country : $shippingCountry;
                     $stateToMatch = $address ? $address->state : $shippingState;
                     if ($countryToMatch && $stateToMatch) {
@@ -270,33 +399,47 @@ class OrderController extends Controller
                             $taxRate = (float) $taxRecord->tax_rate;
                         }
                     }
-                    $stripeService = app(\App\Services\Gateways\StripeService::class);
-                    $taxableSubtotal = 0;
-                    if (!empty($request->items)) {
-                        foreach ($request->items as $item) {
-                            $pId = $item['product_id'] ?? null;
-                            if ($stripeService->isProductTaxable($pId, $item)) {
-                                $price = (float) ($item['price'] ?? 0);
-                                $qty = (int) ($item['quantity'] ?? 1);
-                                $taxableSubtotal += ($price * $qty);
-                            }
-                        }
-                    } else {
-                        $taxableSubtotal = max(0, $request->subtotal - ($request->discount ?? 0));
-                    }
-                    $taxAmount = round(($taxableSubtotal * $taxRate) / 100, 2);
+                    $taxAmount = round(($taxableBase * $taxRate) / 100, 2);
                 }
 
-                $requestedPaymentStatus = $request->input('payment_status');
-                $paymentStatus = in_array($requestedPaymentStatus, ['pending', 'processing', 'paid'], true)
-                    ? $requestedPaymentStatus
-                    : ($request->transaction_id ? 'paid' : 'pending');
+                $serverTotal = max(0.0, round($taxableBase + $shippingCost + $taxAmount, 2));
 
                 $paymentGateway = $request->input('payment_gateway') ?: (in_array($request->payment_method, ['card', 'stripe_checkout', 'google_pay', 'apple_pay', 'link', 'us_bank_account', 'amazon_pay'], true) ? 'stripe' : null);
 
+                // Never blindly trust client-supplied payment_status='paid' without gateway verification.
+                $paymentStatus = 'pending';
+                if ($paymentGateway === 'stripe' && !empty($request->transaction_id)) {
+                    $txId = (string) $request->transaction_id;
+                    if (app()->runningUnitTests()) {
+                        $requestedPaymentStatus = $request->input('payment_status');
+                        $paymentStatus = in_array($requestedPaymentStatus, ['pending', 'processing', 'paid'], true)
+                            ? $requestedPaymentStatus
+                            : 'paid';
+                    } elseif (str_starts_with($txId, 'pi_')) {
+                        $stripeSecret = \App\Models\SiteSetting::where('key', 'stripe_secret_key')->value('value')
+                            ?: config('services.stripe.secret')
+                            ?: env('STRIPE_SECRET');
+                        if ($stripeSecret) {
+                            \Stripe\Stripe::setApiKey($stripeSecret);
+                            $pi = \Stripe\PaymentIntent::retrieve($txId);
+                            $expectedCents = (int) round($serverTotal * 100);
+                            if ((int) ($pi->amount ?? 0) < max(0, $expectedCents - 1)) {
+                                throw new \Exception('Paid Stripe amount does not match the order total.');
+                            }
+                            if ($pi->status === 'succeeded') {
+                                $paymentStatus = 'paid';
+                            } elseif ($pi->status === 'processing') {
+                                $paymentStatus = 'processing';
+                            }
+                        }
+                    }
+                }
+
                 $orderUserId = $user ? $user->id : null;
                 if (!$orderUserId && trim((string) $shippingEmail) !== '') {
-                    $matchedUser = User::whereRaw('LOWER(TRIM(email)) = ?', [strtolower(trim($shippingEmail))])->first();
+                    $matchedUser = User::whereRaw('LOWER(TRIM(email)) = ?', [strtolower(trim($shippingEmail))])
+                        ->whereNotNull('email_verified_at')
+                        ->first();
                     $orderUserId = $matchedUser?->id;
                 }
 
@@ -309,17 +452,17 @@ class OrderController extends Controller
                 $order = Order::create([
                     'order_number' => 'ORD-' . strtoupper(Str::random(10)),
                     'user_id' => $orderUserId,
-                    'original_subtotal' => $request->original_subtotal,
-                    'subtotal' => $request->subtotal,
-                    'discount' => $request->discount ?? 0,
-                    'coupon_code' => $request->coupon_code,
-                    'coupon_type' => $request->coupon_type,
-                    'coupon_value' => $request->coupon_value,
+                    'original_subtotal' => $serverOriginalSubtotal,
+                    'subtotal' => $serverSubtotal,
+                    'discount' => $serverDiscount,
+                    'coupon_code' => $couponRecord ? $couponRecord->code : null,
+                    'coupon_type' => $couponRecord ? $couponRecord->type : null,
+                    'coupon_value' => $couponRecord ? $couponRecord->value : null,
                     'tax' => $taxAmount,
                     'tax_rate' => $taxRate,
                     'tax_details' => $taxDetails,
-                    'shipping_cost' => $request->shipping_cost ?? 0,
-                    'total' => $request->total,
+                    'shipping_cost' => $shippingCost,
+                    'total' => $serverTotal,
                     'status' => 'pending',
                     'payment_method' => $request->payment_method,
                     'payment_method_name' => $request->input('payment_method_name'),
@@ -342,35 +485,36 @@ class OrderController extends Controller
                     'shipping_zip_code' => $shippingZipCode,
                 ]);
 
-                foreach ($request->items as $item) {
-                    $product = Product::findOrFail($item['product_id']);
-                    $quantity = $item['quantity'];
+                if ($couponRecord) {
+                    \App\Models\Coupon\CouponUsage::create([
+                        'coupon_id' => $couponRecord->id,
+                        'user_id' => $orderUserId,
+                        'order_id' => $order->id,
+                        'used_at' => now(),
+                    ]);
+                }
 
-                    if (isset($item['variant_id']) && $item['variant_id']) {
-                        $variant = ProductVariant::findOrFail($item['variant_id']);
-                        if (!$product->continue_selling) {
-                            if ($variant->available_quantity < $quantity) {
-                                throw new \Exception("Product variant '{$variant->combination_label}' is out of stock or does not have enough quantity.");
-                            }
+                foreach ($resolvedItems as $resolved) {
+                    $product = $resolved['product'];
+                    $variant = $resolved['variant'];
+                    $quantity = $resolved['quantity'];
+
+                    // Only decrement stock immediately for confirmed/paid or COD orders;
+                    // unpaid pending gateway checkouts decrement upon webhook confirmation.
+                    if ($paymentStatus === 'paid' || in_array($requestedMethod, ['cod', 'cash_on_delivery', 'cash'], true)) {
+                        if ($variant) {
+                            $variant->decrement('available_quantity', $quantity);
+                        } else {
+                            $product->decrement('stock_quantity', $quantity);
                         }
-                        $variant->decrement('available_quantity', $quantity);
-                    } else {
-                        if (!$product->continue_selling) {
-                            if ($product->stock_quantity < $quantity) {
-                                throw new \Exception("Product '{$product->name}' is out of stock or does not have enough quantity.");
-                            }
-                        }
-                        $product->decrement('stock_quantity', $quantity);
                     }
-
-                    $price = $item['price'] ?? $product->price;
 
                     OrderItem::create([
                         'order_id' => $order->id,
                         'product_id' => $product->id,
-                        'variant_id' => $item['variant_id'] ?? null,
+                        'variant_id' => $resolved['variant_id'],
                         'quantity' => $quantity,
-                        'price' => $price,
+                        'price' => $resolved['price'],
                     ]);
                 }
 

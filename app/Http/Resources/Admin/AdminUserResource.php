@@ -24,8 +24,12 @@ class AdminUserResource extends JsonResource
             'phone' => $this->phone,
             'addresses' => $this->addresses,
             'orders_count' => $this->orders_count ?? $this->orders()->count(),
-            'total_spent' => $this->total_spent,
-            'last_order_at' => $this->last_order_at,
+            'total_spent' => array_key_exists('total_spent_sum', $this->resource->getAttributes())
+                ? (float) ($this->total_spent_sum ?? 0)
+                : $this->total_spent,
+            'last_order_at' => array_key_exists('last_order_at_max', $this->resource->getAttributes())
+                ? $this->last_order_at_max
+                : $this->last_order_at,
         ];
     }
 }

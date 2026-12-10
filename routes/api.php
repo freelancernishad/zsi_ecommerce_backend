@@ -5,11 +5,6 @@ use App\Http\Controllers\User\AddressManagement\AddressController;
 use App\Http\Controllers\User\Management\UserPaymentMethodController;
 use App\Http\Controllers\User\UserManagement\UserController;
 
-Route::get('/test-cors', function() {
-    return response()->json(['message' => 'CORS Test Successful', 'origin' => request()->header('Origin')])
-        ->header('X-Debug-Source', 'Manual-Test-Route');
-});
-
 // Load SystemSettingsRoutes
 if (file_exists($SystemSettingsRoutes = __DIR__.'/Common/SystemSettingsRoutes.php')) {
     require $SystemSettingsRoutes;
@@ -261,20 +256,23 @@ if (file_exists($AmazonSyncRoutes = __DIR__.'/Admins/Settings/AmazonSyncRoutes.p
         Route::delete('/payment-methods/{id}', [UserPaymentMethodController::class, 'destroy']);
     });
 
-// Ecommerce Dashboard Stats API
-Route::get('/admin/dashboard/stats', [\App\Http\Controllers\Admin\AdminEcommerceDashboardController::class, 'index']);
-Route::get('/admin/dashboard/overview', [\App\Http\Controllers\Admin\AdminEcommerceDashboardController::class, 'index']);
-Route::get('/admin/dashboard/category-analytics', [\App\Http\Controllers\Admin\AdminEcommerceDashboardController::class, 'categoryAnalytics']);
-Route::get('/admin/dashboard/full-best-selling', [\App\Http\Controllers\Admin\AdminEcommerceDashboardController::class, 'bestSellingProductsFull']);
-Route::get('/admin/dashboard/full-top-rated', [\App\Http\Controllers\Admin\AdminEcommerceDashboardController::class, 'bestRatedProductsFull']);
+// Admin Dashboard & Quick Payments API (Authenticated Admin only)
+Route::middleware([\App\Http\Middleware\AttachJwtFromCookie::class, \App\Http\Middleware\AuthenticateAdmin::class])->group(function () {
+    Route::get('/admin/dashboard/stats', [\App\Http\Controllers\Admin\AdminEcommerceDashboardController::class, 'index']);
+    Route::get('/admin/dashboard/overview', [\App\Http\Controllers\Admin\AdminEcommerceDashboardController::class, 'index']);
+    Route::get('/admin/dashboard/category-analytics', [\App\Http\Controllers\Admin\AdminEcommerceDashboardController::class, 'categoryAnalytics']);
+    Route::get('/admin/dashboard/full-best-selling', [\App\Http\Controllers\Admin\AdminEcommerceDashboardController::class, 'bestSellingProductsFull']);
+    Route::get('/admin/dashboard/full-top-rated', [\App\Http\Controllers\Admin\AdminEcommerceDashboardController::class, 'bestRatedProductsFull']);
 
-// Quick Payments API (Public, Verification, Webhook, Invoice & Admin)
-Route::post('/quick-payments', [\App\Http\Controllers\QuickPaymentController::class, 'store']);
+    Route::get('/admin/quick-payments', [\App\Http\Controllers\QuickPaymentController::class, 'adminIndex']);
+    Route::get('/admin/quick-payments/export', [\App\Http\Controllers\QuickPaymentController::class, 'exportCsv']);
+    Route::delete('/admin/quick-payments/{id}', [\App\Http\Controllers\QuickPaymentController::class, 'destroy']);
+});
+
+// Quick Payments API (Public, Verification, Webhook & Invoice)
+Route::post('/quick-payments', [\App\Http\Controllers\QuickPaymentController::class, 'store'])->middleware('throttle:15,1');
 Route::get('/quick-payments/verify-session', [\App\Http\Controllers\QuickPaymentController::class, 'verifySession']);
 Route::post('/quick-payments/webhook', [\App\Http\Controllers\QuickPaymentController::class, 'webhook']);
 Route::get('/quick-payments/invoice/{id}', [\App\Http\Controllers\QuickPaymentController::class, 'showInvoice']);
 Route::get('/quick-payments/invoice/{id}/pdf', [\App\Http\Controllers\QuickPaymentController::class, 'downloadPdf']);
-Route::get('/admin/quick-payments', [\App\Http\Controllers\QuickPaymentController::class, 'adminIndex']);
-Route::get('/admin/quick-payments/export', [\App\Http\Controllers\QuickPaymentController::class, 'exportCsv']);
-Route::delete('/admin/quick-payments/{id}', [\App\Http\Controllers\QuickPaymentController::class, 'destroy']);
 

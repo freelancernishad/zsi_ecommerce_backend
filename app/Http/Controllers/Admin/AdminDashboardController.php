@@ -121,13 +121,9 @@ class AdminDashboardController extends Controller
             $diagnostics['opcache'] = $op ?: "OPcache not enabled";
         }
 
-        // 17. Composer Packages
-        $composer = @shell_exec("composer show 2>&1");
-        $diagnostics['composer'] = $composer ?: "composer not available / permitted";
-
-        // 18. Active Processes
-        $ps = @shell_exec("ps aux 2>&1");
-        $diagnostics['processes'] = $ps ?: (strtoupper(substr(PHP_OS, 0, 3)) === 'WIN' ? "Use tasklist on Windows" : "ps aux not permitted");
+        // 17. Runtime Info (without shell_exec)
+        $diagnostics['composer'] = 'Laravel ' . app()->version() . ' / PHP ' . PHP_VERSION;
+        $diagnostics['processes'] = 'Shell execution disabled for security';
 
         // 19. Request Headers & Safe ENV
         $diagnostics['headers'] = getallheaders();

@@ -174,6 +174,15 @@ class AdminSiteSettingController extends Controller
             ], 422);
         }
 
+        // Reject polyglot/executable text payloads disguised as font files
+        $headerSample = strtolower((string) @file_get_contents($file->getRealPath(), false, null, 0, 512));
+        if (str_contains($headerSample, '<?php') || str_contains($headerSample, '<script') || str_contains($headerSample, '<html')) {
+            return response()->json([
+                'success' => false,
+                'message' => 'Invalid or unsafe font file content.',
+            ], 422);
+        }
+
         $originalBase = pathinfo($file->getClientOriginalName(), PATHINFO_FILENAME);
         $slug = Str::slug($originalBase) ?: 'custom-font';
         $filename = $slug . '-' . time() . '.' . $ext;

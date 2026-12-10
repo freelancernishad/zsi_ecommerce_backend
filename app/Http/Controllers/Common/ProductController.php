@@ -55,12 +55,14 @@ class ProductController extends Controller
         }
 
         if ($request->has('brand') && !empty($request->brand)) {
-             $brands = array_filter(explode(',', $request->brand));
-             if (is_numeric($brands[0])) {
-                 $query->whereIn('brand_id', $brands);
-             } else {
-                 $brandIds = \App\Models\Brand::whereIn('slug', $brands)->pluck('id');
-                 $query->whereIn('brand_id', $brandIds);
+             $brands = array_values(array_filter(explode(',', $request->brand)));
+             if (!empty($brands)) {
+                 if (is_numeric($brands[0])) {
+                     $query->whereIn('brand_id', $brands);
+                 } else {
+                     $brandIds = \App\Models\Brand::whereIn('slug', $brands)->pluck('id');
+                     $query->whereIn('brand_id', $brandIds);
+                 }
              }
         } elseif ($request->has('brand_id')) {
             $brandIds = array_filter(explode(',', $request->brand_id));
@@ -182,17 +184,22 @@ class ProductController extends Controller
                 ->toArray();
 
             $rawOrder = [];
-            
+            $rawBindings = [];
+
             if (!empty($topCategories)) {
-                $categoryOrder = implode(',', $topCategories);
-                $rawOrder[] = "(CASE WHEN category_id IN ({$categoryOrder}) THEN 30 ELSE 0 END)";
+                $topCategoryIds = array_values(array_map('intval', $topCategories));
+                $placeholders = implode(',', array_fill(0, count($topCategoryIds), '?'));
+                $rawOrder[] = "(CASE WHEN category_id IN ({$placeholders}) THEN 30 ELSE 0 END)";
+                foreach ($topCategoryIds as $catId) {
+                    $rawBindings[] = $catId;
+                }
             }
 
             if (!empty($recentKeywords)) {
                 $keywordCase = "";
                 foreach ($recentKeywords as $keyword) {
-                    $escaped = str_replace("'", "''", $keyword);
-                    $keywordCase .= "WHEN name LIKE '%{$escaped}%' THEN 50 ";
+                    $keywordCase .= "WHEN name LIKE ? THEN 50 ";
+                    $rawBindings[] = '%' . (string) $keyword . '%';
                 }
                 $rawOrder[] = "(CASE {$keywordCase} ELSE 0 END)";
             }
@@ -200,9 +207,8 @@ class ProductController extends Controller
             if (!empty($recentTags)) {
                 $tagCases = [];
                 foreach ($recentTags as $tag) {
-                    $escapedTag = str_replace("'", "''", $tag);
-                    // Using JSON_CONTAINS for clean tag matching
-                    $tagCases[] = "(CASE WHEN JSON_CONTAINS(LOWER(tags), '\"" . strtolower($escapedTag) . "\"') THEN 10 ELSE 0 END)";
+                    $tagCases[] = "(CASE WHEN JSON_CONTAINS(LOWER(tags), ?) THEN 10 ELSE 0 END)";
+                    $rawBindings[] = json_encode(strtolower((string) $tag));
                 }
                 $rawOrder[] = "(" . implode(' + ', $tagCases) . ")";
             }
@@ -231,37 +237,49 @@ class ProductController extends Controller
                 $query->orderByRaw('CASE 
                     WHEN original_price > price THEN (original_price - price) / original_price 
                     WHEN price > sale_price AND sale_price > 0 THEN (price - sale_price) / price 
-                    ELSE 0 END DESC');
+                    ELSE 0 END DESC')
+                    ->orderBy('id', 'desc');
                 break;
-            case 'newest':         $query->orderBy('created_at', 'desc'); break;
-            case 'oldest':         $query->orderBy('created_at', 'asc'); break;
-            case 'price_asc':      $query->orderBy('price', 'asc'); break;
-            case 'price_desc':     $query->orderBy('price', 'desc'); break;
-            case 'rating_desc':    $query->orderBy('rating', 'desc'); break;
-            case 'best_selling':   $query->withCount('orderItems')->orderBy('order_items_count', 'desc'); break;
+            case 'newest':         $query->orderBy('created_at', 'desc')->orderBy('id', 'desc'); break;
+            case 'oldest':         $query->orderBy('created_at', 'asc')->orderBy('id', 'desc'); break;
+            case 'price_asc':      $query->orderBy('price', 'asc')->orderBy('id', 'desc'); break;
+            case 'price_desc':     $query->orderBy('price', 'desc')->orderBy('id', 'desc'); break;
+            case 'rating_desc':    $query->orderBy('rating', 'desc')->orderBy('id', 'desc'); break;
+            case 'best_selling':   $query->withCount('orderItems')->orderBy('order_items_count', 'desc')->orderBy('id', 'desc'); break;
             case 'recommended':
             default:
-                // Dynamic Amazon/AliExpress-style ranking when no explicit sort is chosen:
-                // Combines stock priority, rating/reviews, recency, and exploration randomness
-                // so every page reload surfaces a fresh mix of relevant products.
+                // Deterministic ranking (no RAND()) so page-by-page browsing never skips or duplicates products.
                 $dynamicScoreExpr = "(
                     (CASE WHEN stock_quantity > 0 OR continue_selling = 1 THEN 20 ELSE -30 END)
                     + (COALESCE(rating, 0) * 4)
                     + (LEAST(COALESCE(review_count, 0), 50) * 0.5)
                     + (CASE WHEN created_at >= DATE_SUB(NOW(), INTERVAL 14 DAY) THEN 12 ELSE 0 END)
-                    + (RAND() * 45)
                 )";
                 if ($personalized && !empty($rawOrder)) {
                     $personalExpr = "(" . implode(' + ', $rawOrder) . ")";
-                    $query->orderByRaw("({$personalExpr} + {$dynamicScoreExpr}) DESC");
+                    $query->orderByRaw("({$personalExpr} + {$dynamicScoreExpr}) DESC", $rawBindings)->orderBy('id', 'desc');
                 } else {
-                    $query->orderByRaw("{$dynamicScoreExpr} DESC");
+                    $query->orderByRaw("{$dynamicScoreExpr} DESC")->orderBy('id', 'desc');
                 }
                 break; 
         }
 
         $limit   = max(1, min(100, (int) $request->get('limit', 24)));
         $products = $query->paginate($limit);
+
+        $hiddenFields = [
+            'cost_per_item',
+            'sync_markup_type',
+            'sync_markup_value',
+            'amazon_url',
+            'amazon_asin',
+            'aliexpress_url',
+            'aliexpress_product_id',
+            'cj_product_id',
+            'walmart_item_id',
+            'walmart_url',
+        ];
+        $products->getCollection()->each->makeHidden($hiddenFields);
 
         return response()->json([
             'status' => 'success',
@@ -302,6 +320,19 @@ class ProductController extends Controller
         } else {
             $product = $query->where('slug', $idOrSlug)->firstOrFail();
         }
+
+        $product->makeHidden([
+            'cost_per_item',
+            'sync_markup_type',
+            'sync_markup_value',
+            'amazon_url',
+            'amazon_asin',
+            'aliexpress_url',
+            'aliexpress_product_id',
+            'cj_product_id',
+            'walmart_item_id',
+            'walmart_url',
+        ]);
 
         return response()->json([
             'status' => 'success',

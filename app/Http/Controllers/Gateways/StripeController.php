@@ -28,10 +28,6 @@ class StripeController extends Controller
      */
     public function checkout(Request $request)
     {
-        if ($request->filled('secret_key')) {
-            \Stripe\Stripe::setApiKey(trim($request->input('secret_key')));
-        }
-
         $user = auth('api')->user() ?? Auth::user();
         $items = $request->input('items', []); // Format: [['price_data' => [...], 'quantity' => 1]]
         $shippingCost = (float) $request->input('shipping_cost', 0);
@@ -196,10 +192,18 @@ class StripeController extends Controller
 
     public function updatePaymentIntent(Request $request)
     {
-        $id = $request->input('payment_intent_id');
-        $data = $request->input('data', []);
+        $user = $this->resolveAuthenticatedUser();
+        $id = (string) $request->input('payment_intent_id');
+        $data = (array) $request->input('data', []);
+        unset($data['amount'], $data['currency'], $data['customer']);
 
         try {
+            if ($user && $user->stripe_id && str_starts_with($id, 'pi_')) {
+                $pi = \Stripe\PaymentIntent::retrieve($id);
+                if (!empty($pi->customer) && $pi->customer !== $user->stripe_id) {
+                    return response()->json(['error' => 'Not allowed'], 403);
+                }
+            }
             if (!empty($data)) {
                 $this->stripeService->updatePaymentIntent($id, $data);
             }
@@ -315,6 +319,18 @@ class StripeController extends Controller
     public function deleteCard($id)
     {
         $user = $this->resolveAuthenticatedUser();
+        if (!$user) {
+            return response()->json(['error' => 'Unauthorized'], 401);
+        }
+
+        $ownsLocally = UserPaymentMethod::where('stripe_payment_method_id', $id)
+            ->where('user_id', $user->id)
+            ->exists();
+
+        if (!$ownsLocally) {
+            return response()->json(['error' => 'Not allowed'], 403);
+        }
+
         try {
             // Delete from Stripe (ignore exception if card doesn't exist on current account)
             try {
@@ -323,9 +339,9 @@ class StripeController extends Controller
                 // Ignore
             }
 
-            // Always delete from Local Database
+            // Delete from Local Database
             UserPaymentMethod::where('stripe_payment_method_id', $id)
-                ->where('user_id', $user?->id ?? Auth::id())
+                ->where('user_id', $user->id)
                 ->delete();
 
             return response()->json(['message' => 'Card deleted successfully']);

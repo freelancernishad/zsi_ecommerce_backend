@@ -35,27 +35,24 @@ class VerificationController extends Controller
 
         // Check if the email is already verified
         if ($user->hasVerifiedEmail()) {
-            // Generate a new token for the user
-            $token = JWTAuth::fromUser($user);
+            $user->email_verification_hash = null;
+            $user->save();
 
             return response()->json([
-                'message' => 'Email already verified.',
-                'user' => [
-                    'email' => $user->email,
-                    'name' => $user->name,
-                    'username' => $user->username,
-                    'step' => $user->step,
-                    'email_verified' => true, // Email was already verified
-                ],
-                'token' => $token // Return the new token
-            ], 200);
+                'message' => 'Email already verified. Please log in.',
+            ], 400);
         }
 
-        // If not verified, verify the user's email
+        // If not verified, verify the user's email and invalidate one-time hash
         $user->markEmailAsVerified();
+        $user->email_verification_hash = null;
+        $user->save();
 
         // Generate a new token for the user after verification
-        $token = JWTAuth::fromUser($user);
+        $token = JWTAuth::customClaims([
+            'guard' => 'user',
+            'tenant_db' => \App\Services\TenantDatabaseManager::currentDatabase(),
+        ])->fromUser($user);
 
         return response()->json([
             'message' => 'Email verified successfully.',
@@ -64,9 +61,9 @@ class VerificationController extends Controller
                 'name' => $user->name,
                 'username' => $user->username,
                 'step' => $user->step,
-                'email_verified' => true, // Email was already verified
+                'email_verified' => true,
             ],
-            'token' => $token // Return the new token
+            'token' => $token
         ], 200);
     }
 
