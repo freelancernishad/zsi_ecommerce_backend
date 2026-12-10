@@ -16,7 +16,7 @@ class WishlistController extends Controller
     public function index()
     {
         $wishlist = Wishlist::where('user_id', Auth::id())
-            ->with(['product.images'])
+            ->with(['product.images', 'product.category.parent.parent.parent'])
             ->latest()
             ->get();
 

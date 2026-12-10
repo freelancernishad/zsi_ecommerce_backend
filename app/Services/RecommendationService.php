@@ -36,7 +36,7 @@ class RecommendationService
         // 4. Candidate Retrieval
         $priorityIds = array_unique(array_merge(array_keys($coBuyScores), array_keys($coViewScores)));
 
-        $candidatesQuery = Product::with(['images', 'variants', 'category', 'brand'])
+        $candidatesQuery = Product::with(['images', 'variants', 'category.parent.parent.parent', 'brand'])
             ->where('status', 'published')
             ->whereNotIn('id', $excludeIds);
 
@@ -62,7 +62,7 @@ class RecommendationService
         // Backfill with trending/published products if the category pool is small
         if ($candidates->count() < $limit) {
             $existingIds = array_merge($excludeIds, $candidates->pluck('id')->all());
-            $backfill = Product::with(['images', 'variants', 'category', 'brand'])
+            $backfill = Product::with(['images', 'variants', 'category.parent.parent.parent', 'brand'])
                 ->where('status', 'published')
                 ->whereNotIn('id', $existingIds)
                 ->orderByDesc('review_count')
@@ -75,7 +75,7 @@ class RecommendationService
 
         // If excludeIds filtered out everything, fall back without excludeIds (except current product)
         if ($candidates->isEmpty() && count($excludeIds) > 1) {
-            $candidates = Product::with(['images', 'variants', 'category', 'brand'])
+            $candidates = Product::with(['images', 'variants', 'category.parent.parent.parent', 'brand'])
                 ->where('status', 'published')
                 ->where('id', '!=', $product->id)
                 ->limit($poolLimit)
@@ -171,7 +171,7 @@ class RecommendationService
         $userProfile = $this->buildUserProfile($userId, $sessionId, $recentIds);
         $trendingViews = $this->getTrendingViewCounts();
 
-        $candidates = Product::with(['images', 'variants', 'category', 'brand'])
+        $candidates = Product::with(['images', 'variants', 'category.parent.parent.parent', 'brand'])
             ->where('status', 'published')
             ->when(!empty($excludeIds), fn ($q) => $q->whereNotIn('id', $excludeIds))
             ->where(function ($q) use ($userProfile, $trendingViews) {
@@ -200,7 +200,7 @@ class RecommendationService
         // Backfill with newest/highest-rated products if pool is small
         if ($candidates->count() < $limit) {
             $existingIds = array_merge($excludeIds, $candidates->pluck('id')->all());
-            $backfill = Product::with(['images', 'variants', 'category', 'brand'])
+            $backfill = Product::with(['images', 'variants', 'category.parent.parent.parent', 'brand'])
                 ->where('status', 'published')
                 ->when(!empty($existingIds), fn ($q) => $q->whereNotIn('id', $existingIds))
                 ->orderByDesc('created_at')
@@ -212,7 +212,7 @@ class RecommendationService
 
         // Fallback if excludeIds removed everything
         if ($candidates->isEmpty() && !empty($excludeIds)) {
-            $candidates = Product::with(['images', 'variants', 'category', 'brand'])
+            $candidates = Product::with(['images', 'variants', 'category.parent.parent.parent', 'brand'])
                 ->where('status', 'published')
                 ->orderByDesc('created_at')
                 ->limit($poolLimit)

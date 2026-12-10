@@ -37,7 +37,13 @@ class ProductController extends Controller
     {
         $perPage = $request->get('per_page', 8);
 
-        $query = $this->buildFilteredProductsQuery($request, ['category:id,name', 'images']);
+        $query = $this->buildFilteredProductsQuery($request, [
+            'category:id,name,slug,parent_id',
+            'category.parent:id,name,slug,parent_id',
+            'category.parent.parent:id,name,slug,parent_id',
+            'category.parent.parent.parent:id,name,slug,parent_id',
+            'images',
+        ]);
 
         $products = $query->paginate($perPage);
 
@@ -452,7 +458,13 @@ class ProductController extends Controller
 
     protected function buildFilteredProductsQuery(
         Request $request,
-        array $relations = ['category:id,name', 'images'],
+        array $relations = [
+            'category:id,name,slug,parent_id',
+            'category.parent:id,name,slug,parent_id',
+            'category.parent.parent:id,name,slug,parent_id',
+            'category.parent.parent.parent:id,name,slug,parent_id',
+            'images',
+        ],
         bool $includeSalesAggregates = true
     ): Builder {
         $status    = $request->get('status');
@@ -704,7 +716,7 @@ class ProductController extends Controller
 
     public function show($id)
     {
-        $product = Product::with(['category', 'categories', 'images', 'variants', 'reviews.user'])->findOrFail($id);
+        $product = Product::with(['category.parent.parent.parent', 'categories', 'images', 'variants', 'reviews.user'])->findOrFail($id);
         return response()->json(['status' => 'success', 'data' => $product]);
     }
 

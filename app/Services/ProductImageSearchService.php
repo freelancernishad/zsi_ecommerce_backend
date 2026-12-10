@@ -131,7 +131,7 @@ class ProductImageSearchService
             ];
         }
 
-        $relations = ['images', 'category'];
+        $relations = ['images', 'category.parent.parent.parent'];
         if (method_exists(Product::class, 'brand')) {
             $relations[] = 'brand';
         }
@@ -212,11 +212,7 @@ class ProductImageSearchService
                     'image_path' => $img->image_path,
                     'is_primary' => (bool) $img->is_primary,
                 ])->values()->all(),
-                'category' => $product->category ? [
-                    'id' => $product->category->id,
-                    'name' => $product->category->name,
-                    'slug' => $product->category->slug,
-                ] : null,
+                'category' => $this->formatCategoryTree($product->category),
                 'match_score' => $combined,
                 'visual_score' => $visualScore,
                 'text_score' => $textScore,
@@ -298,11 +294,7 @@ class ProductImageSearchService
                 'image_path' => $img->image_path,
                 'is_primary' => (bool) $img->is_primary,
             ])->values()->all(),
-            'category' => $product->category ? [
-                'id' => $product->category->id,
-                'name' => $product->category->name,
-                'slug' => $product->category->slug,
-            ] : null,
+            'category' => $this->formatCategoryTree($product->category),
             'match_score' => $matchScore,
             'visual_score' => $visualScore,
             'text_score' => $textScore,
@@ -446,7 +438,7 @@ class ProductImageSearchService
         }
 
         // 2. Fetch published products from the same category & rank by keyword/brand relevance + stock + rating
-        $relations = ['images', 'category'];
+        $relations = ['images', 'category.parent.parent.parent'];
         if (method_exists(Product::class, 'brand')) {
             $relations[] = 'brand';
         }
@@ -1826,5 +1818,22 @@ class ProductImageSearchService
         }
         $envKey = env('OPENROUTER_API_KEY');
         return !empty($envKey) ? trim((string) $envKey) : null;
+    }
+
+    private function formatCategoryTree($category, int $depth = 0): ?array
+    {
+        if (!$category || $depth > 5) {
+            return null;
+        }
+
+        $parent = $category->relationLoaded('parent') ? $category->parent : null;
+
+        return [
+            'id' => $category->id,
+            'name' => $category->name,
+            'slug' => $category->slug,
+            'parent_id' => $category->parent_id,
+            'parent' => $this->formatCategoryTree($parent, $depth + 1),
+        ];
     }
 }

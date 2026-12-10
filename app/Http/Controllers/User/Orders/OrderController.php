@@ -61,7 +61,7 @@ class OrderController extends Controller
         });
 
         $orders = $query
-            ->with(['items.product.images', 'items.variant'])
+            ->with(['items.product.images', 'items.product.category.parent.parent.parent', 'items.variant'])
             ->latest()
             ->get();
 
@@ -76,7 +76,7 @@ class OrderController extends Controller
         }
 
         $user = auth('api')->user() ?? Auth::user();
-        $relations = ['items.product.images', 'items.variant', 'shippingAddress', 'statusHistories'];
+        $relations = ['items.product.images', 'items.product.category.parent.parent.parent', 'items.variant', 'shippingAddress', 'statusHistories'];
 
         // 1. Numeric ID lookup requires authentication and strict ownership
         if (ctype_digit($cleanId)) {

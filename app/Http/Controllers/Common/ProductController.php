@@ -13,7 +13,13 @@ class ProductController extends Controller
 {
     public function index(Request $request)
     {
-        $query = Product::with(['images:id,product_id,image_path', 'category:id,name,slug'])
+        $query = Product::with([
+            'images:id,product_id,image_path',
+            'category:id,name,slug,parent_id',
+            'category.parent:id,name,slug,parent_id',
+            'category.parent.parent:id,name,slug,parent_id',
+            'category.parent.parent.parent:id,name,slug,parent_id',
+        ])
             ->withCount('variants')
             ->where('status', 'published');
 
@@ -302,9 +308,15 @@ class ProductController extends Controller
 
     public function suggestions(Request $request)
     {
-        $query = Product::with(['images' => function($q) {
-            $q->select('id', 'product_id', 'image_path')->limit(1);
-        }])
+        $query = Product::with([
+            'images' => function($q) {
+                $q->select('id', 'product_id', 'image_path')->limit(1);
+            },
+            'category:id,name,slug,parent_id',
+            'category.parent:id,name,slug,parent_id',
+            'category.parent.parent:id,name,slug,parent_id',
+            'category.parent.parent.parent:id,name,slug,parent_id',
+        ])
         ->where('status', 'published')
         ->select('id', 'name', 'slug', 'price', 'original_price', 'category_id', 'rating');
 

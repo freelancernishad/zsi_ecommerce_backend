@@ -136,7 +136,7 @@ class CartController extends Controller
             ->delete();
 
         return Cart::where('user_id', $userId)
-            ->with(['product.images', 'product.category', 'variant'])
+            ->with(['product.images', 'product.category.parent.parent.parent', 'variant'])
             ->orderBy('id', 'asc')
             ->get()
             ->map(fn (Cart $item) => $this->formatCartItem($item))

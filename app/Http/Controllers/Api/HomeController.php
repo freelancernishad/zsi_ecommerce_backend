@@ -24,7 +24,7 @@ class HomeController extends Controller
         $isAnonymousPublic = !$userId && !$sessionId && !$request->headers->has('Authorization');
 
         if ($isAnonymousPublic) {
-            $cacheKey = 'home_public_v3_' . (TenantDatabaseManager::currentDatabase() ?: 'default');
+            $cacheKey = 'home_public_v4_' . (TenantDatabaseManager::currentDatabase() ?: 'default');
             $payload = Cache::store('file')->remember($cacheKey, 60, function () use ($recommender) {
                 return $this->buildHomePayload($recommender, null, null);
             });
@@ -120,10 +120,18 @@ class HomeController extends Controller
             'product_ids' => []
         ]);
         
+        $productWith = [
+            'images:id,product_id,image_path',
+            'category:id,name,slug,parent_id',
+            'category.parent:id,name,slug,parent_id',
+            'category.parent.parent:id,name,slug,parent_id',
+            'category.parent.parent.parent:id,name,slug,parent_id',
+        ];
+
         // Fetch actual products for Spring Fling if IDs are provided
         $springFlingProducts = [];
         if (!empty($springFlingConfig['product_ids'])) {
-            $springFlingProducts = Product::with(['images:id,product_id,image_path'])
+            $springFlingProducts = Product::with($productWith)
                 ->withCount('variants')
                 ->whereIn('id', $springFlingConfig['product_ids'])
                 ->get();
@@ -137,7 +145,7 @@ class HomeController extends Controller
 
         $viralPick = null;
         if (!empty($trendsConfig['viral_pick_id'])) {
-            $viralPick = Product::with(['images:id,product_id,image_path'])
+            $viralPick = Product::with($productWith)
                 ->withCount('variants')
                 ->find($trendsConfig['viral_pick_id']);
         }
@@ -164,7 +172,7 @@ class HomeController extends Controller
         $brandSectionProducts = [];
         if ($brands->isNotEmpty()) {
             $firstBrand = $brands->first();
-            $brandSectionProducts = Product::with(['images:id,product_id,image_path', 'category:id,name,slug'])
+            $brandSectionProducts = Product::with($productWith)
                 ->withCount('variants')
                 ->where('brand_id', $firstBrand->id)
                 ->where('status', 'published')
@@ -172,7 +180,7 @@ class HomeController extends Controller
                 ->get();
         } elseif (!empty($brandSectionConfig['product_ids'])) {
             // Fallback to manual selection if no featured brands exist (or as secondary fallback)
-            $brandSectionProducts = Product::with(['images:id,product_id,image_path', 'category:id,name,slug'])
+            $brandSectionProducts = Product::with($productWith)
                 ->withCount('variants')
                 ->whereIn('id', $brandSectionConfig['product_ids'])
                 ->where('status', 'published')
@@ -241,17 +249,25 @@ class HomeController extends Controller
                 ? ($product[$key] ?? $default)
                 : ($product->{$key} ?? $default);
 
-            $category = null;
+            $formatCategory = function($rawCat, int $depth = 0) use (&$formatCategory) {
+                if (!$rawCat || $depth > 5) return null;
+                $rawParent = is_array($rawCat)
+                    ? ($rawCat['parent'] ?? null)
+                    : ($rawCat->relationLoaded('parent') ? $rawCat->parent : null);
+
+                return [
+                    'id' => is_array($rawCat) ? ($rawCat['id'] ?? null) : ($rawCat->id ?? null),
+                    'name' => is_array($rawCat) ? ($rawCat['name'] ?? null) : ($rawCat->name ?? null),
+                    'slug' => is_array($rawCat) ? ($rawCat['slug'] ?? null) : ($rawCat->slug ?? null),
+                    'parent_id' => is_array($rawCat) ? ($rawCat['parent_id'] ?? null) : ($rawCat->parent_id ?? null),
+                    'parent' => $formatCategory($rawParent, $depth + 1),
+                ];
+            };
+
             $rawCategory = is_array($product)
                 ? ($product['category'] ?? null)
                 : ($product->relationLoaded('category') ? $product->category : null);
-            if ($rawCategory) {
-                $category = [
-                    'id' => is_array($rawCategory) ? ($rawCategory['id'] ?? null) : ($rawCategory->id ?? null),
-                    'name' => is_array($rawCategory) ? ($rawCategory['name'] ?? null) : ($rawCategory->name ?? null),
-                    'slug' => is_array($rawCategory) ? ($rawCategory['slug'] ?? null) : ($rawCategory->slug ?? null),
-                ];
-            }
+            $category = $formatCategory($rawCategory);
 
             return [
                 'id' => $get('id'),
@@ -274,7 +290,7 @@ class HomeController extends Controller
         };
 
         // 3. Fetch Deal Of The Day / On Sale (Products with highest discount percentage)
-        $dealOfTheDay = Product::with(['images:id,product_id,image_path'])
+        $dealOfTheDay = Product::with($productWith)
             ->withCount('variants')
             ->where('status', 'published')
             ->where(function($query) {
@@ -294,7 +310,7 @@ class HomeController extends Controller
             ->map($formatProduct);
 
         // 5. Fetch New Arrivals (Last 8 products)
-        $newArrivals = Product::with(['images:id,product_id,image_path'])
+        $newArrivals = Product::with($productWith)
             ->withCount('variants')
             ->orderBy('created_at', 'desc')
             ->limit(8)
@@ -306,7 +322,7 @@ class HomeController extends Controller
         $viralPick = $formatProduct($viralPick);
 
         // Fetch Popular Products
-        $popularProducts = Product::with(['images:id,product_id,image_path'])
+        $popularProducts = Product::with($productWith)
             ->withCount('variants')
             ->where('status', 'published')
             ->orderBy('review_count', 'desc')
@@ -315,7 +331,7 @@ class HomeController extends Controller
             ->map($formatProduct);
             
         // Fetch Exclusive Deals (Products with highest absolute discount amount)
-        $exclusiveDeals = Product::with(['images:id,product_id,image_path'])
+        $exclusiveDeals = Product::with($productWith)
             ->withCount('variants')
             ->where('status', 'published')
             ->where(function($query) {
