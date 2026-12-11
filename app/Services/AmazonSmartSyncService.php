@@ -1013,6 +1013,9 @@ class AmazonSmartSyncService
             $suppCost = 0.0;
             $variantLogs = [];
 
+            $titleResolver = app(AmazonVariantTitleResolver::class);
+            $siblingDims = $titleResolver->extractSiblingOptionsByDimension($product);
+
             if ($product->variants->isNotEmpty()) {
                 $totalStock = 0;
                 $minInStockPrice = null;
@@ -1060,8 +1063,15 @@ class AmazonSmartSyncService
                         $variant->stock = $newVarStock;
                         $variant->available_quantity = $newVarStock;
                         $variant->price = $newVarPrice;
-                        if (!empty($vInfo['title'])) {
-                            $variant->title = Str::limit(trim((string) $vInfo['title']), 500, '');
+                        $optVals = $titleResolver->extractVariantOptionValues($variant);
+                        $resolvedTitle = $titleResolver->resolve(
+                            !empty($vInfo['title']) ? (string) $vInfo['title'] : ($variant->title ?: null),
+                            (string) ($product->name ?? ''),
+                            $optVals,
+                            $siblingDims
+                        );
+                        if ($resolvedTitle['title'] !== '') {
+                            $variant->title = Str::limit($resolvedTitle['title'], 500, '');
                         }
                         $variant->save();
 
@@ -1069,6 +1079,9 @@ class AmazonSmartSyncService
                             'variant_id' => $variant->id,
                             'asin' => $vAsin,
                             'label' => $variant->combination_label,
+                            'title' => $variant->title,
+                            'title_source' => $resolvedTitle['source'],
+                            'status' => !empty($vInfo['title']) ? 'ok' : 'fallback',
                             'old_stock' => $oldVarStock,
                             'new_stock' => $newVarStock,
                             'old_price' => $oldVarPrice,
@@ -1686,6 +1699,41 @@ class AmazonSmartSyncService
             );
             $this->recordApiRequests(1);
             $product->refresh();
+            $product->load(['variants', 'images']);
+
+            $auditService = app(AmazonCatalogAuditService::class);
+            $validation = $auditService->validateProduct($product);
+
+            $variantResults = [];
+            $failedVariants = [];
+            foreach ($product->variants as $v) {
+                $vTitle = trim((string) ($v->title ?? ''));
+                $vHasImg = trim((string) ($v->image ?? '')) !== '';
+                $vIssues = [];
+                if ($vTitle === '') {
+                    $vIssues[] = 'missing_title';
+                }
+                if (!$vHasImg) {
+                    $vIssues[] = 'blank_image';
+                }
+                $vStatus = empty($vIssues) ? 'success' : 'failed';
+                $entry = [
+                    'variant_id' => $v->id,
+                    'asin' => $v->amazon_asin,
+                    'sku' => $v->sku,
+                    'label' => $v->combination_label,
+                    'title' => $vTitle ?: null,
+                    'has_image' => $vHasImg,
+                    'price' => (float) $v->price,
+                    'stock' => (int) ($v->available_quantity ?: $v->stock),
+                    'status' => $vStatus,
+                    'issues' => $vIssues,
+                ];
+                $variantResults[] = $entry;
+                if ($vStatus === 'failed') {
+                    $failedVariants[] = $entry;
+                }
+            }
 
             $newStock = (int) ($product->stock_quantity ?? 0);
             $newPrice = (float) ($product->price ?? 0);
@@ -1696,7 +1744,7 @@ class AmazonSmartSyncService
                 'product_name' => $product->name,
                 'supplier' => 'amazon',
                 'supplier_id' => (string) $product->amazon_asin,
-                'status' => 'success',
+                'status' => empty($failedVariants) ? 'success' : 'partial',
                 'changes_detected' => $changesDetected,
                 'old_stock' => $oldStock,
                 'new_stock' => $newStock,
@@ -1706,6 +1754,9 @@ class AmazonSmartSyncService
                     'engine' => $isBroken ? 'amazon_detail_view_repair' : 'amazon_direct_import_sync',
                     'trigger' => $trigger,
                     'repaired' => $isBroken,
+                    'variant_results' => $variantResults,
+                    'failed_variants' => $failedVariants,
+                    'validation' => $validation,
                 ],
             ]);
 
@@ -1715,6 +1766,9 @@ class AmazonSmartSyncService
                 'supplier' => 'amazon',
                 'product_id' => $product->id,
                 'changes_detected' => $changesDetected,
+                'variant_results' => $variantResults,
+                'failed_variants' => $failedVariants,
+                'validation' => $validation,
                 'error' => null,
             ];
         } catch (Exception $e) {
@@ -1751,7 +1805,7 @@ class AmazonSmartSyncService
             Cache::put("{$tenant}_detail_view_sync_recent_{$product->id}", true, now()->addHours(self::DETAIL_VIEW_COOLDOWN_HOURS));
 
             return [
-                'status' => 'success',
+                'status' => empty($syncRes['failed_variants']) ? 'success' : 'partial',
                 'product_id' => $product->id,
                 'asin' => $product->amazon_asin,
                 'name' => $product->name,
@@ -1761,6 +1815,9 @@ class AmazonSmartSyncService
                 'new_stock' => (int) ($product->stock_quantity ?? 0),
                 'old_price' => $oldPrice,
                 'new_price' => (float) ($product->price ?? 0),
+                'variant_results' => $syncRes['variant_results'] ?? [],
+                'failed_variants' => $syncRes['failed_variants'] ?? [],
+                'validation' => $syncRes['validation'] ?? null,
             ];
         }
 

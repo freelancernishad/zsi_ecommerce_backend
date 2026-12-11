@@ -2060,8 +2060,10 @@ class AmazonScraperService
         $fetchedAvail = is_array($prefetchedVariantData['avail'] ?? null) ? $prefetchedVariantData['avail'] : [];
         $fetchedTitles = is_array($prefetchedVariantData['titles'] ?? null) ? $prefetchedVariantData['titles'] : [];
 
-        // Always enrich variants with missing price (<= 0); also enrich fallback-priced variants when there is no price variation yet
+        // Always enrich variants with missing price (<= 0) or missing variant-specific product_title;
+        // also enrich fallback-priced variants when there is no price variation yet
         $missingPriceAsins = [];
+        $missingTitleAsins = [];
         $fallbackPriceAsins = [];
         $distinctPrices = [];
         foreach ($variants as $v) {
@@ -2073,6 +2075,9 @@ class AmazonScraperService
             if ($vAsin === '' || strlen($vAsin) !== 10) {
                 continue;
             }
+            if (empty($v['product_title']) && $vAsin !== strtoupper($currentAsin) && empty($fetchedTitles[$vAsin])) {
+                $missingTitleAsins[$vAsin] = true;
+            }
             if (isset($fetchedPrices[$vAsin]) || array_key_exists($vAsin, $fetchedAvail)) {
                 continue;
             }
@@ -2083,7 +2088,7 @@ class AmazonScraperService
             }
         }
 
-        $asinsToFetch = $missingPriceAsins;
+        $asinsToFetch = array_merge($missingPriceAsins, $missingTitleAsins);
         if (count($distinctPrices) <= 1) {
             $asinsToFetch = array_merge($asinsToFetch, $fallbackPriceAsins);
         }
@@ -2269,6 +2274,9 @@ class AmazonScraperService
             $vAsin = strtoupper((string) ($v['asin'] ?? ''));
             if (!empty($fetchedTitles[$vAsin])) {
                 $v['product_title'] = $fetchedTitles[$vAsin];
+                $v['title_sync_status'] = 'fetched';
+            } elseif (isset($asinsToFetch[$vAsin]) && empty($v['product_title'])) {
+                $v['title_sync_status'] = 'failed';
             }
             if (isset($fetchedPrices[$vAsin])) {
                 $v['price'] = $fetchedPrices[$vAsin];

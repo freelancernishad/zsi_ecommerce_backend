@@ -1168,6 +1168,9 @@ class AmazonDatasetImportService
                         'height_unit' => $productPayload['height_unit'],
                         'variant_options' => $variantOptions ?? $existingProduct->variant_options,
                         'is_physical' => $productPayload['is_physical'],
+                        'is_amazon_product' => true,
+                        'import_source' => 'amazon',
+                        'amazon_asin' => $asin,
                         'amazon_synced_at' => SyncClock::nowForDb(),
                     ]);
                     $product = $existingProduct;
@@ -1194,6 +1197,17 @@ class AmazonDatasetImportService
             }
 
             if (!empty($item['variants']) && is_array($item['variants'])) {
+                $titleResolver = app(\App\Services\AmazonVariantTitleResolver::class);
+                $siblingDims = [];
+                if (is_array($variantOptions)) {
+                    foreach ($variantOptions as $vo) {
+                        if (!empty($vo['values']) && is_array($vo['values'])) {
+                            $siblingDims[] = array_map('strval', $vo['values']);
+                        }
+                    }
+                }
+                $fallbackProductImage = !empty($item['images'][0]) ? trim((string) $item['images'][0]) : null;
+
                 $product->variants()->delete();
                 foreach ($item['variants'] as $v) {
                     $vCost = (float) ($v['price'] ?? 0);
@@ -1221,10 +1235,22 @@ class AmazonDatasetImportService
                         ?? $v['attributes']['Option']
                         ?? (isset($v['attributes']['Size']) || $isDefaultPlaceholder ? null : $vLabel);
 
+                    $vOptionVals = !empty($v['attributes']) && is_array($v['attributes'])
+                        ? array_values(array_filter(array_map('strval', $v['attributes'])))
+                        : ($isDefaultPlaceholder ? [] : array_map('trim', preg_split('/\s*[\/|]\s*/', (string) $vLabel)));
+
+                    $resolvedTitle = $titleResolver->resolve(
+                        !empty($v['product_title']) ? trim((string) $v['product_title']) : null,
+                        (string) ($item['title'] ?? $product->name ?? ''),
+                        $vOptionVals,
+                        $siblingDims
+                    );
+                    $vImage = !empty($v['image']) ? trim((string) $v['image']) : $fallbackProductImage;
+
                     ProductVariant::create([
                         'product_id' => $product->id,
                         'combination_label' => $vLabel,
-                        'title' => !empty($v['product_title']) ? Str::limit(trim((string) $v['product_title']), 500, '') : null,
+                        'title' => $resolvedTitle['title'] !== '' ? Str::limit($resolvedTitle['title'], 500, '') : null,
                         'price' => $vPrice,
                         'discount_price' => null,
                         'sku' => $vSku,
@@ -1232,7 +1258,7 @@ class AmazonDatasetImportService
                         'available_quantity' => $vStock,
                         'color' => $vColor,
                         'size' => $v['attributes']['Size'] ?? null,
-                        'image' => $v['image'] ?? null,
+                        'image' => $vImage,
                         'amazon_asin' => $v['asin'] ?? $asin,
                         'amazon_variant_sku' => $vSku,
                     ]);

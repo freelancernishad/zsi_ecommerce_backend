@@ -297,6 +297,9 @@ class AmazonImportService
                         'height_unit' => $productPayload['height_unit'],
                         'variant_options' => $variantOptions ?? $existingProduct->variant_options,
                         'is_physical' => $productPayload['is_physical'],
+                        'is_amazon_product' => true,
+                        'import_source' => 'amazon',
+                        'amazon_asin' => $asin,
                         'amazon_synced_at' => SyncClock::nowForDb(),
                     ]);
                     $product = $existingProduct;
@@ -343,6 +346,17 @@ class AmazonImportService
                     }
                 }
 
+                $titleResolver = app(\App\Services\AmazonVariantTitleResolver::class);
+                $siblingDims = [];
+                if (is_array($variantOptions)) {
+                    foreach ($variantOptions as $vo) {
+                        if (!empty($vo['values']) && is_array($vo['values'])) {
+                            $siblingDims[] = array_map('strval', $vo['values']);
+                        }
+                    }
+                }
+                $fallbackProductImage = !empty($amazonData['images'][0]) ? trim((string) $amazonData['images'][0]) : null;
+
                 $keptIds = [];
                 foreach ($amazonData['variants'] as $v) {
                     $vCost = (float) ($v['price'] ?? $costPrice);
@@ -366,9 +380,25 @@ class AmazonImportService
                     $vAsin = $v['asin'] ?? $asin;
                     $vAsinKey = strtoupper(trim((string) $vAsin));
 
-                    $vProductTitle = !empty($v['product_title'])
-                        ? Str::limit(trim((string) $v['product_title']), 500, '')
+                    $vOptionVals = !empty($v['attributes']) && is_array($v['attributes'])
+                        ? array_values(array_filter(array_map('strval', $v['attributes'])))
+                        : ($isDefaultPlaceholder ? [] : array_map('trim', preg_split('/\s*[\/|]\s*/', (string) $vLabel)));
+
+                    $rawProductTitle = !empty($v['product_title']) ? trim((string) $v['product_title']) : null;
+                    $resolvedTitle = $titleResolver->resolve(
+                        $rawProductTitle,
+                        (string) ($amazonData['title'] ?? $product->name ?? ''),
+                        $vOptionVals,
+                        $siblingDims
+                    );
+                    $vProductTitle = $resolvedTitle['title'] !== ''
+                        ? Str::limit($resolvedTitle['title'], 500, '')
                         : null;
+
+                    $vImage = !empty($v['image']) ? trim((string) $v['image']) : null;
+                    if ($vImage === null || $vImage === '') {
+                        $vImage = $fallbackProductImage;
+                    }
 
                     $payload = [
                         'combination_label' => $vLabel,
@@ -380,7 +410,7 @@ class AmazonImportService
                         'available_quantity' => $vStock,
                         'color' => $vColor,
                         'size' => $v['attributes']['Size'] ?? null,
-                        'image' => $v['image'] ?? null,
+                        'image' => $vImage,
                         'amazon_asin' => $vAsin,
                         'amazon_variant_sku' => $vSku,
                     ];
@@ -403,8 +433,17 @@ class AmazonImportService
                     }
 
                     if ($matched) {
-                        if ($vProductTitle === null && !empty($matched->title)) {
-                            $payload['title'] = $matched->title;
+                        if ($rawProductTitle === null && !empty($matched->title) && strcasecmp((string) $matched->title, (string) $product->name) !== 0) {
+                            $existingResolved = $titleResolver->resolve(
+                                (string) $matched->title,
+                                (string) ($amazonData['title'] ?? $product->name ?? ''),
+                                $vOptionVals,
+                                $siblingDims
+                            );
+                            $payload['title'] = Str::limit($existingResolved['title'], 500, '');
+                        }
+                        if (empty($payload['image']) && !empty($matched->image)) {
+                            $payload['image'] = $matched->image;
                         }
                         $matched->update($payload);
                         $keptIds[] = $matched->id;
