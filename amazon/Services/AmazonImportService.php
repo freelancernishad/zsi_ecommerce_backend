@@ -366,8 +366,13 @@ class AmazonImportService
                     $vAsin = $v['asin'] ?? $asin;
                     $vAsinKey = strtoupper(trim((string) $vAsin));
 
+                    $vProductTitle = !empty($v['product_title'])
+                        ? Str::limit(trim((string) $v['product_title']), 500, '')
+                        : null;
+
                     $payload = [
                         'combination_label' => $vLabel,
+                        'title' => $vProductTitle,
                         'price' => $vPrice,
                         'discount_price' => null,
                         'sku' => $vSku,
@@ -398,6 +403,9 @@ class AmazonImportService
                     }
 
                     if ($matched) {
+                        if ($vProductTitle === null && !empty($matched->title)) {
+                            $payload['title'] = $matched->title;
+                        }
                         $matched->update($payload);
                         $keptIds[] = $matched->id;
                     } else {

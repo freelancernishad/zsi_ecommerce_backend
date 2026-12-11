@@ -726,6 +726,7 @@ class AmazonDatasetImportService
                     'id' => $vAsin ?: ('var_' . ($idx + 1)),
                     'asin' => $vAsin ?: $asin,
                     'title' => $vTitle,
+                    'product_title' => ($isCurrent && $title !== '') ? $title : null,
                     'sku' => 'AMZ-' . ($vAsin ?: $asin),
                     'price' => $isCurrent ? $price : $vPrice,
                     'image' => $vImg ?: null,
@@ -748,6 +749,7 @@ class AmazonDatasetImportService
                 'id' => $asin,
                 'asin' => $asin,
                 'title' => $title !== '' ? 'Default Title' : $asin,
+                'product_title' => $title !== '' ? $title : null,
                 'sku' => "AMZ-{$asin}",
                 'price' => $price,
                 'image' => $images[0] ?? null,
@@ -865,6 +867,9 @@ class AmazonDatasetImportService
                 if (isset($normalizedChildren[$vAsin])) {
                     $child = $normalizedChildren[$vAsin];
                     $v['price'] = $child['price'];
+                    if (!empty($child['title'])) {
+                        $v['product_title'] = trim((string) $child['title']);
+                    }
                     if (!empty($child['images'][0])) {
                         $v['image'] = $child['images'][0];
                     }
@@ -1219,6 +1224,7 @@ class AmazonDatasetImportService
                     ProductVariant::create([
                         'product_id' => $product->id,
                         'combination_label' => $vLabel,
+                        'title' => !empty($v['product_title']) ? Str::limit(trim((string) $v['product_title']), 500, '') : null,
                         'price' => $vPrice,
                         'discount_price' => null,
                         'sku' => $vSku,

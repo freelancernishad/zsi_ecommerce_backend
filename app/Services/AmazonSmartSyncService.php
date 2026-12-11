@@ -16,6 +16,7 @@ use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Log;
+use Illuminate\Support\Str;
 
 /**
  * Dedicated, cost-optimized Amazon Sync Engine.
@@ -1059,6 +1060,9 @@ class AmazonSmartSyncService
                         $variant->stock = $newVarStock;
                         $variant->available_quantity = $newVarStock;
                         $variant->price = $newVarPrice;
+                        if (!empty($vInfo['title'])) {
+                            $variant->title = Str::limit(trim((string) $vInfo['title']), 500, '');
+                        }
                         $variant->save();
 
                         $variantLogs[] = [
@@ -1181,6 +1185,7 @@ class AmazonSmartSyncService
                     'price' => (float) ($data['price'] ?? 0),
                     'stock' => (int) ($data['stock'] ?? 0),
                     'available' => !empty($data['available']),
+                    'title' => $data['title'] ?? null,
                 ],
             ];
 
@@ -1577,6 +1582,7 @@ class AmazonSmartSyncService
                     'price' => (float) ($data['price'] ?? 0),
                     'stock' => (int) ($data['stock'] ?? 0),
                     'available' => !empty($data['available']),
+                    'title' => $data['title'] ?? null,
                 ],
             ];
 
@@ -2582,6 +2588,7 @@ class AmazonSmartSyncService
                 'price' => $price,
                 'available' => $available,
                 'stock' => $available ? $config['default_stock'] : 0,
+                'title' => !empty($p['title']) ? trim((string) $p['title']) : null,
             ];
         }
 
@@ -2679,6 +2686,7 @@ class AmazonSmartSyncService
                 'price' => $price,
                 'available' => $available,
                 'stock' => $available ? $config['default_stock'] : 0,
+                'title' => !empty($rec['title']) ? trim((string) $rec['title']) : null,
             ];
         }
 
@@ -3047,10 +3055,20 @@ class AmazonSmartSyncService
             );
         }
 
+        $pageTitle = null;
+        $titleNodes = $xpath->query('//span[@id="productTitle"] | //h1[@id="title"]');
+        if ($titleNodes && $titleNodes->length > 0) {
+            $parsedTitle = trim(preg_replace('/\s+/', ' ', (string) $titleNodes->item(0)->textContent));
+            if ($parsedTitle !== '') {
+                $pageTitle = $parsedTitle;
+            }
+        }
+
         return [
             'price' => $price,
             'available' => $available,
             'stock' => $stock,
+            'title' => $pageTitle,
             'explicitly_out_of_stock' => $explicitlyOutOfStock,
             'is_multi_dimension' => $isMultiDimension,
             'selected_asin' => $selectedAsin,

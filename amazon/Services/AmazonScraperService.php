@@ -666,6 +666,16 @@ class AmazonScraperService
         $host = parse_url($url, PHP_URL_HOST) ?: 'www.amazon.com';
         $variants = $this->enrichVariantPrices($variants, $asin, $price, $host, $prefetchedVariantData, $allowBrightDataEnrich);
 
+        // Attach current page's full product title to the matching variant if not already set
+        if ($title !== '' && !empty($variants)) {
+            foreach ($variants as &$v) {
+                if (strtoupper(trim((string) ($v['asin'] ?? ''))) === strtoupper($asin) && empty($v['product_title'])) {
+                    $v['product_title'] = $title;
+                }
+            }
+            unset($v);
+        }
+
         // 7c. Backfill or reconcile parent price / availability from enriched variants
         if (!empty($variants)) {
             $matchedVariant = null;
@@ -2048,6 +2058,7 @@ class AmazonScraperService
 
         $fetchedPrices = is_array($prefetchedVariantData['prices'] ?? null) ? $prefetchedVariantData['prices'] : [];
         $fetchedAvail = is_array($prefetchedVariantData['avail'] ?? null) ? $prefetchedVariantData['avail'] : [];
+        $fetchedTitles = is_array($prefetchedVariantData['titles'] ?? null) ? $prefetchedVariantData['titles'] : [];
 
         // Always enrich variants with missing price (<= 0); also enrich fallback-priced variants when there is no price variation yet
         $missingPriceAsins = [];
@@ -2136,7 +2147,7 @@ class AmazonScraperService
             });
         };
 
-        $processBatchResponses = function (array $batch, array $responses, bool $viaBrightData) use (&$fetchedPrices, &$fetchedAvail, $host): int {
+        $processBatchResponses = function (array $batch, array $responses, bool $viaBrightData) use (&$fetchedPrices, &$fetchedAvail, &$fetchedTitles, $host): int {
             $usableCount = 0;
             foreach ($batch as $vAsin) {
                 $resp = $responses[$vAsin] ?? null;
@@ -2148,6 +2159,11 @@ class AmazonScraperService
                     continue;
                 }
                 $usableCount++;
+
+                $parsedTitle = $this->extractTitleFromHtml($body);
+                if ($parsedTitle !== null) {
+                    $fetchedTitles[$vAsin] = $parsedTitle;
+                }
 
                 $parsedPrice = $this->extractPriceFromHtml($body, $vAsin, false);
                 if ($parsedPrice <= 0 && $viaBrightData && $this->isLocalGroceryOnlyHtml($body)) {
@@ -2245,12 +2261,15 @@ class AmazonScraperService
             }
         }
 
-        if (empty($fetchedPrices) && empty($fetchedAvail)) {
+        if (empty($fetchedPrices) && empty($fetchedAvail) && empty($fetchedTitles)) {
             return $variants;
         }
 
         foreach ($variants as &$v) {
             $vAsin = strtoupper((string) ($v['asin'] ?? ''));
+            if (!empty($fetchedTitles[$vAsin])) {
+                $v['product_title'] = $fetchedTitles[$vAsin];
+            }
             if (isset($fetchedPrices[$vAsin])) {
                 $v['price'] = $fetchedPrices[$vAsin];
                 $v['cost_price'] = $fetchedPrices[$vAsin];
@@ -2282,5 +2301,27 @@ class AmazonScraperService
         libxml_clear_errors();
 
         return $this->extractMainProductPrice($xpath, $html, $asin, $allowLocalGrocery);
+    }
+
+    /**
+     * Fast product title extraction from an Amazon product page HTML string.
+     */
+    protected function extractTitleFromHtml(string $html): ?string
+    {
+        if (preg_match('/<span[^>]*\bid=["\']productTitle["\'][^>]*>(.*?)<\/span>/is', $html, $m)) {
+            $t = trim(html_entity_decode(strip_tags($m[1]), ENT_QUOTES | ENT_HTML5, 'UTF-8'));
+            $t = preg_replace('/\s+/', ' ', $t);
+            if ($t !== '') {
+                return $t;
+            }
+        }
+        if (preg_match('/<meta[^>]*property=["\']og:title["\'][^>]*content=["\']([^"\']+)["\']/is', $html, $m)) {
+            $t = trim(html_entity_decode($m[1], ENT_QUOTES | ENT_HTML5, 'UTF-8'));
+            $t = preg_replace('/^Amazon\.com\s*:\s*/i', '', $t);
+            if ($t !== '') {
+                return $t;
+            }
+        }
+        return null;
     }
 }

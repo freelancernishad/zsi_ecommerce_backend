@@ -13,6 +13,7 @@ class ProductVariant extends Model
     protected $fillable = [
         'product_id', 
         'combination_label', 
+        'title',
         'price', 
         'discount_price', 
         'sku', 
