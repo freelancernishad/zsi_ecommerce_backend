@@ -27,7 +27,8 @@ class CjImportService
         array $cjProductIds,
         float $profitMarginPercent = 0.0,
         ?int $categoryId = null,
-        ?callable $onProgress = null
+        ?callable $onProgress = null,
+        string $markupType = 'percentage'
     ): array {
         @set_time_limit(600);
 
@@ -41,7 +42,7 @@ class CjImportService
             }
 
             try {
-                $product = $this->importCjProduct($pid, $profitMarginPercent, $categoryId);
+                $product = $this->importCjProduct($pid, $profitMarginPercent, $categoryId, $markupType);
                 $itemResult = [
                     'pid' => $pid,
                     'status' => 'completed',
@@ -81,7 +82,7 @@ class CjImportService
     /**
      * Import or update a CJ Product into Laravel MySQL Database.
      */
-    public function importCjProduct(string $cjProductId, ?float $profitMarginPercent = null, ?int $categoryId = null): Product
+    public function importCjProduct(string $cjProductId, ?float $profitMarginPercent = null, ?int $categoryId = null, string $markupType = 'percentage'): Product
     {
         $cjData = $this->cjService->getProductDetail($cjProductId);
 
@@ -92,7 +93,7 @@ class CjImportService
         $existing = Product::where('cj_product_id', $cjProductId)->first();
 
         if ($profitMarginPercent !== null) {
-            $resolvedMarkupType = 'percentage';
+            $resolvedMarkupType = in_array($markupType, ['percentage', 'fixed'], true) ? $markupType : 'percentage';
             $resolvedMarkupValue = round((float) $profitMarginPercent, 2);
         } elseif ($existing && !empty($existing->sync_markup_type) && $existing->sync_markup_value !== null) {
             $resolvedMarkupType = (string) $existing->sync_markup_type;

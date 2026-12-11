@@ -12,6 +12,7 @@ use AliExpress\Services\AliExpressService;
 use CjDropshipping\Services\CjDropshippingService;
 use Amazon\Services\AmazonScraperService;
 use Walmart\Services\WalmartInventoryService;
+use Alibaba\Services\AlibabaInventoryService;
 use Carbon\Carbon;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Log;
@@ -43,6 +44,11 @@ class InventorySyncService
         return $this->walmartInventoryService ??= app(WalmartInventoryService::class);
     }
 
+    protected function alibabaSync(): AlibabaInventoryService
+    {
+        return app(AlibabaInventoryService::class);
+    }
+
     /**
      * Load inventory sync configuration from database or defaults.
      */
@@ -63,6 +69,7 @@ class InventorySyncService
             'sync_cjdropshipping' => (string)$getVal('sync_cjdropshipping', '1') === '1',
             'sync_amazon' => (string)$getVal('sync_amazon', '1') === '1',
             'sync_walmart' => (string)$getVal('sync_walmart', '1') === '1',
+            'sync_alibaba' => (string)$getVal('sync_alibaba', '1') === '1',
             'batch_limit' => (int)$getVal('batch_limit', 50),
             'request_timeout_seconds' => (int)$getVal('request_timeout_seconds', 20),
             'retry_attempts' => (int)$getVal('retry_attempts', 2),
@@ -188,6 +195,27 @@ class InventorySyncService
                     usleep($config['rate_limit_delay_ms'] * 1000);
                 }
                 $result = $this->syncSingleWalmartProduct($prod, $config);
+                $this->accumulateSummary($summary, $result);
+                if (is_callable($onProgress)) {
+                    $onProgress($summary);
+                }
+            }
+        }
+
+        // 5. Alibaba Products
+        if (($channel === 'all' || $channel === 'alibaba') && !empty($config['sync_alibaba'])) {
+            $alibabaProducts = Product::where('is_alibaba_product', true)
+                ->whereNotNull('alibaba_product_id')
+                ->with('variants')
+                ->orderBy('alibaba_synced_at', 'asc')
+                ->take($batchLimit)
+                ->get();
+
+            foreach ($alibabaProducts as $idx => $prod) {
+                if ($idx > 0 && $config['rate_limit_delay_ms'] > 0) {
+                    usleep($config['rate_limit_delay_ms'] * 1000);
+                }
+                $result = $this->alibabaSync()->syncProduct($prod, (float) ($config['default_markup_percent'] ?? 20.0));
                 $this->accumulateSummary($summary, $result);
                 if (is_callable($onProgress)) {
                     $onProgress($summary);
@@ -508,7 +536,59 @@ class InventorySyncService
             }
         }
 
+        if ($product->is_alibaba_product && !empty($product->alibaba_product_id)) {
+            $enabled = in_array((string) SiteSetting::getValue('alibaba_sync_on_product_view', '0'), ['1', 'true'], true);
+            if (!$enabled) {
+                return ['synced' => false, 'reason' => 'alibaba_view_sync_disabled'];
+            }
+
+            $isBroken = $this->isProductStructurallyBroken($product);
+            if ($this->isDetailViewSyncFresh($product->alibaba_synced_at ? (string) $product->alibaba_synced_at : null, $product->id, $isBroken)) {
+                return ['synced' => false, 'fresh' => true, 'reason' => 'recently_synced'];
+            }
+
+            $lock = Cache::lock("{$tenant}_alibaba_view_sync_product_{$product->id}", 30);
+            if (!$lock->get()) {
+                return ['synced' => false, 'reason' => 'sync_in_progress'];
+            }
+
+            try {
+                $product->refresh();
+                $isBroken = $this->isProductStructurallyBroken($product);
+                if ($this->isDetailViewSyncFresh($product->alibaba_synced_at ? (string) $product->alibaba_synced_at : null, $product->id, $isBroken)) {
+                    return ['synced' => false, 'fresh' => true, 'reason' => 'recently_synced'];
+                }
+
+                $config = $this->getConfig();
+                $product->loadMissing('variants');
+                $res = $this->syncSingleAlibabaProduct($product, $config);
+
+                if (($res['status'] ?? '') === 'success') {
+                    Cache::put("{$tenant}_detail_view_sync_recent_{$product->id}", true, now()->addHours(self::DETAIL_VIEW_COOLDOWN_HOURS));
+                } else {
+                    Cache::put("{$tenant}_detail_view_sync_recent_{$product->id}", true, 60);
+                }
+
+                return [
+                    'synced' => ($res['status'] ?? '') === 'success',
+                    'repaired' => $isBroken && (($res['status'] ?? '') === 'success'),
+                    'supplier' => 'alibaba',
+                    'result' => $res,
+                ];
+            } finally {
+                optional($lock)->release();
+            }
+        }
+
         return ['synced' => false, 'reason' => 'not_dropship_product'];
+    }
+
+    /**
+     * Synchronize a single Alibaba product's live price and stock.
+     */
+    public function syncSingleAlibabaProduct(Product $product, array $config): array
+    {
+        return $this->alibabaSync()->syncProduct($product, (float) ($config['default_markup_percent'] ?? 20.0));
     }
 
     /**
@@ -563,6 +643,17 @@ class InventorySyncService
                 'disabledReason' => 'walmart_sync_disabled',
                 'lockPrefix' => 'walmart_jit_sync_product_',
                 'method' => 'syncSingleWalmartProduct',
+            ];
+        } elseif ($product->is_alibaba_product && !empty($product->alibaba_product_id)) {
+            $supplierSpec = [
+                'supplier' => 'alibaba',
+                'syncedCol' => 'alibaba_synced_at',
+                'enabledKey' => 'sync_alibaba',
+                'cartKey' => 'alibaba_sync_on_add_to_cart',
+                'checkoutKey' => 'alibaba_sync_on_checkout',
+                'disabledReason' => 'alibaba_sync_disabled',
+                'lockPrefix' => 'alibaba_jit_sync_product_',
+                'method' => 'syncSingleAlibabaProduct',
             ];
         }
 
@@ -1247,12 +1338,14 @@ class InventorySyncService
         $totalCj = Product::where('is_cj_product', true)->count();
         $totalAmazon = Product::where('is_amazon_product', true)->count();
         $totalWalmart = Product::where('is_walmart_product', true)->count();
+        $totalAlibaba = Product::where('is_alibaba_product', true)->count();
 
         $outOfStockCount = Product::where(function ($q) {
             $q->where('is_aliexpress_product', true)
               ->orWhere('is_cj_product', true)
               ->orWhere('is_amazon_product', true)
-              ->orWhere('is_walmart_product', true);
+              ->orWhere('is_walmart_product', true)
+              ->orWhere('is_alibaba_product', true);
         })->where(function ($q) {
             $q->where('stock_quantity', '<=', 0)
               ->orWhere('status', 'out_of_stock');
@@ -1263,11 +1356,12 @@ class InventorySyncService
         return [
             'config' => $config,
             'statistics' => [
-                'total_dropship_products' => $totalAli + $totalCj + $totalAmazon + $totalWalmart,
+                'total_dropship_products' => $totalAli + $totalCj + $totalAmazon + $totalWalmart + $totalAlibaba,
                 'aliexpress_products' => $totalAli,
                 'cjdropshipping_products' => $totalCj,
                 'amazon_products' => $totalAmazon,
                 'walmart_products' => $totalWalmart,
+                'alibaba_products' => $totalAlibaba,
                 'out_of_stock_products' => $outOfStockCount,
             ],
             'recent_logs' => $recentLogs,
@@ -1313,9 +1407,15 @@ class InventorySyncService
                 Cache::put("{$tenant}_detail_view_sync_recent_{$product->id}", true, now()->addHours(self::DETAIL_VIEW_COOLDOWN_HOURS));
             }
             return $res;
+        } elseif ($product->is_alibaba_product && $product->alibaba_product_id) {
+            $res = $this->syncSingleAlibabaProduct($product, $config);
+            if (($res['status'] ?? '') === 'success') {
+                Cache::put("{$tenant}_detail_view_sync_recent_{$product->id}", true, now()->addHours(self::DETAIL_VIEW_COOLDOWN_HOURS));
+            }
+            return $res;
         }
 
-        throw new Exception("Product #{$productId} is not associated with AliExpress, CJ Dropshipping, Amazon, or Walmart.");
+        throw new Exception("Product #{$productId} is not associated with AliExpress, CJ Dropshipping, Amazon, Walmart, or Alibaba.");
     }
 
     /**
@@ -1353,6 +1453,8 @@ class InventorySyncService
                     $res = $this->syncSingleAmazonProduct($product, $config);
                 } elseif ($product->is_walmart_product && $product->walmart_item_id) {
                     $res = $this->syncSingleWalmartProduct($product, $config);
+                } elseif ($product->is_alibaba_product && $product->alibaba_product_id) {
+                    $res = $this->syncSingleAlibabaProduct($product, $config);
                 } else {
                     continue;
                 }

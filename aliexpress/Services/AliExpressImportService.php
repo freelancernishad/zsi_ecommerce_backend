@@ -30,7 +30,8 @@ class AliExpressImportService
         ?int $categoryId = null,
         int $defaultStock = 50,
         string $status = 'published',
-        ?callable $onProgress = null
+        ?callable $onProgress = null,
+        string $markupType = 'percentage'
     ): array {
         @set_time_limit(600);
 
@@ -49,7 +50,8 @@ class AliExpressImportService
                     $profitMarginPercent,
                     $categoryId,
                     $defaultStock,
-                    $status
+                    $status,
+                    $markupType
                 );
 
                 $itemResult = [
@@ -97,7 +99,8 @@ class AliExpressImportService
         ?float $profitMarginPercent = null,
         ?int $categoryId = null,
         int $defaultStock = 50,
-        string $status = 'published'
+        string $status = 'published',
+        string $markupType = 'percentage'
     ): Product {
         $aliData = $this->aliExpressService->getProductDetail($productIdOrUrl);
 
@@ -105,12 +108,12 @@ class AliExpressImportService
             throw new Exception("Product details could not be retrieved from AliExpress for: {$productIdOrUrl}");
         }
 
-        return DB::transaction(function () use ($aliData, $profitMarginPercent, $categoryId, $defaultStock, $status) {
+        return DB::transaction(function () use ($aliData, $profitMarginPercent, $categoryId, $defaultStock, $status, $markupType) {
             $productId = (string)$aliData['productId'];
             $existingProduct = Product::where('aliexpress_product_id', $productId)->first();
 
             if ($profitMarginPercent !== null) {
-                $resolvedMarkupType = 'percentage';
+                $resolvedMarkupType = in_array($markupType, ['percentage', 'fixed'], true) ? $markupType : 'percentage';
                 $resolvedMarkupValue = round((float) $profitMarginPercent, 2);
             } elseif ($existingProduct && !empty($existingProduct->sync_markup_type) && $existingProduct->sync_markup_value !== null) {
                 $resolvedMarkupType = (string) $existingProduct->sync_markup_type;

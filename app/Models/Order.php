@@ -20,7 +20,8 @@ class Order extends Model
         'shipping_city', 'shipping_state', 'shipping_zip_code',
         'payment_status', 'fulfillment_status', 'delivery_status',
         'courier_name', 'tracking_number', 'tracking_url', 'shipped_at',
-        'cj_order_id', 'cj_order_status', 'cj_tracking_number'
+        'cj_order_id', 'cj_order_status', 'cj_tracking_number',
+        'alibaba_order_id', 'alibaba_order_status', 'alibaba_tracking_number'
     ];
 
     protected $casts = [

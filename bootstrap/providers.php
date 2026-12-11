@@ -6,4 +6,5 @@ return [
     Amazon\AmazonServiceProvider::class,
     AliExpress\AliExpressServiceProvider::class,
     Walmart\WalmartServiceProvider::class,
+    Alibaba\AlibabaServiceProvider::class,
 ];

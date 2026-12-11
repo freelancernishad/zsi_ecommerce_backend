@@ -77,6 +77,12 @@ class Product extends Model
         'walmart_synced_at',
         'is_walmart_product',
         'walmart_upc',
+        'alibaba_product_id',
+        'alibaba_url',
+        'is_alibaba_product',
+        'alibaba_synced_at',
+        'alibaba_supplier_name',
+        'alibaba_moq',
     ];
 
     public function brand()

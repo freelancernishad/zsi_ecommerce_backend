@@ -57,6 +57,7 @@ class ProcessAliExpressBulkImportCommand extends Command
 
         $itemsInput = $batchData['items_input'];
         $profitMargin = (float)($batchData['profit_margin_percent'] ?? 0);
+        $markupType = (string)($batchData['markup_type'] ?? 'percentage');
         $categoryId = isset($batchData['category_id']) ? (int)$batchData['category_id'] : null;
         $defaultStock = (int)($batchData['default_stock'] ?? 50);
         $status = $batchData['product_status'] ?? 'published';
@@ -124,7 +125,8 @@ class ProcessAliExpressBulkImportCommand extends Command
                         }
 
                         Storage::disk('local')->put($filePath, json_encode($batchData, JSON_PRETTY_PRINT));
-                    }
+                    },
+                    $markupType
                 );
             }
 

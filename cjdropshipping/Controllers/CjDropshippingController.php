@@ -96,18 +96,21 @@ class CjDropshippingController extends Controller
         $request->validate([
             'cj_product_id' => 'required|string',
             'profit_margin_percent' => 'nullable|numeric|min:-99',
+            'markup_type' => 'nullable|string|in:percentage,fixed',
             'category_id' => 'nullable|exists:categories,id',
         ]);
 
         $cjProductId = $request->input('cj_product_id');
         $profitMargin = (float) $request->input('profit_margin_percent', 0);
+        $markupType = (string) $request->input('markup_type', 'percentage');
         $categoryId = $request->input('category_id');
 
         try {
             $importedProduct = $this->cjImportService->importCjProduct(
                 $cjProductId,
                 $profitMargin,
-                $categoryId ? (int) $categoryId : null
+                $categoryId ? (int) $categoryId : null,
+                $markupType
             );
 
             return response()->json([
@@ -132,12 +135,14 @@ class CjDropshippingController extends Controller
             'cj_product_ids' => 'required|array|min:1',
             'cj_product_ids.*' => 'required|string',
             'profit_margin_percent' => 'nullable|numeric|min:-99',
+            'markup_type' => 'nullable|string|in:percentage,fixed',
             'category_id' => 'nullable|exists:categories,id',
             'sync' => 'nullable|boolean',
         ]);
 
         $cjProductIds = $request->input('cj_product_ids');
         $profitMargin = (float) $request->input('profit_margin_percent', 0);
+        $markupType = (string) $request->input('markup_type', 'percentage');
         $categoryId = $request->input('category_id');
         $isSync = $request->boolean('sync', false);
 
@@ -148,7 +153,9 @@ class CjDropshippingController extends Controller
                 $result = $this->cjImportService->bulkImportCjProducts(
                     $cjProductIds,
                     $profitMargin,
-                    $categoryId ? (int) $categoryId : null
+                    $categoryId ? (int) $categoryId : null,
+                    null,
+                    $markupType
                 );
 
                 return response()->json([
@@ -173,6 +180,7 @@ class CjDropshippingController extends Controller
             'created_at' => now()->toDateTimeString(),
             'pids' => $cjProductIds,
             'profit_margin_percent' => $profitMargin,
+            'markup_type' => $markupType,
             'category_id' => $categoryId ? (int) $categoryId : null,
             'total' => count($cjProductIds),
         ];

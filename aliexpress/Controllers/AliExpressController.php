@@ -182,6 +182,7 @@ class AliExpressController extends Controller
         $request->validate([
             'product_id_or_url' => 'required|string',
             'profit_margin_percent' => 'nullable|numeric|min:-99',
+            'markup_type' => 'nullable|string|in:percentage,fixed',
             'category_id' => 'nullable|exists:categories,id',
             'default_stock' => 'nullable|integer|min:1',
             'status' => 'nullable|string|in:published,draft',
@@ -191,6 +192,7 @@ class AliExpressController extends Controller
             $profitMargin = $request->has('profit_margin_percent')
                 ? (float)$request->input('profit_margin_percent')
                 : 0.0;
+            $markupType = (string)$request->input('markup_type', 'percentage');
 
             $categoryId = $request->input('category_id') ? (int)$request->input('category_id') : null;
             $defaultStock = $request->input('default_stock') ? (int)$request->input('default_stock') : 50;
@@ -201,7 +203,8 @@ class AliExpressController extends Controller
                 $profitMargin,
                 $categoryId,
                 $defaultStock,
-                $status
+                $status,
+                $markupType
             );
 
             return response()->json([
@@ -226,6 +229,7 @@ class AliExpressController extends Controller
             'product_ids_or_urls' => 'required|array|min:1',
             'product_ids_or_urls.*' => 'required|string',
             'profit_margin_percent' => 'nullable|numeric|min:-99',
+            'markup_type' => 'nullable|string|in:percentage,fixed',
             'category_id' => 'nullable|exists:categories,id',
             'default_stock' => 'nullable|integer|min:1',
             'status' => 'nullable|string|in:published,draft',
@@ -234,6 +238,7 @@ class AliExpressController extends Controller
 
         $items = $request->input('product_ids_or_urls');
         $profitMargin = $request->has('profit_margin_percent') ? (float)$request->input('profit_margin_percent') : 0.0;
+        $markupType = (string)$request->input('markup_type', 'percentage');
         $categoryId = $request->input('category_id') ? (int)$request->input('category_id') : null;
         $defaultStock = $request->input('default_stock') ? (int)$request->input('default_stock') : 50;
         $status = $request->input('status', 'published');
@@ -253,6 +258,7 @@ class AliExpressController extends Controller
             'failed_count' => 0,
             'items_input' => $items,
             'profit_margin_percent' => $profitMargin,
+            'markup_type' => $markupType,
             'category_id' => $categoryId,
             'default_stock' => $defaultStock,
             'product_status' => $status,
@@ -293,7 +299,8 @@ class AliExpressController extends Controller
                             $batchData['completed_at'] = now()->toDateTimeString();
                         }
                         Storage::disk('local')->put($filePath, json_encode($batchData, JSON_PRETTY_PRINT));
-                    }
+                    },
+                    $markupType
                 );
 
                 return response()->json([

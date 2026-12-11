@@ -31,6 +31,8 @@ class ProductVariant extends Model
         'aliexpress_variant_sku',
         'walmart_variant_id',
         'walmart_variant_sku',
+        'alibaba_sku_id',
+        'alibaba_variant_sku',
     ];
 
     public function product()

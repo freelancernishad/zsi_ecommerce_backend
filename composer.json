@@ -37,6 +37,7 @@
             "Amazon\\": "amazon/",
             "AliExpress\\": "aliexpress/",
             "Walmart\\": "walmart/",
+            "Alibaba\\": "alibaba/",
             "Database\\Factories\\": "database/factories/",
             "Database\\Seeders\\": "database/seeders/"
         },

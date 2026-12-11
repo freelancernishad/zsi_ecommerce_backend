@@ -54,6 +54,7 @@ class ProcessBulkImportCommand extends Command
 
         $pids = $batchData['pids'];
         $profitMargin = (float) ($batchData['profit_margin_percent'] ?? 0);
+        $markupType = (string) ($batchData['markup_type'] ?? 'percentage');
         $categoryId = isset($batchData['category_id']) ? (int) $batchData['category_id'] : null;
 
         // Initialize items array if not present
@@ -119,7 +120,8 @@ class ProcessBulkImportCommand extends Command
                         }
 
                         Storage::disk('local')->put($filePath, json_encode($batchData, JSON_PRETTY_PRINT));
-                    }
+                    },
+                    $markupType
                 );
             }
 
