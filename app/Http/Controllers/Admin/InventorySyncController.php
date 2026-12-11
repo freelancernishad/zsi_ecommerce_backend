@@ -225,10 +225,16 @@ class InventorySyncController extends Controller
                     : ($result['error'] ?? 'Product resync failed.'),
                 'data' => $payload,
             ]);
-        } catch (Exception $e) {
+        } catch (\Throwable $e) {
             return response()->json([
                 'success' => false,
                 'message' => 'Retry failed: ' . $e->getMessage(),
+                'data' => [
+                    'status' => 'failed',
+                    'product_id' => (int) $productId,
+                    'error' => $e->getMessage(),
+                    'retryable' => true,
+                ],
             ], 500);
         }
     }

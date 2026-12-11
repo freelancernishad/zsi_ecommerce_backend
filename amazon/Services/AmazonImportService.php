@@ -385,6 +385,7 @@ class AmazonImportService
                 $addedVariants = [];
                 $softDisabledVariants = [];
                 $blankImageVariants = [];
+                $deferredVariants = [];
                 foreach ($amazonData['variants'] as $v) {
                     $vCost = (float) ($v['price'] ?? $costPrice);
                     if ($markupType === 'fixed') {
@@ -491,14 +492,25 @@ class AmazonImportService
                         }
                         $matched->update($payload);
                         $keptIds[] = $matched->id;
+                        $savedVariantId = $matched->id;
                     } else {
                         $created = ProductVariant::create(array_merge(['product_id' => $product->id], $payload));
                         $keptIds[] = $created->id;
+                        $savedVariantId = $created->id;
                         $addedVariants[] = [
                             'variant_id' => $created->id,
                             'asin' => $vAsin,
                             'sku' => $vSku,
                             'label' => $vLabel,
+                        ];
+                    }
+                    if (($v['title_sync_status'] ?? null) === 'deferred_budget') {
+                        $deferredVariants[] = [
+                            'variant_id' => $savedVariantId,
+                            'asin' => $vAsin,
+                            'sku' => $vSku,
+                            'label' => $vLabel,
+                            'reason' => 'deferred_by_web_time_budget',
                         ];
                     }
                 }
@@ -531,6 +543,7 @@ class AmazonImportService
                     'added' => $addedVariants,
                     'soft_disabled' => $softDisabledVariants,
                     'blank_image_variants' => $blankImageVariants,
+                    'deferred_variants' => $deferredVariants,
                 ];
             }
 

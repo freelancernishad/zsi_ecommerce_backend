@@ -1687,6 +1687,7 @@ class AmazonSmartSyncService
             $product->loadMissing('variants:id,product_id,amazon_asin');
             $knownVariantAsins = $product->variants->pluck('amazon_asin')->filter()->unique()->values()->all();
 
+            $syncStart = microtime(true);
             $importService = app(\Amazon\Services\AmazonImportService::class);
             $importService->importAmazonProduct(
                 (string) $product->amazon_asin,
@@ -1698,6 +1699,7 @@ class AmazonSmartSyncService
                 $fixed,
                 $knownVariantAsins
             );
+            $syncDurationMs = (int) round((microtime(true) - $syncStart) * 1000);
             $variantChanges = $importService->getLastSyncVariantChanges((int) $product->id);
             $this->recordApiRequests(1);
             $product->refresh();
@@ -1705,6 +1707,13 @@ class AmazonSmartSyncService
 
             $auditService = app(AmazonCatalogAuditService::class);
             $validation = $auditService->validateProduct($product);
+
+            $deferredById = [];
+            foreach (($variantChanges['deferred_variants'] ?? []) as $dv) {
+                if (!empty($dv['variant_id'])) {
+                    $deferredById[(int) $dv['variant_id']] = $dv['reason'] ?? 'deferred_by_web_time_budget';
+                }
+            }
 
             $variantResults = [];
             $failedVariants = [];
@@ -1717,6 +1726,9 @@ class AmazonSmartSyncService
                 }
                 if (!$vHasImg) {
                     $vIssues[] = 'blank_image';
+                }
+                if (isset($deferredById[(int) $v->id])) {
+                    $vIssues[] = $deferredById[(int) $v->id];
                 }
                 $vStatus = empty($vIssues) ? 'success' : 'failed';
                 $entry = [
@@ -1756,6 +1768,7 @@ class AmazonSmartSyncService
                     'engine' => $isBroken ? 'amazon_detail_view_repair' : 'amazon_direct_import_sync',
                     'trigger' => $trigger,
                     'repaired' => $isBroken,
+                    'sync_duration_ms' => $syncDurationMs,
                     'variant_results' => $variantResults,
                     'failed_variants' => $failedVariants,
                     'variant_changes' => $variantChanges,
@@ -1769,13 +1782,14 @@ class AmazonSmartSyncService
                 'supplier' => 'amazon',
                 'product_id' => $product->id,
                 'changes_detected' => $changesDetected,
+                'sync_duration_ms' => $syncDurationMs,
                 'variant_results' => $variantResults,
                 'failed_variants' => $failedVariants,
                 'variant_changes' => $variantChanges,
                 'validation' => $validation,
                 'error' => null,
             ];
-        } catch (Exception $e) {
+        } catch (\Throwable $e) {
             $errMsg = $e->getMessage();
             $isCaptcha = (bool) preg_match('/captcha|robot\s*check|automated\s*access/i', $errMsg);
             $friendlyError = $isCaptcha
@@ -1929,7 +1943,7 @@ class AmazonSmartSyncService
                     'issues' => ['blank_image_or_title'],
                 ]] : [],
             ];
-        } catch (Exception $e) {
+        } catch (\Throwable $e) {
             return [
                 'status' => 'failed',
                 'product_id' => $product->id,

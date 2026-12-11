@@ -194,4 +194,144 @@ class AmazonSyncRegressionTest extends TestCase
         $this->assertStringContainsString('Strawberry Dream', (string) $variant->fresh()->title);
         $this->assertNotEmpty($variant->fresh()->image);
     }
+
+    /**
+     * Regression: Admin Sync Now HTTP/controller path on a 55-variant product (Kitchen Mats / Swaddlers shape)
+     * must return structured JSON, commit DB updates, update Last sync, and name deferred variants with reasons.
+     */
+    public function test_admin_sync_now_path_syncs_55_variant_product_with_structured_per_variant_results(): void
+    {
+        $baseAsin = 'B0KITCH000';
+        $product = Product::create([
+            'name' => 'Kitchen Mats for Floor 2PCS, Black Kitchen Rugs',
+            'slug' => 'kitchen-mats-55v-' . uniqid(),
+            'sku' => 'AMZ-' . $baseAsin,
+            'price' => 29.99,
+            'stock_quantity' => 550,
+            'status' => 'published',
+            'is_amazon_product' => true,
+            'amazon_asin' => $baseAsin,
+            'amazon_synced_at' => now()->subDays(10),
+        ]);
+
+        $scrapedVariants = [];
+        for ($i = 1; $i <= 55; $i++) {
+            $vAsin = sprintf('B0KITCH%03d', $i);
+            $color = $i % 2 === 0 ? 'Black' : 'Grey';
+            $size = "{$i}x{$i}in";
+            \App\Models\ProductVariant::create([
+                'product_id' => $product->id,
+                'combination_label' => "{$color} / {$size}",
+                'title' => "Kitchen Mats for Floor 2PCS, {$color} {$size}",
+                'image' => "https://m.media-amazon.com/images/I/mat{$i}.jpg",
+                'price' => 29.99,
+                'stock' => 10,
+                'available_quantity' => 10,
+                'sku' => 'AMZ-' . $vAsin,
+                'amazon_asin' => $vAsin,
+            ]);
+            $scrapedVariants[] = [
+                'asin' => $vAsin,
+                'sku' => 'AMZ-' . $vAsin,
+                'title' => "{$color} / {$size}",
+                'product_title' => $i <= 52 ? "Kitchen Mats for Floor 2PCS, {$color} {$size}" : null,
+                'title_sync_status' => $i <= 52 ? 'fetched' : 'deferred_budget',
+                'price' => 24.99 + ($i * 0.1),
+                'cost_price' => 24.99 + ($i * 0.1),
+                'available' => true,
+                'stock' => 20,
+                'image' => "https://m.media-amazon.com/images/I/mat{$i}.jpg",
+                'attributes' => ['Color' => $color, 'Size' => $size],
+            ];
+        }
+
+        $scraperMock = $this->createMock(AmazonScraperService::class);
+        $scraperMock->method('getProductDetail')->willReturn([
+            'asin' => $baseAsin,
+            'title' => 'Kitchen Mats for Floor 2PCS, Black Kitchen Rugs',
+            'price' => 25.09,
+            'cost_price' => 25.09,
+            'description' => '<p>Cushioned anti-fatigue kitchen mats.</p>',
+            'images' => ['https://m.media-amazon.com/images/I/mat1.jpg'],
+            'variants' => $scrapedVariants,
+            'brand' => 'Lahome',
+            'available' => true,
+            'stock' => 20,
+        ]);
+        $this->app->instance(AmazonScraperService::class, $scraperMock);
+
+        $controller = app(\App\Http\Controllers\Admin\InventorySyncController::class);
+        $req = \Illuminate\Http\Request::create('/api/admin/settings/inventory-sync/retry-product', 'POST', [
+            'product_id' => $product->id,
+        ]);
+        $resp = $controller->retryProduct($req);
+        $json = $resp->getData(true);
+
+        $this->assertSame(200, $resp->getStatusCode());
+        $this->assertTrue($json['success']);
+        $this->assertSame('partial', $json['data']['status']);
+        $this->assertCount(55, $json['data']['variant_results']);
+        $this->assertCount(3, $json['data']['failed_variants']);
+        $this->assertContains('deferred_by_web_time_budget', $json['data']['failed_variants'][0]['issues']);
+        $this->assertNotEmpty($json['data']['last_synced_at']);
+        $this->assertNotNull($product->fresh()->amazon_synced_at);
+        $this->assertTrue(\Carbon\Carbon::parse($product->fresh()->amazon_synced_at)->greaterThan(now()->subMinutes(2)));
+
+        // Now verify single-variant retry through the exact same admin controller endpoint
+        $failedVariantId = (int) $json['data']['failed_variants'][0]['variant_id'];
+        $syncStub = $this->getMockBuilder(AmazonSmartSyncService::class)
+            ->onlyMethods(['fetchSingleVariantDataForAsin'])
+            ->getMock();
+        $syncStub->method('fetchSingleVariantDataForAsin')->willReturn(null);
+        $this->app->instance(AmazonSmartSyncService::class, $syncStub);
+
+        $retryReq = \Illuminate\Http\Request::create('/api/admin/settings/inventory-sync/retry-product', 'POST', [
+            'product_id' => $product->id,
+            'variant_id' => $failedVariantId,
+        ]);
+        $retryResp = $controller->retryProduct($retryReq);
+        $retryJson = $retryResp->getData(true);
+
+        $this->assertSame(200, $retryResp->getStatusCode());
+        $this->assertTrue($retryJson['success']);
+        $this->assertSame('success', $retryJson['data']['status']);
+        $this->assertSame($failedVariantId, $retryJson['data']['variant_id']);
+        $this->assertEmpty($retryJson['data']['failed_variants']);
+    }
+
+    /**
+     * Regression: Forced extraction timeout or PHP Throwable during admin Sync Now
+     * must return a structured JSON error with the actual reason (never a generic banner or HTML 500).
+     */
+    public function test_admin_sync_now_surfaces_named_honest_error_on_forced_extraction_failure(): void
+    {
+        $product = Product::create([
+            'name' => 'JLab Go Air Pop+ True Wireless Earbuds',
+            'slug' => 'jlab-err-test-' . uniqid(),
+            'sku' => 'AMZ-B0JLABERR1',
+            'price' => 24.99,
+            'stock_quantity' => 40,
+            'status' => 'published',
+            'is_amazon_product' => true,
+            'amazon_asin' => 'B0JLABERR1',
+        ]);
+
+        $scraperMock = $this->createMock(AmazonScraperService::class);
+        $scraperMock->method('getProductDetail')->willThrowException(
+            new \TypeError('Simulated upstream extraction TypeError on B0JLABERR1')
+        );
+        $this->app->instance(AmazonScraperService::class, $scraperMock);
+
+        $controller = app(\App\Http\Controllers\Admin\InventorySyncController::class);
+        $req = \Illuminate\Http\Request::create('/api/admin/settings/inventory-sync/retry-product', 'POST', [
+            'product_id' => $product->id,
+        ]);
+        $resp = $controller->retryProduct($req);
+        $json = $resp->getData(true);
+
+        $this->assertFalse($json['success']);
+        $this->assertSame('failed', $json['data']['status']);
+        $this->assertStringContainsString('Simulated upstream extraction TypeError on B0JLABERR1', (string) $json['message']);
+        $this->assertTrue((bool) ($json['data']['retryable'] ?? false));
+    }
 }

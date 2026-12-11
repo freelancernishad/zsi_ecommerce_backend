@@ -246,8 +246,13 @@ class AmazonScraperService
         }
 
         $html = '';
-        $prefetchedVariantData = ['prices' => [], 'avail' => []];
+        $prefetchedVariantData = ['prices' => [], 'avail' => [], 'titles' => []];
         $brightDataFailed = false;
+        $isWeb = PHP_SAPI !== 'cli';
+        // Single end-to-end wall-clock budget across Phase 1 + main fallback + variant enrichment
+        // so high-variant products (22–110+ variants) ALWAYS finish and commit cleanly before
+        // Nginx (60s) / Cloudflare (100s 524) gateway timeouts.
+        $syncDeadline = microtime(true) + ($isWeb ? 22.0 : 180.0);
 
         // 1. Try Bright Data Web Unlocker if configured and active
         // If known variant ASINs are provided, fetch main ASIN + siblings in a single parallel batch
@@ -260,13 +265,15 @@ class AmazonScraperService
                     $siblingAsins[$clean] = true;
                 }
             }
-            $siblingList = array_slice(array_keys($siblingAsins), 0, 19);
+            $siblingCap = $isWeb ? 9 : 19;
+            $phase1Timeout = $isWeb ? 12 : 25;
+            $siblingList = array_slice(array_keys($siblingAsins), 0, $siblingCap);
 
             if (!empty($siblingList)) {
                 $country = $this->resolveBrightDataCountry($url);
                 $poolAsins = array_merge([strtoupper($asin)], $siblingList);
                 try {
-                    $responses = Http::pool(function (\Illuminate\Http\Client\Pool $pool) use ($poolAsins, $host, $country) {
+                    $responses = Http::pool(function (\Illuminate\Http\Client\Pool $pool) use ($poolAsins, $host, $country, $phase1Timeout) {
                         foreach ($poolAsins as $pAsin) {
                             $pUrl = "https://{$host}/dp/{$pAsin}?th=1&psc=1";
                             if ($host === 'www.amazon.com') {
@@ -277,7 +284,7 @@ class AmazonScraperService
                                     'Authorization' => 'Bearer ' . $this->brightdataApiKey,
                                     'Content-Type' => 'application/json',
                                 ])
-                                ->timeout(25)
+                                ->timeout($phase1Timeout)
                                 ->post('https://api.brightdata.com/request', [
                                     'zone' => $this->brightdataZone,
                                     'url' => $pUrl,
@@ -304,6 +311,10 @@ class AmazonScraperService
                         if (empty($sBody) || str_contains($sBody, 'validateCaptcha') || str_contains($sBody, 'Robot Check')) {
                             continue;
                         }
+                        $sTitle = $this->extractTitleFromHtml($sBody);
+                        if ($sTitle !== null) {
+                            $prefetchedVariantData['titles'][$sAsin] = $sTitle;
+                        }
                         $sPrice = $this->extractPriceFromHtml($sBody, $sAsin, false);
                         if ($sPrice > 0) {
                             $prefetchedVariantData['prices'][$sAsin] = $sPrice;
@@ -312,16 +323,22 @@ class AmazonScraperService
                             $prefetchedVariantData['avail'][$sAsin] = false;
                         }
                     }
-                } catch (Exception $e) {
+                } catch (\Throwable $e) {
                     // Fall through to standard single-page fetch below
                 }
             }
 
             if (empty($html)) {
-                for ($attempt = 1; $attempt <= 3; $attempt++) {
+                $maxMainAttempts = $isWeb ? 1 : 3;
+                for ($attempt = 1; $attempt <= $maxMainAttempts; $attempt++) {
+                    $remaining = $syncDeadline - microtime(true);
+                    if ($isWeb && $remaining < 3.0) {
+                        break;
+                    }
+                    $reqTimeout = $isWeb ? (int) max(4, min(12, floor($remaining))) : 45;
                     try {
-                        $candidateHtml = $this->scrapeWithBrightData($url);
-                    } catch (Exception $e) {
+                        $candidateHtml = $this->scrapeWithBrightData($url, $reqTimeout, !$isWeb);
+                    } catch (\Throwable $e) {
                         $candidateHtml = '';
                     }
 
@@ -334,7 +351,9 @@ class AmazonScraperService
                         break;
                     }
 
-                    usleep(300000);
+                    if ($attempt < $maxMainAttempts) {
+                        usleep(300000);
+                    }
                 }
             }
         }
@@ -344,7 +363,11 @@ class AmazonScraperService
             if ($this->brightdataApiKey && $this->brightdataZone) {
                 $brightDataFailed = true;
             }
-            $html = $this->scrapeWithHttp($url);
+            $remaining = $syncDeadline - microtime(true);
+            if (!$isWeb || $remaining >= 3.0) {
+                $httpTimeout = $isWeb ? (int) max(4, min(10, floor($remaining))) : 20;
+                $html = $this->scrapeWithHttp($url, $isWeb ? 1 : 3, $httpTimeout);
+            }
         }
 
         // 3. Check for 404 / Not Found
@@ -353,12 +376,12 @@ class AmazonScraperService
         }
 
         if (empty($html)) {
-            throw new Exception("Unable to scrape Amazon product page for ASIN: {$asin}. The connection may be temporarily restricted by Amazon.", 429);
+            throw new Exception("Unable to scrape Amazon product page for ASIN: {$asin}. The upstream request timed out or was temporarily restricted by Amazon.", 429);
         }
 
         // 4. Parse HTML content into structured Product Array
         $allowLocalGrocery = $this->isLocalGroceryOnlyHtml($html);
-        $parsed = $this->parseAmazonHtml($html, $url, $asin, $allowLocalGrocery, $prefetchedVariantData, !$brightDataFailed);
+        $parsed = $this->parseAmazonHtml($html, $url, $asin, $allowLocalGrocery, $prefetchedVariantData, !$brightDataFailed, $syncDeadline);
 
         if (empty($parsed['title'])) {
             throw new Exception("Could not extract product specifications for ASIN: {$asin}. Amazon may have presented a CAPTCHA checkpoint.", 422);
@@ -389,7 +412,7 @@ class AmazonScraperService
     /**
      * Scrape page HTML using Bright Data Web Unlocker API
      */
-    protected function scrapeWithBrightData(string $url): string
+    protected function scrapeWithBrightData(string $url, int $timeoutSeconds = 45, bool $allowJsonFallback = true): string
     {
         if (empty($this->brightdataApiKey) || empty($this->brightdataZone)) {
             return '';
@@ -401,7 +424,7 @@ class AmazonScraperService
             $response = Http::withHeaders([
                 'Authorization' => 'Bearer ' . $this->brightdataApiKey,
                 'Content-Type' => 'application/json',
-            ])->timeout(45)->post("https://api.brightdata.com/request", [
+            ])->timeout($timeoutSeconds)->post("https://api.brightdata.com/request", [
                 'zone' => $this->brightdataZone,
                 'url' => $url,
                 'country' => $country,
@@ -413,11 +436,11 @@ class AmazonScraperService
             }
 
             // If raw returned 200 with empty body, retry once with format=json to inspect/extract envelope
-            if ($response->successful() && empty($response->body())) {
+            if ($allowJsonFallback && $response->successful() && empty($response->body())) {
                 $jsonRes = Http::withHeaders([
                     'Authorization' => 'Bearer ' . $this->brightdataApiKey,
                     'Content-Type' => 'application/json',
-                ])->timeout(45)->post("https://api.brightdata.com/request", [
+                ])->timeout($timeoutSeconds)->post("https://api.brightdata.com/request", [
                     'zone' => $this->brightdataZone,
                     'url' => $url,
                     'country' => $country,
@@ -448,7 +471,7 @@ class AmazonScraperService
     /**
      * Scrape page HTML using HTTP request with realistic desktop headers and anti-bot retry
      */
-    protected function scrapeWithHttp(string $url): string
+    protected function scrapeWithHttp(string $url, int $maxAttempts = 3, int $timeoutSeconds = 20): string
     {
         $userAgents = [
             'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
@@ -458,7 +481,7 @@ class AmazonScraperService
             'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36 Edg/124.0.0.0',
         ];
 
-        for ($attempt = 1; $attempt <= 3; $attempt++) {
+        for ($attempt = 1; $attempt <= max(1, $maxAttempts); $attempt++) {
             $randomUserAgent = $userAgents[array_rand($userAgents)];
 
             try {
@@ -478,7 +501,7 @@ class AmazonScraperService
                     'Sec-Fetch-Site' => 'none',
                     'Sec-Fetch-User' => '?1',
                     'Upgrade-Insecure-Requests' => '1',
-                ])->timeout(20)->get($url);
+                ])->timeout($timeoutSeconds)->get($url);
 
                 if ($response->status() === 404) {
                     return '404';
@@ -505,7 +528,7 @@ class AmazonScraperService
     /**
      * Parse raw Amazon HTML string into structured Product Data Array
      */
-    protected function parseAmazonHtml(string $html, string $url, string $asin, bool $allowLocalGrocery = false, array $prefetchedVariantData = [], bool $allowBrightDataEnrich = true): array
+    protected function parseAmazonHtml(string $html, string $url, string $asin, bool $allowLocalGrocery = false, array $prefetchedVariantData = [], bool $allowBrightDataEnrich = true, ?float $syncDeadline = null): array
     {
         libxml_use_internal_errors(true);
         $dom = new DOMDocument();
@@ -664,7 +687,7 @@ class AmazonScraperService
 
         // 7b. Enrich per-variant prices when Amazon omits them from initial HTML (e.g. slotsFetched: false)
         $host = parse_url($url, PHP_URL_HOST) ?: 'www.amazon.com';
-        $variants = $this->enrichVariantPrices($variants, $asin, $price, $host, $prefetchedVariantData, $allowBrightDataEnrich);
+        $variants = $this->enrichVariantPrices($variants, $asin, $price, $host, $prefetchedVariantData, $allowBrightDataEnrich, $syncDeadline);
 
         // Attach current page's full product title to the matching variant if not already set
         if ($title !== '' && !empty($variants)) {
@@ -2050,7 +2073,7 @@ class AmazonScraperService
      * When Amazon omits per-variant prices from the initial HTML (e.g. slotsFetched: false),
      * fetch the real price for each distinct variant ASIN concurrently in batches using Http::pool().
      */
-    protected function enrichVariantPrices(array $variants, string $currentAsin, float $basePrice, string $host = 'www.amazon.com', array $prefetchedVariantData = [], bool $allowBrightData = true): array
+    protected function enrichVariantPrices(array $variants, string $currentAsin, float $basePrice, string $host = 'www.amazon.com', array $prefetchedVariantData = [], bool $allowBrightData = true, ?float $syncDeadline = null): array
     {
         if (empty($variants)) {
             return $variants;
@@ -2109,8 +2132,11 @@ class AmazonScraperService
             'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36 Edg/124.0.0.0',
         ];
 
-        $fetchBatch = function (array $batch, bool $viaBrightData, string $ua) use ($host, $country): array {
-            return Http::pool(function (\Illuminate\Http\Client\Pool $pool) use ($batch, $host, $viaBrightData, $country, $ua) {
+        $isWeb = PHP_SAPI !== 'cli';
+        $enrichmentDeadline = $syncDeadline ?? (microtime(true) + ($isWeb ? 22.0 : 180.0));
+
+        $fetchBatch = function (array $batch, bool $viaBrightData, string $ua, int $batchTimeout) use ($host, $country): array {
+            return Http::pool(function (\Illuminate\Http\Client\Pool $pool) use ($batch, $host, $viaBrightData, $country, $ua, $batchTimeout) {
                 foreach ($batch as $vAsin) {
                     $vUrl = "https://{$host}/dp/{$vAsin}?th=1&psc=1";
                     if ($host === 'www.amazon.com') {
@@ -2122,7 +2148,7 @@ class AmazonScraperService
                                 'Authorization' => 'Bearer ' . $this->brightdataApiKey,
                                 'Content-Type' => 'application/json',
                             ])
-                            ->timeout(15)
+                            ->timeout($batchTimeout)
                             ->post('https://api.brightdata.com/request', [
                                 'zone' => $this->brightdataZone,
                                 'url' => $vUrl,
@@ -2145,14 +2171,14 @@ class AmazonScraperService
                                 'Sec-Fetch-User' => '?1',
                                 'Upgrade-Insecure-Requests' => '1',
                             ])
-                            ->timeout(18)
+                            ->timeout($batchTimeout)
                             ->get($vUrl);
                     }
                 }
             });
         };
 
-        $processBatchResponses = function (array $batch, array $responses, bool $viaBrightData) use (&$fetchedPrices, &$fetchedAvail, &$fetchedTitles, $host): int {
+        $processBatchResponses = function (array $batch, array $responses, bool $viaBrightData) use (&$fetchedPrices, &$fetchedAvail, &$fetchedTitles, $host, $isWeb, $enrichmentDeadline): int {
             $usableCount = 0;
             foreach ($batch as $vAsin) {
                 $resp = $responses[$vAsin] ?? null;
@@ -2171,9 +2197,10 @@ class AmazonScraperService
                 }
 
                 $parsedPrice = $this->extractPriceFromHtml($body, $vAsin, false);
-                if ($parsedPrice <= 0 && $viaBrightData && $this->isLocalGroceryOnlyHtml($body)) {
+                // Never run a blocking 45s per-variant BrightData grocery retry inside a web request
+                if ($parsedPrice <= 0 && $viaBrightData && !$isWeb && ($enrichmentDeadline - microtime(true)) > 15.0 && $this->isLocalGroceryOnlyHtml($body)) {
                     $vUrl = "https://{$host}/dp/{$vAsin}?th=1&psc=1" . ($host === 'www.amazon.com' ? '&language=en_US&currency=USD' : '');
-                    $retryBody = $this->scrapeWithBrightData($vUrl);
+                    $retryBody = $this->scrapeWithBrightData($vUrl, 15, false);
                     if (!empty($retryBody) && !str_contains($retryBody, 'validateCaptcha') && !str_contains($retryBody, 'Robot Check')) {
                         $body = $retryBody;
                         $parsedPrice = $this->extractPriceFromHtml($body, $vAsin, false);
@@ -2218,15 +2245,18 @@ class AmazonScraperService
         $offset = 0;
         $totalTargets = count($targetAsins);
         $batchIndex = 0;
-        // Enforce a strict wall-clock budget under web requests so 22-110+ variant products
-        // (e.g. #3675, #3283, #3259, #2119, #2107) NEVER hit Nginx/Cloudflare 60s-100s 504/524 timeouts.
-        $enrichmentDeadline = microtime(true) + (PHP_SAPI === 'cli' ? 180.0 : 28.0);
+        $budgetExhausted = false;
         while ($offset < $totalTargets) {
-            if (microtime(true) >= $enrichmentDeadline) {
-                Log::info("Amazon variant price enrichment reached time budget after {$offset}/{$totalTargets} ASINs; completing sync with resolved fallback for remaining variants.");
+            $remaining = $enrichmentDeadline - microtime(true);
+            if ($remaining < 3.0) {
+                $budgetExhausted = true;
+                Log::info("Amazon variant price enrichment reached end-to-end time budget after {$offset}/{$totalTargets} ASINs; deferring remaining variants cleanly.");
                 break;
             }
-            $chunkSize = $useBrightData ? 20 : 8;
+            $batchTimeout = $isWeb
+                ? (int) max(4, min(10, floor($remaining - 1.5)))
+                : ($useBrightData ? 15 : 18);
+            $chunkSize = $useBrightData ? ($isWeb ? 12 : 20) : 8;
             $batch = array_slice($targetAsins, $offset, $chunkSize);
             $offset += count($batch);
             if ($batchIndex > 0 && !$useBrightData) {
@@ -2236,50 +2266,58 @@ class AmazonScraperService
 
             try {
                 $ua = $userAgents[$batchIndex % count($userAgents)];
-                $responses = $fetchBatch($batch, $useBrightData, $ua);
+                $responses = $fetchBatch($batch, $useBrightData, $ua, $batchTimeout);
                 $usable = $processBatchResponses($batch, $responses, $useBrightData);
 
-                if ($useBrightData && $usable === 0 && microtime(true) < $enrichmentDeadline) {
+                if ($useBrightData && $usable === 0 && ($enrichmentDeadline - microtime(true)) >= 5.0) {
                     $useBrightData = false;
                     foreach (array_chunk($batch, 8) as $subIdx => $subBatch) {
-                        if (microtime(true) >= $enrichmentDeadline) {
+                        $subRem = $enrichmentDeadline - microtime(true);
+                        if ($subRem < 3.0) {
+                            $budgetExhausted = true;
                             break;
                         }
                         if ($subIdx > 0) {
                             usleep(250000);
                         }
-                        $subResponses = $fetchBatch($subBatch, false, $userAgents[($batchIndex + $subIdx) % count($userAgents)]);
+                        $subTimeout = $isWeb ? (int) max(4, min(8, floor($subRem - 1.0))) : 18;
+                        $subResponses = $fetchBatch($subBatch, false, $userAgents[($batchIndex + $subIdx) % count($userAgents)], $subTimeout);
                         $processBatchResponses($subBatch, $subResponses, false);
                     }
                 }
-            } catch (Exception $e) {
+            } catch (\Throwable $e) {
                 Log::warning('Amazon variant price enrichment batch failed: ' . $e->getMessage());
             }
         }
 
-        // Single retry pass for unresolved ASINs ONLY if we still have wall-clock budget remaining
+        // Single retry pass for unresolved ASINs ONLY if we still have >= 5s of wall-clock budget remaining
         $unresolvedAsins = array_values(array_filter(
             $targetAsins,
             fn(string $a) => !isset($fetchedPrices[$a]) && !array_key_exists($a, $fetchedAvail)
         ));
-        if (!empty($unresolvedAsins) && microtime(true) < $enrichmentDeadline) {
-            $retryTargets = array_slice($unresolvedAsins, 0, 12);
+        if (!empty($unresolvedAsins) && ($enrichmentDeadline - microtime(true)) >= 5.0) {
+            $retryTargets = array_slice($unresolvedAsins, 0, $isWeb ? 8 : 12);
             foreach (array_chunk($retryTargets, 4) as $rIdx => $rBatch) {
-                if (microtime(true) >= $enrichmentDeadline) {
+                $rRem = $enrichmentDeadline - microtime(true);
+                if ($rRem < 3.5) {
+                    $budgetExhausted = true;
                     break;
                 }
-                usleep(500000);
+                usleep(300000);
                 try {
                     $ua = $userAgents[($rIdx + 2) % count($userAgents)];
-                    $rResponses = $fetchBatch($rBatch, $useBrightData, $ua);
+                    $rTimeout = $isWeb ? (int) max(4, min(8, floor($rRem - 1.0))) : 15;
+                    $rResponses = $fetchBatch($rBatch, $useBrightData, $ua, $rTimeout);
                     $processBatchResponses($rBatch, $rResponses, $useBrightData);
-                } catch (Exception $e) {
+                } catch (\Throwable $e) {
                     Log::warning('Amazon variant price enrichment retry batch failed: ' . $e->getMessage());
                 }
             }
+        } elseif (!empty($unresolvedAsins) && $isWeb) {
+            $budgetExhausted = true;
         }
 
-        if (empty($fetchedPrices) && empty($fetchedAvail) && empty($fetchedTitles)) {
+        if (empty($fetchedPrices) && empty($fetchedAvail) && empty($fetchedTitles) && !$budgetExhausted) {
             return $variants;
         }
 
@@ -2289,7 +2327,9 @@ class AmazonScraperService
                 $v['product_title'] = $fetchedTitles[$vAsin];
                 $v['title_sync_status'] = 'fetched';
             } elseif (isset($asinsToFetch[$vAsin]) && empty($v['product_title'])) {
-                $v['title_sync_status'] = 'failed';
+                $v['title_sync_status'] = $budgetExhausted ? 'deferred_budget' : 'failed';
+            } elseif (isset($asinsToFetch[$vAsin]) && !isset($fetchedPrices[$vAsin]) && !array_key_exists($vAsin, $fetchedAvail) && $budgetExhausted) {
+                $v['title_sync_status'] = 'deferred_budget';
             }
             if (isset($fetchedPrices[$vAsin])) {
                 $v['price'] = $fetchedPrices[$vAsin];
