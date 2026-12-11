@@ -57,6 +57,7 @@ class AlibabaImportService
                 'description' => $description,
                 'short_description' => Str::limit(strip_tags($description), 250),
                 'cost_per_item' => $basePrice,
+                'supplier_shipping_cost' => round((float) ($detail['shipping_fee'] ?? 0), 2),
                 'sync_markup_type' => $resolvedMarkupType,
                 'sync_markup_value' => round((float) $margin, 2),
                 'price' => $sellingPrice,
@@ -101,6 +102,7 @@ class AlibabaImportService
                         'product_id' => $product->id,
                         'combination_label' => (string) ($variantData['title'] ?? 'Option ' . ($vIdx + 1)),
                         'price' => $vPrice,
+                        'supplier_shipping_cost' => round((float) ($variantData['shipping_fee'] ?? $detail['shipping_fee'] ?? 0), 2),
                         'sku' => 'ALB-' . $alibabaId . '-' . $vSkuId,
                         'available_quantity' => $vStock,
                         'stock' => $vStock,
@@ -115,6 +117,7 @@ class AlibabaImportService
                     'combination_label' => 'Default',
                     'sku' => $product->sku,
                     'price' => $sellingPrice,
+                    'supplier_shipping_cost' => round((float) ($detail['shipping_fee'] ?? 0), 2),
                     'stock' => $stockQty,
                     'available_quantity' => $stockQty,
                 ]);

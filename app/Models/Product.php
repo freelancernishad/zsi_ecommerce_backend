@@ -83,6 +83,7 @@ class Product extends Model
         'alibaba_synced_at',
         'alibaba_supplier_name',
         'alibaba_moq',
+        'supplier_shipping_cost',
     ];
 
     public function brand()

@@ -52,6 +52,9 @@ class AlibabaInventoryService
                 $product->cost_per_item = $costPrice;
                 $product->price = $calcRetail($costPrice);
             }
+            if (isset($live['shipping_fee'])) {
+                $product->supplier_shipping_cost = round((float) $live['shipping_fee'], 2);
+            }
 
             // Update per-variant live stock & price
             $variantMap = [];
@@ -69,6 +72,9 @@ class AlibabaInventoryService
                         $vData = $variantMap[$sid];
                         if ((float) ($vData['price'] ?? 0) > 0) {
                             $variant->price = $calcRetail((float) $vData['price']);
+                        }
+                        if (isset($vData['shipping_fee'])) {
+                            $variant->supplier_shipping_cost = round((float) $vData['shipping_fee'], 2);
                         }
                         $vStock = max(0, (int) ($vData['stock'] ?? 0));
                         $variant->stock = $vStock;

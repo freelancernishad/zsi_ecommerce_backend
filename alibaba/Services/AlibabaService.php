@@ -291,10 +291,12 @@ class AlibabaService
         return [
             'product_id' => $productId,
             'price' => (float) ($detail['price'] ?? 0),
+            'shipping_fee' => (float) ($detail['shipping_fee'] ?? 0),
             'stock' => max(0, (int) $totalStock),
             'variants' => array_map(fn ($v) => [
                 'sku_id' => (string) ($v['sku_id'] ?? ''),
                 'price' => (float) ($v['price'] ?? 0),
+                'shipping_fee' => (float) ($v['shipping_fee'] ?? 0),
                 'stock' => max(0, (int) ($v['stock'] ?? 0)),
             ], (array) ($detail['variants'] ?? [])),
         ];

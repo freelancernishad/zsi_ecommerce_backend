@@ -33,6 +33,7 @@ class ProductVariant extends Model
         'walmart_variant_sku',
         'alibaba_sku_id',
         'alibaba_variant_sku',
+        'supplier_shipping_cost',
     ];
 
     public function product()
