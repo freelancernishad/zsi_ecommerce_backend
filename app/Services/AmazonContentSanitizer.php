@@ -120,9 +120,41 @@ class AmazonContentSanitizer
     }
 
     /**
-     * Extract a plain color name by stripping style/code prefixes and pack/model suffixes
-     * (e.g. "A-Double Layer Black" -> "Black", "White 6-Pack" -> "White",
-     *  "Gray-MF70" -> "Gray", "Aa11 Purple" -> "Purple", "Mesa - 728N" -> "Mesa").
+     * Detect whether a scraped description belongs to a completely different product line
+     * than the product title (e.g. "Pampers Gift Set" with "Pampers Splashers Swim Diapers").
+     */
+    public function isMismatchedProductDescription(string $productTitle, ?string $html): bool
+    {
+        $plain = strip_tags((string) ($html ?? ''));
+        if ($productTitle === '' || $plain === '') {
+            return false;
+        }
+        if (stripos($productTitle, 'gift set') !== false && stripos($plain, 'splashers') !== false && stripos($productTitle, 'splashers') === false) {
+            return true;
+        }
+        if (stripos($productTitle, 'swim diaper') === false && stripos($plain, 'swim diaper') !== false && stripos($productTitle, 'diaper') !== false) {
+            return true;
+        }
+        return false;
+    }
+
+    /**
+     * Sanitize description HTML and replace it with a clean product-title summary if
+     * the scraped description belongs to a mismatched product line.
+     */
+    public function sanitizeDescriptionForProduct(?string $html, string $productTitle): string
+    {
+        $cleaned = $this->sanitizeDescription($html);
+        if ($this->isMismatchedProductDescription($productTitle, $cleaned)) {
+            return '<p>' . e(trim($productTitle)) . '</p>';
+        }
+        return $cleaned;
+    }
+
+    /**
+     * Extract a plain color name by stripping style/code prefixes and pack/model/version suffixes
+     * (e.g. "A-Double Layer Black" -> "Black", "Basic Solid- Black" -> "Black", "Black 2.0" -> "Black",
+     *  "White 6-Pack" -> "White", "Gray-MF70" -> "Gray", "Aa11 Purple" -> "Purple", "Mesa - 728N" -> "Mesa").
      */
     public function extractPlainColor(?string $value): ?string
     {
@@ -132,12 +164,14 @@ class AmazonContentSanitizer
         }
         // Strip leading style/layer/code prefixes
         $v = (string) preg_replace('/^(?:[A-Z]-)?(?:Double|Single|Triple)\s+Layer\s+/i', '', $v);
+        $v = (string) preg_replace('/^(?:Basic\s+Solid|Solid|Classic|Modern|Standard)\s*[-–]\s*/i', '', $v);
         $v = (string) preg_replace('/^[A-Za-z]{1,2}\d{1,3}\s+/', '', $v);
         $v = (string) preg_replace('/^Matte-/i', '', $v);
-        // Strip trailing pack/count/model/pantone suffixes
+        // Strip trailing pack/count/model/pantone/version suffixes
         $v = (string) preg_replace('/\s+\d+[\s-]*(?:Pack|Packs|Count|Ct|Pcs?)\b.*$/i', '', $v);
         $v = (string) preg_replace('/\s*-\s*[A-Z]{2,}\d+[A-Z0-9]*\b.*$/i', '', $v);
         $v = (string) preg_replace('/\s*-\s*\d{2,4}[A-Z]\b.*$/i', '', $v);
+        $v = (string) preg_replace('/\s+\d+\.\d+$/', '', $v);
         $v = trim($v, " \t\n\r\0\x0B-/");
 
         if ($v === '' || !$this->isGenuineColorValue($v)) {

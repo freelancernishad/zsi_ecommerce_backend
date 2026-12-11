@@ -165,6 +165,7 @@ class InventorySyncController extends Controller
     public function retryProduct(Request $request)
     {
         $productId = $request->input('product_id');
+        $variantId = $request->filled('variant_id') ? (int) $request->input('variant_id') : null;
         $logId = $request->input('log_id');
 
         if (!$productId && $logId) {
@@ -180,7 +181,12 @@ class InventorySyncController extends Controller
         }
 
         try {
-            $result = $this->syncService->syncProductById((int)$productId);
+            if ($variantId !== null) {
+                $targetProduct = Product::with(['variants', 'images'])->findOrFail((int) $productId);
+                $result = app(\App\Services\AmazonSmartSyncService::class)->syncSingleVariantManual($targetProduct, $variantId);
+            } else {
+                $result = $this->syncService->syncProductById((int)$productId);
+            }
             $freshProduct = Product::find((int)$productId);
             $cooldownHours = InventorySyncService::DETAIL_VIEW_COOLDOWN_HOURS;
 

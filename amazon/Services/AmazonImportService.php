@@ -250,7 +250,10 @@ class AmazonImportService
             $reviewCount = max(0, (int) ($amazonData['review_count'] ?? 0));
 
             $sanitizer = app(\App\Services\AmazonContentSanitizer::class);
-            $cleanDescription = $sanitizer->sanitizeDescription($amazonData['description'] ?? '');
+            $cleanDescription = $sanitizer->sanitizeDescriptionForProduct(
+                $amazonData['description'] ?? '',
+                (string) ($amazonData['title'] ?? '')
+            );
 
             $productPayload = [
                 'name' => $amazonData['title'],

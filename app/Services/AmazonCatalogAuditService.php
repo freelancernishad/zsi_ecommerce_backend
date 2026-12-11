@@ -205,6 +205,9 @@ class AmazonCatalogAuditService
             'products_desc_asin_stale_or_wrong' => 0,
             'products_desc_script_or_junk' => 0,
             'products_slash_option_values' => 0,
+            'products_generic_selector_labels' => 0,
+            'products_high_variant_timeout_risk' => 0,
+            'variants_duplicated_title_option' => 0,
             'variants_stock_avail_neq_stock' => 0,
             'variants_low_stock_scarcity' => 0,
             'variants_suspicious_fallback_price' => 0,
@@ -264,18 +267,28 @@ class AmazonCatalogAuditService
 
             $rawOpts = is_array($p->variant_options) ? $p->variant_options : json_decode((string) $p->variant_options, true);
             $hasSlashOpt = false;
+            $hasGenericLabel = false;
             if (is_array($rawOpts)) {
                 foreach ($rawOpts as $o) {
+                    $oName = trim((string) ($o['name'] ?? ''));
+                    if (preg_match('/^(?:option\s*\d+|\d+)$/i', $oName)) {
+                        $hasGenericLabel = true;
+                    }
                     foreach (($o['values'] ?? []) as $val) {
                         if (str_contains((string) $val, '/')) {
                             $hasSlashOpt = true;
-                            break 2;
                         }
                     }
                 }
             }
             if ($hasSlashOpt) {
                 $summary['products_slash_option_values']++;
+            }
+            if ($hasGenericLabel) {
+                $summary['products_generic_selector_labels']++;
+            }
+            if ($p->variants->count() >= 20) {
+                $summary['products_high_variant_timeout_risk']++;
             }
 
             $specsColor = $this->extractDescriptionSpecsColor($desc);
@@ -348,6 +361,12 @@ class AmazonCatalogAuditService
                     $resolvedCheck = $this->titleResolver->validateVariantTitle($resolvedTitleInfo['title'], $optVals, $siblingDims, $parentTitle);
                     if (!$resolvedCheck['valid']) {
                         $summary['variants_title_token_conflicts_resolved']++;
+                        foreach ($resolvedCheck['conflicts'] as $cf) {
+                            if (str_starts_with($cf, 'duplicated_option_token:')) {
+                                $summary['variants_duplicated_title_option']++;
+                                break;
+                            }
+                        }
                     }
                 }
 

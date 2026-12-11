@@ -1849,6 +1849,116 @@ class AmazonSmartSyncService
     }
 
     /**
+     * Retry syncing a single failed variant by variant_id (e.g. after a 28/29 partial sync).
+     */
+    public function syncSingleVariantManual(Product $product, int $variantId): array
+    {
+        $product->loadMissing(['variants', 'images']);
+        $variant = $product->variants->firstWhere('id', $variantId);
+        if (!$variant) {
+            return [
+                'status' => 'failed',
+                'product_id' => $product->id,
+                'variant_id' => $variantId,
+                'error' => "Variant #{$variantId} not found on product #{$product->id}.",
+            ];
+        }
+
+        $config = $this->getConfig();
+        $vAsin = strtoupper(trim((string) ($variant->amazon_asin ?: $product->amazon_asin)));
+        $titleResolver = app(AmazonVariantTitleResolver::class);
+        $siblingDims = $titleResolver->extractSiblingOptionsByDimension($product);
+
+        try {
+            $fetched = $this->fetchSingleVariantDataForAsin($vAsin, $config);
+            if ($fetched) {
+                $this->applyVariantPriceStockMap($product, [$vAsin => $fetched], $config, true);
+            }
+
+            $variant->refresh();
+            $optVals = $titleResolver->extractVariantOptionValues($variant);
+            $resolved = $titleResolver->resolve(
+                $variant->title ?: null,
+                (string) ($product->name ?? ''),
+                $optVals,
+                $siblingDims
+            );
+            $dirty = false;
+            if ($resolved['title'] !== '' && $resolved['title'] !== (string) ($variant->title ?? '')) {
+                $variant->title = Str::limit($resolved['title'], 500, '');
+                $dirty = true;
+            }
+            if (trim((string) ($variant->image ?? '')) === '') {
+                $fallbackImg = $product->images->first()?->image_path;
+                if (!empty($fallbackImg)) {
+                    $variant->image = $fallbackImg;
+                    $dirty = true;
+                }
+            }
+            if ($dirty) {
+                $variant->save();
+            }
+
+            $product->refresh();
+            $hasIssues = trim((string) ($variant->title ?? '')) === '' || trim((string) ($variant->image ?? '')) === '';
+
+            return [
+                'status' => $hasIssues ? 'partial' : 'success',
+                'product_id' => $product->id,
+                'variant_id' => $variant->id,
+                'asin' => $vAsin,
+                'name' => $product->name,
+                'new_price' => (float) $product->price,
+                'new_stock' => (int) $product->stock_quantity,
+                'variant_results' => [[
+                    'variant_id' => $variant->id,
+                    'asin' => $vAsin,
+                    'sku' => $variant->sku,
+                    'label' => $variant->combination_label,
+                    'title' => $variant->title,
+                    'has_image' => trim((string) ($variant->image ?? '')) !== '',
+                    'price' => (float) $variant->price,
+                    'stock' => (int) ($variant->available_quantity ?: $variant->stock),
+                    'status' => $hasIssues ? 'failed' : 'success',
+                    'issues' => $hasIssues ? ['blank_image_or_title'] : [],
+                ]],
+                'failed_variants' => $hasIssues ? [[
+                    'variant_id' => $variant->id,
+                    'asin' => $vAsin,
+                    'label' => $variant->combination_label,
+                    'issues' => ['blank_image_or_title'],
+                ]] : [],
+            ];
+        } catch (Exception $e) {
+            return [
+                'status' => 'failed',
+                'product_id' => $product->id,
+                'variant_id' => $variant->id,
+                'asin' => $vAsin,
+                'name' => $product->name,
+                'error' => $e->getMessage(),
+                'retryable' => true,
+            ];
+        }
+    }
+
+    protected function fetchSingleVariantDataForAsin(string $asin, array $config): ?array
+    {
+        if ($asin === '') {
+            return null;
+        }
+        $url = "https://www.amazon.com/dp/{$asin}?th=1&psc=1";
+        $data = $this->fetchViaDirectHttp($asin, $url, $config);
+        if (!$data && $config['sync_provider'] !== 'direct_http') {
+            $data = $this->fetchViaBrightDataLightweight($asin, $url, $config);
+            if ($data) {
+                $this->recordApiRequests(1);
+            }
+        }
+        return $data ?: null;
+    }
+
+    /**
      * Sync a single Amazon product using the active provider.
      */
     protected function syncSingleProductWithProvider(Product $product, array $config, array $logMeta = []): array

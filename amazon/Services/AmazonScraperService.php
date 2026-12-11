@@ -2218,7 +2218,14 @@ class AmazonScraperService
         $offset = 0;
         $totalTargets = count($targetAsins);
         $batchIndex = 0;
+        // Enforce a strict wall-clock budget under web requests so 22-110+ variant products
+        // (e.g. #3675, #3283, #3259, #2119, #2107) NEVER hit Nginx/Cloudflare 60s-100s 504/524 timeouts.
+        $enrichmentDeadline = microtime(true) + (PHP_SAPI === 'cli' ? 180.0 : 28.0);
         while ($offset < $totalTargets) {
+            if (microtime(true) >= $enrichmentDeadline) {
+                Log::info("Amazon variant price enrichment reached time budget after {$offset}/{$totalTargets} ASINs; completing sync with resolved fallback for remaining variants.");
+                break;
+            }
             $chunkSize = $useBrightData ? 20 : 8;
             $batch = array_slice($targetAsins, $offset, $chunkSize);
             $offset += count($batch);
@@ -2232,9 +2239,12 @@ class AmazonScraperService
                 $responses = $fetchBatch($batch, $useBrightData, $ua);
                 $usable = $processBatchResponses($batch, $responses, $useBrightData);
 
-                if ($useBrightData && $usable === 0) {
+                if ($useBrightData && $usable === 0 && microtime(true) < $enrichmentDeadline) {
                     $useBrightData = false;
                     foreach (array_chunk($batch, 8) as $subIdx => $subBatch) {
+                        if (microtime(true) >= $enrichmentDeadline) {
+                            break;
+                        }
                         if ($subIdx > 0) {
                             usleep(250000);
                         }
@@ -2247,14 +2257,17 @@ class AmazonScraperService
             }
         }
 
-        // Single retry pass for unresolved ASINs (e.g. transient CAPTCHA or timeout on direct HTTP)
+        // Single retry pass for unresolved ASINs ONLY if we still have wall-clock budget remaining
         $unresolvedAsins = array_values(array_filter(
             $targetAsins,
             fn(string $a) => !isset($fetchedPrices[$a]) && !array_key_exists($a, $fetchedAvail)
         ));
-        if (!empty($unresolvedAsins)) {
+        if (!empty($unresolvedAsins) && microtime(true) < $enrichmentDeadline) {
             $retryTargets = array_slice($unresolvedAsins, 0, 12);
             foreach (array_chunk($retryTargets, 4) as $rIdx => $rBatch) {
+                if (microtime(true) >= $enrichmentDeadline) {
+                    break;
+                }
                 usleep(500000);
                 try {
                     $ua = $userAgents[($rIdx + 2) % count($userAgents)];

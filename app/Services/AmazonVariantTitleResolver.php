@@ -301,6 +301,11 @@ class AmazonVariantTitleResolver
             }
         }
 
+        // 5. Check duplicated option tokens like "(Pack of 10) (Pack of 10)"
+        if (preg_match('/(\([^)]{2,30}\))(?:\s*,?\s*\1)+/i', $cleanTitle, $dupM)) {
+            $conflicts[] = 'duplicated_option_token:' . $dupM[1];
+        }
+
         $conflicts = array_values(array_unique($conflicts));
 
         return [
@@ -458,9 +463,13 @@ class AmazonVariantTitleResolver
 
     protected function cleanPunctuation(string $text): string
     {
+        // Deduplicate repeated parenthetical option tokens like "(Pack of 10) (Pack of 10)"
+        $text = (string) preg_replace('/(\([^)]{2,30}\))(?:\s*,?\s*\1)+/i', '$1', $text);
         $text = (string) preg_replace('/\s*,\s*,\s*/', ', ', $text);
         $text = (string) preg_replace('/\s+([,;])/', '$1', $text);
         $text = (string) preg_replace('/\(\s*\)/', '', $text);
+        $text = (string) preg_replace('/\(\s*\d+\s+Packs?\s+of\s*\)/i', '', $text);
+        $text = (string) preg_replace('/\(\s*\d+\s*-\s*lbs?\s*\)/i', '', $text);
         return $this->normalizeWhitespace($text);
     }
 
@@ -554,6 +563,10 @@ class AmazonVariantTitleResolver
     {
         foreach ($dimSiblings as $sib) {
             if (mb_strlen($sib) < 2) {
+                continue;
+            }
+            // NEVER strip bare numeric siblings (prevents "(8-14 lbs)" -> "(8- lbs)" and "(2 Packs of 66)" -> "(2 Packs of )")
+            if (preg_match('/^\d+$/', $sib)) {
                 continue;
             }
             if ($this->titleContainsToken($selectedOpt, $sib)) {
@@ -703,7 +716,10 @@ class AmazonVariantTitleResolver
         if (preg_match($pattern, $title, $m)) {
             if ((int) $m[1] !== (int) $selectedCount) {
                 $sep = preg_match('/\d\s+[a-z]/i', $m[0]) ? ' ' : '';
-                return preg_replace($pattern, $selectedCount . $sep . $m[2], $title, 1);
+                $replaced = (string) preg_replace($pattern, $selectedCount . $sep . $m[2], $title, 1);
+                // Strip stale "(2 Packs of 66)" breakdown when count changes
+                $replaced = (string) preg_replace('/\s*\(\s*\d+\s+Packs?\s+of\s+\d+\s*\)/i', '', $replaced);
+                return $replaced;
             }
             return $title;
         }

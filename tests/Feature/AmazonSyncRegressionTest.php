@@ -107,4 +107,91 @@ class AmazonSyncRegressionTest extends TestCase
         $this->assertStringContainsString('CAPTCHA', $result['error']);
         $this->assertEquals(28.97, (float) $product->fresh()->price);
     }
+
+    public function test_pampers_gift_set_sync_replaces_mismatched_splashers_description(): void
+    {
+        $category = \App\Models\Category::create([
+            'name' => 'Baby',
+            'slug' => 'baby',
+            'status' => 'active',
+        ]);
+
+        $mockScraper = $this->createMock(AmazonScraperService::class);
+        $mockScraper->method('extractAsin')->willReturn('B0GLQQ8JR1');
+        $mockScraper->method('getProductDetail')->willReturn([
+            'asin' => 'B0GLQQ8JR1',
+            'title' => 'Pampers Gift Set, Disposable Diapers, Sensitive Wipes, & Milestone Gifts',
+            'url' => 'https://www.amazon.com/dp/B0GLQQ8JR1',
+            'price' => 29.97,
+            'original_price' => 29.97,
+            'description' => '<p>Make a Splash with Pampers Splashers Swim Diapers Size 3, 84 Count!</p>',
+            'brand' => 'Pampers',
+            'images' => ['https://m.media-amazon.com/images/I/pampers-gift.jpg'],
+            'variants' => [
+                [
+                    'asin' => 'B0GLQQ8JR1',
+                    'sku' => 'AMZ-B0GLQQ8JR1',
+                    'title' => 'Default Title',
+                    'price' => 29.97,
+                    'stock' => 20,
+                    'available' => true,
+                    'image' => 'https://m.media-amazon.com/images/I/pampers-gift.jpg',
+                    'attributes' => [],
+                ],
+            ],
+        ]);
+
+        $importService = new AmazonImportService($mockScraper);
+        $product = $importService->importAmazonProduct('B0GLQQ8JR1', 0.0, $category->id, 20, 'published', 'fixed', -1.0);
+
+        $this->assertStringNotContainsString('Splashers', (string) $product->fresh()->description);
+        $this->assertStringContainsString('Pampers Gift Set', (string) $product->fresh()->description);
+    }
+
+    public function test_single_variant_manual_retry_repairs_only_target_variant(): void
+    {
+        $product = Product::create([
+            'name' => 'eos Shea Better Body Lotion- Vanilla Cashmere, 16 fl oz',
+            'slug' => 'eos-lotion-test',
+            'price' => 8.97,
+            'cost_per_item' => 9.97,
+            'sku' => 'AMZ-B0D466J46H',
+            'stock_quantity' => 20,
+            'status' => 'published',
+            'is_amazon_product' => true,
+            'import_source' => 'amazon',
+            'amazon_asin' => 'B0D466J46H',
+            'variant_options' => [
+                ['name' => '1', 'values' => ['Vanilla Cashmere', 'Strawberry Dream']],
+                ['name' => 'Option 2', 'values' => ['16 Fl Oz (Pack of 1)']],
+            ],
+        ]);
+        \App\Models\ProductImage::create([
+            'product_id' => $product->id,
+            'image_path' => 'https://m.media-amazon.com/images/I/eos-main.jpg',
+            'is_primary' => true,
+        ]);
+        $variant = \App\Models\ProductVariant::create([
+            'product_id' => $product->id,
+            'combination_label' => 'Strawberry Dream / 16 Fl Oz (Pack of 1)',
+            'title' => null,
+            'image' => '',
+            'price' => 8.97,
+            'stock' => 20,
+            'available_quantity' => 20,
+            'sku' => 'AMZ-B0D466J46H',
+            'amazon_asin' => 'B0D466J46H',
+        ]);
+
+        // Stub out external HTTP call so unit test is offline-safe
+        $syncService = $this->getMockBuilder(AmazonSmartSyncService::class)
+            ->onlyMethods(['fetchSingleVariantDataForAsin'])
+            ->getMock();
+        $syncService->method('fetchSingleVariantDataForAsin')->willReturn(null);
+
+        $res = $syncService->syncSingleVariantManual($product, $variant->id);
+        $this->assertSame('success', $res['status']);
+        $this->assertStringContainsString('Strawberry Dream', (string) $variant->fresh()->title);
+        $this->assertNotEmpty($variant->fresh()->image);
+    }
 }
