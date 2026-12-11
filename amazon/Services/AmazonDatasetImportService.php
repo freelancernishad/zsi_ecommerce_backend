@@ -1103,11 +1103,14 @@ class AmazonDatasetImportService
             $rating = min(5.0, max(0.0, round((float) ($item['rating'] ?? 0.0), 2)));
             $reviewCount = max(0, (int) ($item['review_count'] ?? 0));
 
+            $sanitizer = app(\App\Services\AmazonContentSanitizer::class);
+            $cleanDescription = $sanitizer->sanitizeDescription($item['description'] ?? '');
+
             $productPayload = [
                 'name' => $item['title'],
                 'slug' => $slug,
-                'description' => $item['description'] ?? '',
-                'short_description' => Str::limit(strip_tags($item['description'] ?? ''), 160),
+                'description' => $cleanDescription,
+                'short_description' => Str::limit(strip_tags($cleanDescription), 160),
                 'price' => $salePrice,
                 'original_price' => $originalPrice,
                 'cost_per_item' => $costPrice,
@@ -1230,14 +1233,23 @@ class AmazonDatasetImportService
                         ? 0
                         : (isset($v['stock']) && is_numeric($v['stock']) ? max(0, (int) $v['stock']) : $defaultStock);
 
-                    $isDefaultPlaceholder = in_array(strtolower(trim($vLabel)), ['default', 'default title', 'default variant'], true);
-                    $vColor = $v['attributes']['Color']
-                        ?? $v['attributes']['Option']
-                        ?? (isset($v['attributes']['Size']) || $isDefaultPlaceholder ? null : $vLabel);
+                    $isDefaultPlaceholder = in_array(strtolower(trim($vLabel)), ['default', 'default title', 'default variant', 'one size'], true);
+                    $rawColorCandidate = $v['attributes']['Color'] ?? $v['attributes']['Colour'] ?? null;
+                    if ($rawColorCandidate === null && !empty($v['attributes']) && is_array($v['attributes'])) {
+                        foreach ($v['attributes'] as $attrK => $attrV) {
+                            if ($sanitizer->isColorAttributeName((string) $attrK)) {
+                                $rawColorCandidate = (string) $attrV;
+                                break;
+                            }
+                        }
+                    }
+                    $vColor = ($rawColorCandidate !== null && $sanitizer->isGenuineColorValue((string) $rawColorCandidate))
+                        ? trim((string) $rawColorCandidate)
+                        : null;
 
                     $vOptionVals = !empty($v['attributes']) && is_array($v['attributes'])
                         ? array_values(array_filter(array_map('strval', $v['attributes'])))
-                        : ($isDefaultPlaceholder ? [] : array_map('trim', preg_split('/\s*[\/|]\s*/', (string) $vLabel)));
+                        : ($isDefaultPlaceholder ? [] : array_map('trim', preg_split('/\s+\/\s+|\s*\|\s*/', (string) $vLabel)));
 
                     $resolvedTitle = $titleResolver->resolve(
                         !empty($v['product_title']) ? trim((string) $v['product_title']) : null,

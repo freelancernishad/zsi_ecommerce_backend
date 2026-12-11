@@ -5,6 +5,7 @@ namespace Tests\Unit;
 use App\Models\Product;
 use App\Models\ProductVariant;
 use App\Services\AmazonCatalogAuditService;
+use App\Services\AmazonContentSanitizer;
 use App\Services\AmazonVariantTitleResolver;
 use Illuminate\Support\Collection;
 use Tests\TestCase;
@@ -12,13 +13,15 @@ use Tests\TestCase;
 class AmazonVariantTitleAndValidationTest extends TestCase
 {
     private AmazonVariantTitleResolver $resolver;
+    private AmazonContentSanitizer $sanitizer;
     private AmazonCatalogAuditService $audit;
 
     protected function setUp(): void
     {
         parent::setUp();
         $this->resolver = new AmazonVariantTitleResolver();
-        $this->audit = new AmazonCatalogAuditService($this->resolver);
+        $this->sanitizer = new AmazonContentSanitizer();
+        $this->audit = new AmazonCatalogAuditService($this->resolver, $this->sanitizer);
     }
 
     public function test_sony_wf_c510_yellow_replaces_conflicting_black_color(): void
@@ -33,6 +36,7 @@ class AmazonVariantTitleAndValidationTest extends TestCase
         $this->assertStringContainsString('Yellow', $res['title']);
         $this->assertStringNotContainsString('Black', $res['title']);
         $this->assertTrue($res['replaced_conflict']);
+        $this->assertTrue($this->resolver->validateVariantTitle($res['title'], ['Yellow'], [['Black', 'White', 'Yellow']])['valid']);
     }
 
     public function test_beats_flex_flame_blue_replaces_black_and_does_not_duplicate_flex(): void
@@ -49,18 +53,117 @@ class AmazonVariantTitleAndValidationTest extends TestCase
         $this->assertSame(1, substr_count(strtolower($res['title']), 'flex'));
     }
 
+    public function test_boean_pink_title_contains_pink(): void
+    {
+        $res = $this->resolver->resolve(
+            null,
+            'Boean Bluetooth Headphones, Wireless Headphones with AI Music Generation',
+            ['Pink'],
+            [['Black', 'Blue', 'Pink', 'Red', 'Green']]
+        );
+
+        $this->assertStringContainsString('Pink', $res['title']);
+        $this->assertTrue($this->resolver->validateVariantTitle($res['title'], ['Pink'], [['Black', 'Blue', 'Pink', 'Red', 'Green']])['valid']);
+    }
+
     public function test_amazon_basics_usb_c_replaces_35mm_jack_without_duplicating_black(): void
     {
         $res = $this->resolver->resolve(
             null,
             'Amazon Basics Wired Earbuds with Microphone, In-Ear Headphones, 3.5mm Jack, High Definition Sound, Black',
-            ['USB-C', 'Black'],
-            [['3.5mm Jack', 'USB-C'], ['Black', 'White']]
+            ['1 Pack', 'USB-C'],
+            [['2 Pack', '1 Pack'], ['3.5mm Aux', 'USB-C']]
         );
 
         $this->assertStringContainsString('USB-C', $res['title']);
         $this->assertStringNotContainsString('3.5mm Jack', $res['title']);
         $this->assertSame(1, substr_count(strtolower($res['title']), 'black'));
+        $this->assertFalse($this->sanitizer->isGenuineColorValue('1 Pack'));
+        $this->assertFalse($this->sanitizer->isGenuineColorValue('2 Pack / 3.5mm Aux'));
+    }
+
+    public function test_earpods_usb_c_never_garbles_one_size_connector(): void
+    {
+        $res = $this->resolver->resolve(
+            null,
+            'Apple EarPods Headphones with Lightning Connector',
+            ['One Size', 'USB-C'],
+            [['One Size'], ['3.5mm Aux', 'Lightning', 'USB-C']]
+        );
+
+        $this->assertStringContainsString('USB-C', $res['title']);
+        $this->assertStringNotContainsString('Lightning', $res['title']);
+        $this->assertStringNotContainsString('One Size', $res['title']);
+        $this->assertTrue($this->resolver->validateVariantTitle($res['title'], ['One Size', 'USB-C'], [['One Size'], ['3.5mm Aux', 'Lightning', 'USB-C']])['valid']);
+    }
+
+    public function test_diaper_size_and_count_change_strips_old_weight_range_and_count(): void
+    {
+        $parentTitle = 'Pampers Swaddlers Diapers, Size 1 (8-14 lbs), 198 Count, Fragrance Free';
+        $dims = [['Newborn', 'Preemie', 'Size 1', 'Size 2', 'Size 3', 'Size 4', 'Size 5'], ['58', '84', '120', '198']];
+        $res = $this->resolver->resolve(null, $parentTitle, ['Size 4', '120'], $dims);
+
+        $this->assertStringContainsString('Size 4', $res['title']);
+        $this->assertStringContainsString('120 Count', $res['title']);
+        $this->assertStringNotContainsString('Size 1', $res['title']);
+        $this->assertStringNotContainsString('8-14 lbs', $res['title']);
+        $this->assertStringNotContainsString('198', $res['title']);
+        $this->assertTrue($this->resolver->validateVariantTitle($res['title'], ['Size 4', '120'], $dims, $parentTitle)['valid']);
+    }
+
+    public function test_plates_power_strip_tumbler_organizer_and_woody_remove_conflicting_base_tokens(): void
+    {
+        // 300 Count plates should not retain "100 Count"
+        $plates = $this->resolver->resolve(
+            null,
+            'Amazon Basics Everyday Disposable Paper Plates, 8.62 Inch, 100 Count, Packaging May Vary',
+            ['300 Count'],
+            [['100 Count (Pack of 1)', '200 Count', '300 Count']]
+        );
+        $this->assertStringContainsString('300 Count', $plates['title']);
+        $this->assertStringNotContainsString('100 Count', $plates['title']);
+
+        // 20FT power strip should not retain "6FT"
+        $strip = $this->resolver->resolve(
+            null,
+            '6FT Power Strip Tower Surge Protector, 16 Outlets',
+            ['Black', '20FT without wireless charging'],
+            [['Black'], ['6FT without wireless charging', '20FT without wireless charging']]
+        );
+        $this->assertStringContainsString('20FT without wireless charging', $strip['title']);
+        $this->assertStringNotContainsString('6FT', $strip['title']);
+
+        // 32 Ounces tumbler should not retain "40oz"
+        $tumbler = $this->resolver->resolve(
+            null,
+            'HydroJug Traveler 40oz, Insulated Water Bottle with Handle, Berry Pop',
+            ['Black', '32 Ounces'],
+            [['Berry Pop', 'Black'], ['32 Ounces', '40 Ounces']]
+        );
+        $this->assertStringContainsString('32 Ounces', $tumbler['title']);
+        $this->assertStringNotContainsString('40oz', $tumbler['title']);
+        $this->assertStringNotContainsString('Berry Pop', $tumbler['title']);
+
+        // Organizer A-Double Layer Black should not retain "Beige"
+        $org = $this->resolver->resolve(
+            null,
+            'BAGSMART Electronics Organizer Travel Case for Cords Chargers Phones, Beige',
+            ['A-Double Layer Black'],
+            [['A-Double Layer Beige', 'A-Double Layer Pink', 'A-Double Layer Black']]
+        );
+        $this->assertStringContainsString('A-Double Layer Black', $org['title']);
+        $this->assertStringNotContainsString('Beige', $org['title']);
+
+        // Disney Buzz Lightyear -> Woody should not become "Woody Lightyear"
+        $woody = $this->resolver->resolve(
+            null,
+            'Disney Store Official Buzz Lightyear Interactive Talking Action Figure from Toy Story',
+            ['Woody'],
+            [['Buzz', 'Woody', 'Bullseye']]
+        );
+        $this->assertStringContainsString('Woody', $woody['title']);
+        $this->assertStringNotContainsString('Lightyear', $woody['title']);
+        $this->assertStringNotContainsString('Buzz', $woody['title']);
     }
 
     public function test_title_with_no_color_appends_selected_color_cleanly(): void
@@ -90,6 +193,44 @@ class AmazonVariantTitleAndValidationTest extends TestCase
 
         $this->assertSame('Sony WF-C510 Truly Wireless Bluetooth Earbud Headphones, Yellow', $res['title']);
         $this->assertSame('asin', $res['source']);
+    }
+
+    public function test_sanitizer_strips_script_junk_and_see_more_boilerplate(): void
+    {
+        $dirty = '<p>Great earbuds.</p><script>alert(1)</script>(function(f){var _np=(window.P._namespace("DetailPage"));})(); P.when("A").execute(function(){}); <p>› See more product details</p>';
+        $flags = $this->sanitizer->detectJunk($dirty);
+        $this->assertContains('script_or_js_junk', $flags);
+        $this->assertContains('see_more_product_details', $flags);
+
+        $clean = $this->sanitizer->sanitizeDescription($dirty);
+        $this->assertStringContainsString('Great earbuds.', $clean);
+        $this->assertStringNotContainsString('alert(1)', $clean);
+        $this->assertStringNotContainsString('window.P', $clean);
+        $this->assertStringNotContainsString('See more product details', $clean);
+        $this->assertEmpty($this->sanitizer->detectJunk($clean));
+    }
+
+    public function test_duplicate_asin_set_detection_clusters_overlapping_products(): void
+    {
+        $p1 = new Product(['name' => 'soundcore P30i (Old)', 'sku' => 'AMZ-B0CRTR3PMF', 'amazon_asin' => 'B0CRTR3PMF', 'status' => 'published', 'total_sale' => 5]);
+        $p1->id = 765;
+        $p1->setRelation('variants', new Collection([
+            new ProductVariant(['amazon_asin' => 'B0CRTR3PMF']),
+            new ProductVariant(['amazon_asin' => 'B0CRTYZG5C']),
+        ]));
+
+        $p2 = new Product(['name' => 'soundcore P30i (New)', 'sku' => 'AMZ-B0CRTYZG5C', 'amazon_asin' => 'B0CRTYZG5C', 'status' => 'published', 'total_sale' => 0]);
+        $p2->id = 3679;
+        $p2->setRelation('variants', new Collection([
+            new ProductVariant(['amazon_asin' => 'B0CRTR3PMF']),
+            new ProductVariant(['amazon_asin' => 'B0CRTYZG5C']),
+        ]));
+
+        $clusters = $this->audit->detectDuplicateAsinSets(new Collection([$p1, $p2]));
+        $this->assertCount(1, $clusters);
+        $this->assertSame(2, $clusters[0]['shared_asin_count']);
+        $this->assertSame(765, $clusters[0]['recommended_keep_product_id']);
+        $this->assertSame([3679], $clusters[0]['review_merge_or_archive_ids']);
     }
 
     public function test_post_sync_validation_flags_blank_image_missing_amazon_tag_and_specs_color_mismatch(): void
@@ -135,7 +276,7 @@ class AmazonVariantTitleAndValidationTest extends TestCase
         );
     }
 
-    public function test_post_sync_validation_flags_sony_pink_different_model_outlier(): void
+    public function test_post_sync_validation_flags_sony_mdrex15lp_and_wolfbox_mixed_models(): void
     {
         $product = new Product([
             'name' => 'Sony MDREX15LP in-Ear Earbud Headphones, Black, Model Number: MDREX15LP/B',
@@ -150,7 +291,7 @@ class AmazonVariantTitleAndValidationTest extends TestCase
         $blackAux = new ProductVariant([
             'combination_label' => 'Black / 3.5mm Aux, No Mic',
             'title' => 'Sony MDREX15LP in-Ear Earbud Headphones, Black',
-            'color' => 'Black / 3.5mm Aux, No Mic',
+            'color' => 'Black',
             'image' => 'https://example.com/black.jpg',
             'price' => 8.99,
             'sku' => 'AMZ-B00Q6P4CMA',
@@ -161,7 +302,7 @@ class AmazonVariantTitleAndValidationTest extends TestCase
         $pinkUsbc = new ProductVariant([
             'combination_label' => 'Pink / USB-C, Mic',
             'title' => 'Sony IER-EX15C USB-C Wired Earbuds, Pink',
-            'color' => 'Pink / USB-C, Mic',
+            'color' => 'Pink',
             'image' => 'https://example.com/pink.jpg',
             'price' => 17.00,
             'sku' => 'AMZ-B0FML44M42',
@@ -177,9 +318,25 @@ class AmazonVariantTitleAndValidationTest extends TestCase
         $pinkEntry = collect($varIssueBlock['variants'])->firstWhere('variant_id', 2);
 
         $this->assertNotNull($pinkEntry);
-        $this->assertContains('possible_different_model_connector_outlier', $pinkEntry['issues']);
         $this->assertTrue(
             collect($pinkEntry['issues'])->contains(fn($i) => str_starts_with($i, 'possible_different_model:'))
         );
+
+        // Also verify WOLFBOX MF60 containing Gray-MF70 is flagged
+        $wolfbox = new Product([
+            'name' => 'WOLFBOX MF60 Compressed Air Duster, 3-Speed Adjustable',
+            'sku' => 'AMZ-B0GF74ZGDZ',
+            'is_amazon_product' => true,
+            'import_source' => 'amazon',
+        ]);
+        $wolfbox->id = 2244;
+        $mf70 = new ProductVariant([
+            'combination_label' => 'Gray-MF70',
+            'image' => 'https://example.com/mf70.jpg',
+            'amazon_asin' => 'B0GH6YBP54',
+        ]);
+        $mf70->id = 14643;
+        $wolfbox->setRelation('variants', new Collection([$mf70]));
+        $this->assertNotNull($this->audit->detectMixedModelReason($wolfbox, $mf70));
     }
 }

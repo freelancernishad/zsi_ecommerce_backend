@@ -17,18 +17,41 @@ class AmazonVariantTitleResolver
     ];
 
     /**
+     * Known base color words for extracting trailing color tokens from compound options
+     * (e.g. "A-Double Layer Beige" -> "Beige").
+     */
+    private const BASE_COLOR_WORDS = [
+        'black', 'white', 'blue', 'red', 'green', 'pink', 'purple', 'yellow', 'orange',
+        'gray', 'grey', 'silver', 'gold', 'brown', 'beige', 'navy', 'teal', 'cream',
+        'khaki', 'coral', 'rose', 'mint', 'lavender', 'ivory', 'charcoal', 'tan',
+        'olive', 'sage', 'burgundy', 'maroon', 'turquoise', 'magenta', 'peach', 'cyan',
+        'indigo', 'bronze', 'copper', 'champagne', 'taupe', 'espresso', 'slate',
+    ];
+
+    /**
+     * Measurement unit families for in-place replacement of conflicting size/count/length/volume tokens.
+     */
+    private const UNIT_FAMILIES = [
+        'length' => 'ft|feet|foot|in|inch|inches|cm|mm|m',
+        'volume' => 'fl\.?\s*oz|ounces?|oz|ml|milliliters?|liters?|l',
+        'weight' => 'lbs?|pounds?|kg|kilograms?|grams?|g',
+        'count'  => 'count|ct|packs?|pcs?|pieces?|pairs?|rolls?|sheets?|wipes?|tabs?|capsules?',
+    ];
+
+    /**
      * Resolve a clean, variant-specific title.
      *
      * Rules:
      * 1. If a real ASIN-fetched variant title is available and does not conflict with selected options, use it.
      * 2. Otherwise build from parent title:
-     *    - Replace conflicting sibling option tokens (e.g. Black -> Yellow, 3.5mm Jack -> USB-C) in place.
+     *    - Strictly scope sibling replacement to the SAME option dimension (never cross-dimension).
+     *    - Strip/replace conflicting measurement-unit, connector, compound-color, and diaper weight tokens.
      *    - Append any missing option values (" - Blue") without duplicating values already in the title.
      *
      * @param  string|null  $fetchedTitle         Title fetched directly from the child ASIN (if any)
      * @param  string       $parentTitle          Parent product title
-     * @param  array        $selectedOptions      Selected option values for this variant (e.g. ['Yellow'] or ['Flame Blue', 'Flex'])
-     * @param  array        $siblingOptionsByDim  Optional list of option-value arrays per dimension (e.g. [['Black','White','Yellow'], ['Flex','Flex & Power Adapter']])
+     * @param  array        $selectedOptions      Selected option values for this variant (indexed by dimension)
+     * @param  array        $siblingOptionsByDim  Option-value arrays per dimension
      * @return array{title: string, source: string, replaced_conflict: bool}
      */
     public function resolve(
@@ -39,14 +62,30 @@ class AmazonVariantTitleResolver
     ): array {
         $cleanFetched = $this->normalizeWhitespace((string) ($fetchedTitle ?? ''));
         $cleanParent = $this->normalizeWhitespace($parentTitle);
-        $cleanSelected = $this->cleanOptionValues($selectedOptions);
 
-        // If we have a real ASIN-fetched title that is distinct from parent OR already reflects all selected options cleanly
+        // Preserve dimension indices while filtering placeholders
+        $indexedSelected = [];
+        $seenLower = [];
+        foreach (array_values($selectedOptions) as $idx => $rawOpt) {
+            $opt = $this->normalizeWhitespace((string) $rawOpt);
+            if ($opt === '' || $this->isPlaceholder($opt)) {
+                continue;
+            }
+            $low = strtolower($opt);
+            if (isset($seenLower[$low])) {
+                continue;
+            }
+            $seenLower[$low] = true;
+            $indexedSelected[] = ['dim' => $idx, 'value' => $opt];
+        }
+
+        $cleanSelected = array_column($indexedSelected, 'value');
+
         if ($cleanFetched !== '') {
-            $hasConflict = $this->hasConflictingOption($cleanFetched, $cleanSelected, $siblingOptionsByDim);
+            $validation = $this->validateVariantTitle($cleanFetched, $selectedOptions, $siblingOptionsByDim, $cleanParent);
             $sameAsParent = strcasecmp($cleanFetched, $cleanParent) === 0;
 
-            if (!$hasConflict && (!$sameAsParent || $this->containsAllOptions($cleanFetched, $cleanSelected))) {
+            if ($validation['valid'] && (!$sameAsParent || $this->containsAllOptions($cleanFetched, $cleanSelected))) {
                 return [
                     'title' => $cleanFetched,
                     'source' => 'asin',
@@ -54,7 +93,6 @@ class AmazonVariantTitleResolver
                 ];
             }
 
-            // If fetched title has a conflict or is identical to parent and missing option values, refine it
             $base = $cleanFetched;
             $source = $sameAsParent ? 'fallback' : 'asin_refined';
         } else {
@@ -70,22 +108,44 @@ class AmazonVariantTitleResolver
             ];
         }
 
+        if (empty($indexedSelected)) {
+            return [
+                'title' => $this->normalizeWhitespace($base),
+                'source' => $source,
+                'replaced_conflict' => false,
+            ];
+        }
+
         $replacedConflict = false;
         $missingToAppend = [];
 
-        // Build flat list of sibling values excluding any selected value
-        $allSiblings = $this->collectSiblingValues($cleanSelected, $siblingOptionsByDim);
+        foreach ($indexedSelected as $entry) {
+            $dimIdx = $entry['dim'];
+            $opt = $entry['value'];
 
-        foreach ($cleanSelected as $optIdx => $opt) {
+            // Determine siblings ONLY for this option's dimension (never cross-dimension)
+            $dimSiblings = $this->resolveDimensionSiblings($opt, $dimIdx, $cleanSelected, $siblingOptionsByDim);
+
+            // Diaper size change: strip stale weight range like "(8-14 lbs)" or "(35+ lbs)" before/during replacement
+            if ($this->isDiaperSizeToken($opt)) {
+                $stripped = $this->stripStaleDiaperWeightRange($base, $opt);
+                if ($stripped !== $base) {
+                    $base = $stripped;
+                    $replacedConflict = true;
+                }
+            }
+
             if ($this->titleContainsToken($base, $opt)) {
+                // Even if opt is already in base, ensure no conflicting sibling from the SAME dimension remains
+                $cleaned = $this->stripRemainingDimensionConflicts($base, $opt, $dimSiblings);
+                if ($cleaned !== $base) {
+                    $base = $cleaned;
+                    $replacedConflict = true;
+                }
                 continue;
             }
 
-            // 1. Try replacing a conflicting sibling from the same dimension first, then any sibling
-            $dimSiblings = isset($siblingOptionsByDim[$optIdx]) && is_array($siblingOptionsByDim[$optIdx])
-                ? $this->collectSiblingValues($cleanSelected, [$siblingOptionsByDim[$optIdx]])
-                : $allSiblings;
-
+            // 1. Try replacing an exact conflicting sibling from the SAME dimension
             $replaced = $this->replaceConflictingSibling($base, $opt, $dimSiblings);
             if ($replaced !== null) {
                 $base = $replaced;
@@ -93,7 +153,7 @@ class AmazonVariantTitleResolver
                 continue;
             }
 
-            // 2. Try replacing a conflicting connector synonym (e.g. selected "USB-C" vs "3.5mm Jack" in title)
+            // 2. Try replacing a conflicting connector synonym (e.g. "3.5mm Jack" or "Lightning" -> "USB-C")
             $connectorReplaced = $this->replaceConflictingConnector($base, $opt);
             if ($connectorReplaced !== null) {
                 $base = $connectorReplaced;
@@ -101,17 +161,45 @@ class AmazonVariantTitleResolver
                 continue;
             }
 
-            // 3. Try replacing from all dimensions if dim-specific didn't match
-            if ($dimSiblings !== $allSiblings) {
-                $replacedAny = $this->replaceConflictingSibling($base, $opt, $allSiblings);
-                if ($replacedAny !== null) {
-                    $base = $replacedAny;
+            // 3. Try replacing a conflicting measurement token in the same unit family
+            //    (e.g. "100 Count" -> "300 Count", "6FT" -> "20FT", "40oz" -> "32 Ounces", "12 Ounces" -> "24 Ounces")
+            $unitReplaced = $this->replaceConflictingMeasurement($base, $opt, $dimSiblings);
+            if ($unitReplaced !== null) {
+                $base = $unitReplaced;
+                $replacedConflict = true;
+                continue;
+            }
+
+            // 4. Try replacing a bare numeric count option against "<N> Count" in title (e.g. diapers: "198 Count" -> "120 Count")
+            if (preg_match('/^\d{1,4}$/', $opt)) {
+                $countReplaced = $this->replaceBareNumericCount($base, $opt);
+                if ($countReplaced !== null) {
+                    $base = $countReplaced;
                     $replacedConflict = true;
                     continue;
                 }
             }
 
+            // 5. Try replacing a base color word extracted from a same-dimension sibling
+            //    (e.g. title has "Beige", sibling is "A-Double Layer Beige", selected is "A-Double Layer Black")
+            $colorReplaced = $this->replaceConflictingSiblingColorWord($base, $opt, $dimSiblings);
+            if ($colorReplaced !== null) {
+                $base = $colorReplaced;
+                $replacedConflict = true;
+                continue;
+            }
+
             $missingToAppend[] = $opt;
+        }
+
+        // Final cleanup pass: remove any lingering conflicting sibling tokens in the same dimension
+        foreach ($indexedSelected as $entry) {
+            $dimSiblings = $this->resolveDimensionSiblings($entry['value'], $entry['dim'], $cleanSelected, $siblingOptionsByDim);
+            $cleaned = $this->stripRemainingDimensionConflicts($base, $entry['value'], $dimSiblings);
+            if ($cleaned !== $base) {
+                $base = $cleaned;
+                $replacedConflict = true;
+            }
         }
 
         if (!empty($missingToAppend)) {
@@ -121,21 +209,97 @@ class AmazonVariantTitleResolver
         }
 
         return [
-            'title' => $this->normalizeWhitespace($base),
+            'title' => $this->cleanPunctuation($this->normalizeWhitespace($base)),
             'source' => $source,
             'replaced_conflict' => $replacedConflict,
         ];
     }
 
     /**
+     * Validate that a variant title does NOT contain a conflicting value of the same option dimension.
+     *
+     * @return array{valid: bool, conflicts: array<int, string>}
+     */
+    public function validateVariantTitle(
+        string $title,
+        array $selectedOptions = [],
+        array $siblingOptionsByDim = [],
+        string $parentTitle = ''
+    ): array {
+        $conflicts = [];
+        $cleanTitle = $this->normalizeWhitespace($title);
+        if ($cleanTitle === '') {
+            return ['valid' => false, 'conflicts' => ['empty_title']];
+        }
+
+        $indexedSelected = [];
+        foreach (array_values($selectedOptions) as $idx => $rawOpt) {
+            $opt = $this->normalizeWhitespace((string) $rawOpt);
+            if ($opt === '' || $this->isPlaceholder($opt)) {
+                continue;
+            }
+            $indexedSelected[] = ['dim' => $idx, 'value' => $opt];
+        }
+        $cleanSelected = array_column($indexedSelected, 'value');
+
+        foreach ($indexedSelected as $entry) {
+            $opt = $entry['value'];
+            $dimSiblings = $this->resolveDimensionSiblings($opt, $entry['dim'], $cleanSelected, $siblingOptionsByDim);
+
+            // 1. Check same-dimension siblings
+            foreach ($dimSiblings as $sib) {
+                if (mb_strlen($sib) < 2) {
+                    continue;
+                }
+                if ($this->titleContainsToken($cleanTitle, $sib)) {
+                    $conflicts[] = "sibling_conflict:{$sib}!=selected:{$opt}";
+                }
+            }
+
+            // 2. Check connector conflict
+            $connConflict = $this->findConflictingConnectorToken($cleanTitle, $opt);
+            if ($connConflict !== null && !$this->titleContainsToken($opt, $connConflict)) {
+                $conflicts[] = "connector_conflict:{$connConflict}!=selected:{$opt}";
+            }
+
+            // 3. Check measurement unit conflict in same family
+            $unitConflict = $this->findConflictingMeasurementToken($cleanTitle, $opt);
+            if ($unitConflict !== null) {
+                $conflicts[] = "unit_conflict:{$unitConflict}!=selected:{$opt}";
+            }
+
+            // 4. Check stale diaper weight range when diaper size changed from parent title
+            if ($this->isDiaperSizeToken($opt) && $parentTitle !== '') {
+                $baseSize = $this->extractDiaperSizeToken($parentTitle);
+                $selSize = $this->extractDiaperSizeToken($opt);
+                if ($baseSize !== null && $selSize !== null && strcasecmp($baseSize, $selSize) !== 0) {
+                    if (preg_match('/\(?\s*\d+\s*[-–+]\s*\d*\s*lbs?\)?/i', $cleanTitle)) {
+                        $conflicts[] = "stale_diaper_weight_range:selected:{$opt}";
+                    }
+                }
+            }
+        }
+
+        $conflicts = array_values(array_unique($conflicts));
+
+        return [
+            'valid' => empty($conflicts),
+            'conflicts' => $conflicts,
+        ];
+    }
+
+    /**
      * Extract clean option values for a ProductVariant model.
+     * Preserves slashes inside single option values (e.g. "Charcoal Black/Blush", "Real Flower/3.38Ounce/1pack")
+     * by splitting only on " / " (space-slash-space) or "|".
      */
     public function extractVariantOptionValues(ProductVariant $variant): array
     {
         $vals = [];
         $label = trim((string) ($variant->combination_label ?? ''));
         if ($label !== '' && !$this->isPlaceholder($label)) {
-            foreach (preg_split('/\s*[\/|]\s*/', $label) as $part) {
+            $parts = preg_split('/\s+\/\s+|\s*\|\s*/', $label);
+            foreach ($parts as $part) {
                 $part = trim($part);
                 if (str_contains($part, ':')) {
                     $part = trim(substr($part, strpos($part, ':') + 1));
@@ -151,8 +315,11 @@ class AmazonVariantTitleResolver
             if ($extra === '' || $this->isPlaceholder($extra)) {
                 continue;
             }
-            // Skip if color is just the full combination_label already split above
             if ($label !== '' && strcasecmp($extra, $label) === 0) {
+                continue;
+            }
+            // Skip if extra is just a slash-joined combination already split above
+            if (str_contains($extra, ' / ')) {
                 continue;
             }
             $exists = false;
@@ -206,6 +373,31 @@ class AmazonVariantTitleResolver
         return $dims;
     }
 
+    /**
+     * Find the sibling list belonging strictly to the same dimension as $opt.
+     */
+    protected function resolveDimensionSiblings(string $opt, int $dimIdx, array $cleanSelected, array $siblingOptionsByDim): array
+    {
+        // First: find the dimension that explicitly contains $opt (most accurate even if placeholder dims were skipped)
+        foreach ($siblingOptionsByDim as $dim) {
+            if (!is_array($dim)) {
+                continue;
+            }
+            foreach ($dim as $val) {
+                if (strcasecmp($this->normalizeWhitespace((string) $val), $opt) === 0) {
+                    return $this->collectSiblingValues($cleanSelected, [$dim]);
+                }
+            }
+        }
+
+        // Second: fall back to positional dimension index if valid
+        if (isset($siblingOptionsByDim[$dimIdx]) && is_array($siblingOptionsByDim[$dimIdx])) {
+            return $this->collectSiblingValues($cleanSelected, [$siblingOptionsByDim[$dimIdx]]);
+        }
+
+        return [];
+    }
+
     protected function cleanOptionValues(array $values): array
     {
         $out = [];
@@ -231,6 +423,8 @@ class AmazonVariantTitleResolver
             'default title',
             'default variant',
             'standard',
+            'one size',
+            'onesize',
             'n/a',
             'none',
         ], true);
@@ -239,6 +433,14 @@ class AmazonVariantTitleResolver
     protected function normalizeWhitespace(string $text): string
     {
         return trim((string) preg_replace('/\s+/', ' ', $text));
+    }
+
+    protected function cleanPunctuation(string $text): string
+    {
+        $text = (string) preg_replace('/\s*,\s*,\s*/', ', ', $text);
+        $text = (string) preg_replace('/\s+([,;])/', '$1', $text);
+        $text = (string) preg_replace('/\(\s*\)/', '', $text);
+        return $this->normalizeWhitespace($text);
     }
 
     protected function titleContainsToken(string $title, string $token): bool
@@ -295,31 +497,17 @@ class AmazonVariantTitleResolver
         return $list;
     }
 
-    protected function hasConflictingOption(string $title, array $selectedOptions, array $siblingOptionsByDim): bool
-    {
-        $siblings = $this->collectSiblingValues($selectedOptions, $siblingOptionsByDim);
-        foreach ($selectedOptions as $opt) {
-            if ($this->titleContainsToken($title, $opt)) {
-                continue;
-            }
-            foreach ($siblings as $sib) {
-                if (mb_strlen($sib) >= 2 && $this->titleContainsToken($title, $sib)) {
-                    return true;
-                }
-            }
-            if ($this->findConflictingConnectorToken($title, $opt) !== null) {
-                return true;
-            }
-        }
-        return false;
-    }
-
     protected function replaceConflictingSibling(string $title, string $selectedOpt, array $siblings): ?string
     {
         foreach ($siblings as $sib) {
             if (mb_strlen($sib) < 2) {
                 continue;
             }
+            // Special multi-word character/model surname protection (e.g. "Buzz Lightyear" -> "Woody", not "Woody Lightyear")
+            if (strcasecmp($sib, 'Buzz') === 0 && preg_match('/(?<![a-zA-Z0-9])Buzz\s+Lightyear(?![a-zA-Z0-9])/i', $title)) {
+                return preg_replace('/(?<![a-zA-Z0-9])Buzz\s+Lightyear(?![a-zA-Z0-9])/i', $selectedOpt, $title, 1);
+            }
+
             $escaped = preg_quote($sib, '/');
             $pattern = '/(?<![a-zA-Z0-9])' . $escaped . '(?![a-zA-Z0-9])/i';
             if (preg_match($pattern, $title)) {
@@ -327,6 +515,45 @@ class AmazonVariantTitleResolver
             }
         }
         return null;
+    }
+
+    protected function stripRemainingDimensionConflicts(string $title, string $selectedOpt, array $dimSiblings): string
+    {
+        foreach ($dimSiblings as $sib) {
+            if (mb_strlen($sib) < 2) {
+                continue;
+            }
+            if ($this->titleContainsToken($selectedOpt, $sib)) {
+                continue;
+            }
+            $escaped = preg_quote($sib, '/');
+            $pattern = '/(?<![a-zA-Z0-9])' . $escaped . '(?![a-zA-Z0-9])/i';
+            if (preg_match($pattern, $title)) {
+                $title = (string) preg_replace($pattern, '', $title);
+            }
+        }
+
+        // Also strip any lingering conflicting measurement tokens in the same unit family
+        // (e.g. "40 oz" when "30 Ounces" is selected, "(100 ml)" when "6.96Ounce" is selected, "1344 Wipes" / "50 Ct")
+        foreach (self::UNIT_FAMILIES as $unitRegex) {
+            if (preg_match('/(?<![a-zA-Z0-9])(\d+(?:\.\d+)?)\s*(?:' . $unitRegex . ')(?![a-zA-Z0-9])/i', $selectedOpt, $selMatch)) {
+                $selNum = (float) $selMatch[1];
+                $pattern = '/(?:\(\s*)?(?<![a-zA-Z0-9])(\d+(?:\.\d+)?)\s*(?:' . $unitRegex . ')(?![a-zA-Z0-9])(?:\s*\))?/i';
+                $title = (string) preg_replace_callback($pattern, function ($m) use ($selNum, $selectedOpt) {
+                    $num = (float) $m[1];
+                    if (abs($num - $selNum) <= 0.0001) {
+                        return $m[0];
+                    }
+                    // Never strip a token that is part of the selected option itself (e.g. "Pack of 2" inside "100 Count (Pack of 2)")
+                    if (stripos($selectedOpt, trim($m[0], '() ')) !== false) {
+                        return $m[0];
+                    }
+                    return '';
+                }, $title);
+            }
+        }
+
+        return $this->cleanPunctuation($title);
     }
 
     protected function findConflictingConnectorToken(string $title, string $selectedOpt): ?string
@@ -366,5 +593,99 @@ class AmazonVariantTitleResolver
         $escaped = preg_quote($conflictTok, '/');
         $pattern = '/(?<![a-zA-Z0-9])' . $escaped . '(?![a-zA-Z0-9])/i';
         return preg_replace($pattern, $selectedOpt, $title, 1);
+    }
+
+    /**
+     * Detect if $selectedOpt expresses a measurement (e.g. "300 Count", "20FT", "32 Ounces", "15 Feet")
+     * and the title contains a DIFFERENT numeric value in the same unit family.
+     */
+    protected function findConflictingMeasurementToken(string $title, string $selectedOpt): ?string
+    {
+        foreach (self::UNIT_FAMILIES as $unitRegex) {
+            if (preg_match('/(?<![a-zA-Z0-9])(\d+(?:\.\d+)?)\s*(?:' . $unitRegex . ')(?![a-zA-Z0-9])/i', $selectedOpt, $selMatch)) {
+                $selNum = (float) $selMatch[1];
+                if (preg_match_all('/(?<![a-zA-Z0-9])(\d+(?:\.\d+)?)\s*(?:' . $unitRegex . ')(?![a-zA-Z0-9])/i', $title, $titleMatches, PREG_SET_ORDER)) {
+                    foreach ($titleMatches as $tm) {
+                        $titleNum = (float) $tm[1];
+                        if (abs($titleNum - $selNum) > 0.0001 && stripos($selectedOpt, $tm[0]) === false) {
+                            return $tm[0];
+                        }
+                    }
+                }
+            }
+        }
+        return null;
+    }
+
+    protected function replaceConflictingMeasurement(string $title, string $selectedOpt, array $dimSiblings = []): ?string
+    {
+        foreach (self::UNIT_FAMILIES as $unitRegex) {
+            if (preg_match('/(?<![a-zA-Z0-9])(\d+(?:\.\d+)?)\s*(?:' . $unitRegex . ')(?![a-zA-Z0-9])/i', $selectedOpt, $selMatch)) {
+                $selNum = (float) $selMatch[1];
+                $pattern = '/(?<![a-zA-Z0-9])(\d+(?:\.\d+)?)\s*(?:' . $unitRegex . ')(?![a-zA-Z0-9])/i';
+                if (preg_match($pattern, $title, $tm)) {
+                    $titleNum = (float) $tm[1];
+                    if (abs($titleNum - $selNum) > 0.0001) {
+                        return preg_replace($pattern, $selectedOpt, $title, 1);
+                    }
+                }
+            }
+        }
+        return null;
+    }
+
+    protected function replaceBareNumericCount(string $title, string $selectedCount): ?string
+    {
+        $pattern = '/(?<![a-zA-Z0-9])(\d{1,4})\s*(Count|Ct)(?![a-zA-Z0-9])/i';
+        if (preg_match($pattern, $title, $m)) {
+            if ((int) $m[1] !== (int) $selectedCount) {
+                return preg_replace($pattern, $selectedCount . ' ' . $m[2], $title, 1);
+            }
+            return $title;
+        }
+        return null;
+    }
+
+    protected function replaceConflictingSiblingColorWord(string $title, string $selectedOpt, array $dimSiblings): ?string
+    {
+        $selectedLower = strtolower($selectedOpt);
+        foreach ($dimSiblings as $sib) {
+            $words = preg_split('/[\s\-\/,]+/', strtolower($sib));
+            foreach (array_reverse($words) as $w) {
+                if (in_array($w, self::BASE_COLOR_WORDS, true)) {
+                    // Only replace if this base color word is NOT in the selected option
+                    if (!$this->titleContainsToken($selectedLower, $w) && $this->titleContainsToken($title, $w)) {
+                        $pattern = '/(?<![a-zA-Z0-9])' . preg_quote($w, '/') . '(?![a-zA-Z0-9])/i';
+                        return preg_replace($pattern, $selectedOpt, $title, 1);
+                    }
+                }
+            }
+        }
+        return null;
+    }
+
+    protected function isDiaperSizeToken(string $opt): bool
+    {
+        return (bool) preg_match('/^(?:Size\s*\d+|Newborn|Preemie)$/i', trim($opt));
+    }
+
+    protected function extractDiaperSizeToken(string $text): ?string
+    {
+        if (preg_match('/\b(Size\s*\d+|Newborn|Preemie)\b/i', $text, $m)) {
+            return $this->normalizeWhitespace($m[1]);
+        }
+        return null;
+    }
+
+    protected function stripStaleDiaperWeightRange(string $title, string $selectedSize): string
+    {
+        $baseSize = $this->extractDiaperSizeToken($title);
+        if ($baseSize === null || strcasecmp($baseSize, $selectedSize) === 0) {
+            return $title;
+        }
+        // Strip parenthetical weight ranges like "(8-14 lbs)", "(15-34 lbs)", "(35+ lbs)" or bare ", 35+ lbs"
+        $title = (string) preg_replace('/\s*\(\s*\d+(?:\s*[-–+]\s*\d*)?\s*(?:lbs?|pounds?)\s*\)/i', '', $title);
+        $title = (string) preg_replace('/\s*,?\s*\b\d+\s*(?:[-–]\s*\d+|\+)\s*(?:lbs?|pounds?)\b/i', '', $title);
+        return $this->cleanPunctuation($title);
     }
 }

@@ -231,11 +231,14 @@ class AmazonImportService
             $rating = min(5.0, max(0.0, round((float) ($amazonData['rating'] ?? 0.0), 2)));
             $reviewCount = max(0, (int) ($amazonData['review_count'] ?? 0));
 
+            $sanitizer = app(\App\Services\AmazonContentSanitizer::class);
+            $cleanDescription = $sanitizer->sanitizeDescription($amazonData['description'] ?? '');
+
             $productPayload = [
                 'name' => $amazonData['title'],
                 'slug' => $slug,
-                'description' => $amazonData['description'] ?? '',
-                'short_description' => Str::limit(strip_tags($amazonData['description'] ?? ''), 160),
+                'description' => $cleanDescription,
+                'short_description' => Str::limit(strip_tags($cleanDescription), 160),
                 'price' => $salePrice,
                 'original_price' => $originalPrice,
                 'cost_per_item' => $costPrice,
@@ -358,6 +361,9 @@ class AmazonImportService
                 $fallbackProductImage = !empty($amazonData['images'][0]) ? trim((string) $amazonData['images'][0]) : null;
 
                 $keptIds = [];
+                $addedVariants = [];
+                $softDisabledVariants = [];
+                $blankImageVariants = [];
                 foreach ($amazonData['variants'] as $v) {
                     $vCost = (float) ($v['price'] ?? $costPrice);
                     if ($markupType === 'fixed') {
@@ -373,16 +379,25 @@ class AmazonImportService
                         ? 0
                         : (isset($v['stock']) && is_numeric($v['stock']) ? max(0, (int)$v['stock']) : $defaultStock);
 
-                    $isDefaultPlaceholder = in_array(strtolower(trim($vLabel)), ['default', 'default title', 'default variant'], true);
-                    $vColor = $v['attributes']['Color']
-                        ?? $v['attributes']['Option']
-                        ?? (isset($v['attributes']['Size']) || $isDefaultPlaceholder ? null : $vLabel);
+                    $isDefaultPlaceholder = in_array(strtolower(trim($vLabel)), ['default', 'default title', 'default variant', 'one size'], true);
+                    $rawColorCandidate = $v['attributes']['Color'] ?? $v['attributes']['Colour'] ?? null;
+                    if ($rawColorCandidate === null && !empty($v['attributes']) && is_array($v['attributes'])) {
+                        foreach ($v['attributes'] as $attrK => $attrV) {
+                            if ($sanitizer->isColorAttributeName((string) $attrK)) {
+                                $rawColorCandidate = (string) $attrV;
+                                break;
+                            }
+                        }
+                    }
+                    $vColor = ($rawColorCandidate !== null && $sanitizer->isGenuineColorValue((string) $rawColorCandidate))
+                        ? trim((string) $rawColorCandidate)
+                        : null;
                     $vAsin = $v['asin'] ?? $asin;
                     $vAsinKey = strtoupper(trim((string) $vAsin));
 
                     $vOptionVals = !empty($v['attributes']) && is_array($v['attributes'])
                         ? array_values(array_filter(array_map('strval', $v['attributes'])))
-                        : ($isDefaultPlaceholder ? [] : array_map('trim', preg_split('/\s*[\/|]\s*/', (string) $vLabel)));
+                        : ($isDefaultPlaceholder ? [] : array_map('trim', preg_split('/\s+\/\s+|\s*\|\s*/', (string) $vLabel)));
 
                     $rawProductTitle = !empty($v['product_title']) ? trim((string) $v['product_title']) : null;
                     $resolvedTitle = $titleResolver->resolve(
@@ -396,8 +411,16 @@ class AmazonImportService
                         : null;
 
                     $vImage = !empty($v['image']) ? trim((string) $v['image']) : null;
-                    if ($vImage === null || $vImage === '') {
+                    $sourceImageWasBlank = ($vImage === null || $vImage === '');
+                    if ($sourceImageWasBlank) {
                         $vImage = $fallbackProductImage;
+                    }
+                    if ($vImage === null || $vImage === '') {
+                        $blankImageVariants[] = [
+                            'asin' => $vAsin,
+                            'sku' => $vSku,
+                            'label' => $vLabel,
+                        ];
                     }
 
                     $payload = [
@@ -450,12 +473,44 @@ class AmazonImportService
                     } else {
                         $created = ProductVariant::create(array_merge(['product_id' => $product->id], $payload));
                         $keptIds[] = $created->id;
+                        $addedVariants[] = [
+                            'variant_id' => $created->id,
+                            'asin' => $vAsin,
+                            'sku' => $vSku,
+                            'label' => $vLabel,
+                        ];
                     }
                 }
 
+                // Soft-disable variants omitted from this scrape instead of silently deleting them
                 if (!empty($keptIds)) {
-                    $product->variants()->whereNotIn('id', $keptIds)->delete();
+                    $missingVariants = $product->variants()->whereNotIn('id', $keptIds)->get();
+                    foreach ($missingVariants as $mv) {
+                        $mv->update([
+                            'stock' => 0,
+                            'available_quantity' => 0,
+                        ]);
+                        $softDisabledVariants[] = [
+                            'variant_id' => $mv->id,
+                            'asin' => $mv->amazon_asin,
+                            'sku' => $mv->sku,
+                            'label' => $mv->combination_label,
+                            'reason' => 'missing_from_source_sync_soft_disabled',
+                        ];
+                    }
+                    if (!empty($softDisabledVariants)) {
+                        Log::warning("AmazonImportService soft-disabled " . count($softDisabledVariants) . " missing variant(s) for product #{$product->id}", [
+                            'product_id' => $product->id,
+                            'soft_disabled' => $softDisabledVariants,
+                        ]);
+                    }
                 }
+
+                $product->setAttribute('last_sync_variant_changes', [
+                    'added' => $addedVariants,
+                    'soft_disabled' => $softDisabledVariants,
+                    'blank_image_variants' => $blankImageVariants,
+                ]);
             }
 
             $product->syncLowestVariantPrice();

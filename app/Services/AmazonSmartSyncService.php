@@ -1687,7 +1687,7 @@ class AmazonSmartSyncService
             $product->loadMissing('variants:id,product_id,amazon_asin');
             $knownVariantAsins = $product->variants->pluck('amazon_asin')->filter()->unique()->values()->all();
 
-            app(\Amazon\Services\AmazonImportService::class)->importAmazonProduct(
+            $importedProduct = app(\Amazon\Services\AmazonImportService::class)->importAmazonProduct(
                 (string) $product->amazon_asin,
                 $pct,
                 $product->category_id ? (int) $product->category_id : null,
@@ -1697,6 +1697,11 @@ class AmazonSmartSyncService
                 $fixed,
                 $knownVariantAsins
             );
+            $variantChanges = $importedProduct?->getAttribute('last_sync_variant_changes') ?? [
+                'added' => [],
+                'soft_disabled' => [],
+                'blank_image_variants' => [],
+            ];
             $this->recordApiRequests(1);
             $product->refresh();
             $product->load(['variants', 'images']);
@@ -1756,6 +1761,7 @@ class AmazonSmartSyncService
                     'repaired' => $isBroken,
                     'variant_results' => $variantResults,
                     'failed_variants' => $failedVariants,
+                    'variant_changes' => $variantChanges,
                     'validation' => $validation,
                 ],
             ]);
@@ -1768,6 +1774,7 @@ class AmazonSmartSyncService
                 'changes_detected' => $changesDetected,
                 'variant_results' => $variantResults,
                 'failed_variants' => $failedVariants,
+                'variant_changes' => $variantChanges,
                 'validation' => $validation,
                 'error' => null,
             ];
@@ -1817,6 +1824,7 @@ class AmazonSmartSyncService
                 'new_price' => (float) ($product->price ?? 0),
                 'variant_results' => $syncRes['variant_results'] ?? [],
                 'failed_variants' => $syncRes['failed_variants'] ?? [],
+                'variant_changes' => $syncRes['variant_changes'] ?? ['added' => [], 'soft_disabled' => [], 'blank_image_variants' => []],
                 'validation' => $syncRes['validation'] ?? null,
             ];
         }

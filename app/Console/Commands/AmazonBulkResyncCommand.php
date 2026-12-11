@@ -4,6 +4,7 @@ namespace App\Console\Commands;
 
 use App\Models\Product;
 use App\Services\AmazonCatalogAuditService;
+use App\Services\AmazonContentSanitizer;
 use App\Services\AmazonSmartSyncService;
 use App\Services\AmazonVariantTitleResolver;
 use Illuminate\Console\Command;
@@ -19,19 +20,20 @@ class AmazonBulkResyncCommand extends Command
         {--ids= : Comma-separated product IDs to target (e.g. for staging verification)}
         {--limit=0 : Maximum number of products to process (0 = all matching)}
         {--retry-failed= : Path to a previous failed-items JSON report to retry only failed product IDs}
-        {--mode=live : "live" calls AmazonSmartSyncService::syncSingleManualProduct; "fallback-only" resolves missing variant titles locally without scraping}';
+        {--mode=fallback-only : "fallback-only" repairs titles, description junk, non-color pollution, blank images, stock sync, and Amazon tags locally without scraping or changing prices; "live" calls AmazonSmartSyncService::syncSingleManualProduct}';
 
-    protected $description = 'Batch re-sync Amazon products with dry-run mode, before/after snapshots, and a failed-items report';
+    protected $description = 'Batch re-sync/repair Amazon products with dry-run mode, before/after snapshots, and a failed-items report (never deletes/merges products or alters prices in fallback-only mode)';
 
     public function handle(
         AmazonCatalogAuditService $auditService,
         AmazonSmartSyncService $syncService,
-        AmazonVariantTitleResolver $titleResolver
+        AmazonVariantTitleResolver $titleResolver,
+        AmazonContentSanitizer $sanitizer
     ): int {
         $dryRun = (bool) $this->option('dry-run');
         $batchSize = max(1, (int) $this->option('batch-size'));
         $limit = max(0, (int) $this->option('limit'));
-        $mode = (string) ($this->option('mode') ?: 'live');
+        $mode = (string) ($this->option('mode') ?: 'fallback-only');
 
         $outDir = storage_path('app/amazon-resync');
         File::ensureDirectoryExists($outDir);
@@ -62,7 +64,11 @@ class AmazonBulkResyncCommand extends Command
                     ->orWhere(function ($q2) {
                         $q2->whereNotNull('amazon_asin')->where('amazon_asin', '!=', '');
                     })
-                    ->orWhere('sku', 'like', 'AMZ-%');
+                    ->orWhere('sku', 'like', 'AMZ-%')
+                    ->orWhere('import_source', 'like', '%amazon%')
+                    ->orWhere(function ($q3) {
+                        $q3->whereNotNull('amazon_url')->where('amazon_url', '!=', '');
+                    });
             })
             ->orderBy('id');
 
@@ -98,47 +104,144 @@ class AmazonBulkResyncCommand extends Command
         $succeeded = 0;
         $partial = 0;
         $failedItems = [];
+        $repairCounts = [
+            'titles_updated' => 0,
+            'descriptions_sanitized' => 0,
+            'non_color_cleared' => 0,
+            'blank_images_backfilled' => 0,
+            'stock_cols_synced' => 0,
+            'amazon_tags_fixed' => 0,
+        ];
 
         foreach ($products->chunk($batchSize) as $chunkIdx => $chunk) {
             $this->line(sprintf('Processing batch %d (%d products)...', $chunkIdx + 1, $chunk->count()));
 
             foreach ($chunk as $product) {
                 try {
+                    $siblingDims = $titleResolver->extractSiblingOptionsByDimension($product);
+                    $fallbackImg = $product->images->first()?->image_path;
+                    $descDirty = !empty($sanitizer->detectJunk((string) ($product->description ?? '')));
+
                     if ($dryRun) {
                         $validation = $auditService->validateProduct($product);
-                        $siblingDims = $titleResolver->extractSiblingOptionsByDimension($product);
-                        $plannedUpdates = 0;
+                        $plannedTitles = 0;
+                        $plannedColors = 0;
+                        $plannedImgs = 0;
+                        $plannedStocks = 0;
                         foreach ($product->variants as $v) {
                             $optVals = $titleResolver->extractVariantOptionValues($v);
                             $resolved = $titleResolver->resolve($v->title, (string) $product->name, $optVals, $siblingDims);
                             if ($resolved['title'] !== (string) ($v->title ?? '')) {
-                                $plannedUpdates++;
+                                $plannedTitles++;
+                            }
+                            if (trim((string) ($v->color ?? '')) !== '' && !$sanitizer->isGenuineColorValue((string) $v->color)) {
+                                $plannedColors++;
+                            }
+                            if (trim((string) ($v->image ?? '')) === '' && !empty($fallbackImg)) {
+                                $plannedImgs++;
+                            }
+                            if ((int) ($v->available_quantity ?? 0) !== (int) ($v->stock ?? 0)) {
+                                $plannedStocks++;
                             }
                         }
-                        $this->line("  [DRY-RUN] #{$product->id} ({$product->sku}): {$plannedUpdates}/{$product->variants->count()} variant titles would update; valid=" . ($validation['valid'] ? 'yes' : 'no'));
+                        $repairCounts['titles_updated'] += $plannedTitles;
+                        $repairCounts['non_color_cleared'] += $plannedColors;
+                        $repairCounts['blank_images_backfilled'] += $plannedImgs;
+                        $repairCounts['stock_cols_synced'] += $plannedStocks;
+                        if ($descDirty) $repairCounts['descriptions_sanitized']++;
+                        if (!$product->is_amazon_product || stripos((string) $product->import_source, 'amazon') === false) {
+                            $repairCounts['amazon_tags_fixed']++;
+                        }
+                        $this->line(sprintf(
+                            '  [DRY-RUN] #%d (%s): titles=%d/%d, non_color=%d, blank_img=%d, stock_sync=%d, desc_junk=%s, valid=%s',
+                            $product->id,
+                            $product->sku,
+                            $plannedTitles,
+                            $product->variants->count(),
+                            $plannedColors,
+                            $plannedImgs,
+                            $plannedStocks,
+                            $descDirty ? 'yes' : 'no',
+                            $validation['valid'] ? 'yes' : 'no'
+                        ));
                         $succeeded++;
                         continue;
                     }
 
                     if ($mode === 'fallback-only') {
-                        $siblingDims = $titleResolver->extractSiblingOptionsByDimension($product);
-                        $fallbackImg = $product->images->first()?->image_path;
+                        // Local repair ONLY — never changes any prices, never deletes or merges products/variants
+                        $unfixedBlankImgs = [];
                         foreach ($product->variants as $v) {
+                            $dirty = false;
                             $optVals = $titleResolver->extractVariantOptionValues($v);
                             $resolved = $titleResolver->resolve($v->title, (string) $product->name, $optVals, $siblingDims);
-                            $v->title = Str::limit($resolved['title'], 500, '');
-                            if (trim((string) ($v->image ?? '')) === '' && !empty($fallbackImg)) {
-                                $v->image = $fallbackImg;
+                            $nextTitle = Str::limit($resolved['title'], 500, '');
+                            if ($nextTitle !== '' && $nextTitle !== (string) ($v->title ?? '')) {
+                                $v->title = $nextTitle;
+                                $repairCounts['titles_updated']++;
+                                $dirty = true;
                             }
-                            $v->save();
+                            if (trim((string) ($v->color ?? '')) !== '' && !$sanitizer->isGenuineColorValue((string) $v->color)) {
+                                $v->color = null;
+                                $repairCounts['non_color_cleared']++;
+                                $dirty = true;
+                            }
+                            if (trim((string) ($v->image ?? '')) === '') {
+                                if (!empty($fallbackImg)) {
+                                    $v->image = $fallbackImg;
+                                    $repairCounts['blank_images_backfilled']++;
+                                    $dirty = true;
+                                } else {
+                                    $unfixedBlankImgs[] = [
+                                        'variant_id' => $v->id,
+                                        'asin' => $v->amazon_asin,
+                                        'label' => $v->combination_label,
+                                    ];
+                                }
+                            }
+                            $avail = (int) ($v->available_quantity ?? 0);
+                            $stk = (int) ($v->stock ?? 0);
+                            if ($avail !== $stk) {
+                                $canonical = $avail > 0 ? $avail : max(0, $stk);
+                                $v->available_quantity = $canonical;
+                                $v->stock = $canonical;
+                                $repairCounts['stock_cols_synced']++;
+                                $dirty = true;
+                            }
+                            if ($dirty) {
+                                $v->save();
+                            }
                         }
-                        if (!$product->is_amazon_product || empty($product->import_source)) {
-                            $product->update([
-                                'is_amazon_product' => true,
-                                'import_source' => 'amazon',
-                            ]);
+
+                        $prodUpdates = [];
+                        if ($descDirty) {
+                            $cleanDesc = $sanitizer->sanitizeDescription((string) ($product->description ?? ''));
+                            $prodUpdates['description'] = $cleanDesc;
+                            $prodUpdates['short_description'] = Str::limit(strip_tags($cleanDesc), 160);
+                            $repairCounts['descriptions_sanitized']++;
                         }
-                        $succeeded++;
+                        if (!$product->is_amazon_product || stripos((string) ($product->import_source ?? ''), 'amazon') === false) {
+                            $prodUpdates['is_amazon_product'] = true;
+                            $prodUpdates['import_source'] = 'amazon';
+                            $repairCounts['amazon_tags_fixed']++;
+                        }
+                        if (!empty($prodUpdates)) {
+                            $product->update($prodUpdates);
+                        }
+
+                        if (!empty($unfixedBlankImgs)) {
+                            $partial++;
+                            $failedItems[] = [
+                                'product_id' => $product->id,
+                                'asin' => $product->amazon_asin,
+                                'name' => $product->name,
+                                'status' => 'partial',
+                                'reason' => 'blank_variant_images_no_fallback',
+                                'failed_variants' => $unfixedBlankImgs,
+                            ];
+                        } else {
+                            $succeeded++;
+                        }
                         continue;
                     }
 
@@ -192,6 +295,7 @@ class AmazonBulkResyncCommand extends Command
             'succeeded' => $succeeded,
             'partial' => $partial,
             'failed_count' => count($failedItems),
+            'repair_summary' => $repairCounts,
             'failed_items' => $failedItems,
         ], JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES));
 
@@ -200,6 +304,17 @@ class AmazonBulkResyncCommand extends Command
         $this->table(
             ['Total', 'Succeeded', 'Partial', 'Failed'],
             [[$total, $succeeded, $partial, count($failedItems)]]
+        );
+        $this->table(
+            ['Repair Action', $dryRun ? 'Planned Count' : 'Applied Count'],
+            [
+                ['Variant titles updated', $repairCounts['titles_updated']],
+                ['Descriptions sanitized', $repairCounts['descriptions_sanitized']],
+                ['Non-color values cleared from variant.color', $repairCounts['non_color_cleared']],
+                ['Blank variant images backfilled', $repairCounts['blank_images_backfilled']],
+                ['Variant stock/available_quantity synced', $repairCounts['stock_cols_synced']],
+                ['Missing Amazon tags fixed', $repairCounts['amazon_tags_fixed']],
+            ]
         );
 
         return self::SUCCESS;
@@ -222,9 +337,11 @@ class AmazonBulkResyncCommand extends Command
                     'variant_sku' => $v->sku,
                     'combination_label' => $v->combination_label,
                     'variant_title' => $v->title,
+                    'color' => $v->color,
                     'image' => $v->image,
                     'price' => (float) $v->price,
-                    'stock' => (int) ($v->available_quantity ?: $v->stock),
+                    'available_quantity' => (int) ($v->available_quantity ?? 0),
+                    'stock' => (int) ($v->stock ?? 0),
                 ];
             }
         }
