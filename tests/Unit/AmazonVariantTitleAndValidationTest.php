@@ -130,7 +130,8 @@ class AmazonVariantTitleAndValidationTest extends TestCase
             ['Black', '20FT without wireless charging'],
             [['Black'], ['6FT without wireless charging', '20FT without wireless charging']]
         );
-        $this->assertStringContainsString('20FT without wireless charging', $strip['title']);
+        $this->assertStringStartsWith('20FT Power Strip', $strip['title']);
+        $this->assertStringContainsString('without wireless charging', $strip['title']);
         $this->assertStringNotContainsString('6FT', $strip['title']);
 
         // 32 Ounces tumbler should not retain "40oz"
@@ -338,5 +339,88 @@ class AmazonVariantTitleAndValidationTest extends TestCase
         $mf70->id = 14643;
         $wolfbox->setRelation('variants', new Collection([$mf70]));
         $this->assertNotNull($this->audit->detectMixedModelReason($wolfbox, $mf70));
+    }
+
+    public function test_boean_pink_swaddlers_size0_vacuum_5pack_and_garbled_title_regressions(): void
+    {
+        // Boean Pink: even when ASIN-fetched child title differs from parent but omits "Pink", must include "Pink"
+        $boean = $this->resolver->resolve(
+            'Boean Bluetooth Headphones, Wireless Headphones with AI Music Generation (2026)',
+            'Boean Bluetooth Headphones, Wireless Headphones with AI Music Generation',
+            ['Pink'],
+            [['Black', 'Blue', 'Pink', 'Red', 'Green']]
+        );
+        $this->assertStringContainsString('Pink', $boean['title']);
+
+        // #3259 Swaddlers Size 0 (up to 10 lbs) -> Size 4 / 120
+        $swaddlers = $this->resolver->resolve(
+            null,
+            'Pampers Swaddlers Diapers, Size 0 (up to 10 lbs), 84 Count, Fragrance Free',
+            ['Size 4', '120'],
+            [['Newborn', 'Preemie', 'Size 1', 'Size 2', 'Size 3', 'Size 4'], ['58', '84', '120']]
+        );
+        $this->assertStringContainsString('Size 4', $swaddlers['title']);
+        $this->assertStringNotContainsString('Size 0', $swaddlers['title']);
+        $this->assertStringNotContainsString('up to 10 lbs', $swaddlers['title']);
+
+        // #830 Vacuum Bags 5-Pack -> Large (Pack of 10)
+        $vac = $this->resolver->resolve(
+            null,
+            'Amazon Basics Vacuum Storage Bags, 5-Pack, Large',
+            ['Large (Pack of 10)'],
+            [['Medium', 'Large', 'Large (Pack of 10)']]
+        );
+        $this->assertStringContainsString('Large (Pack of 10)', $vac['title']);
+        $this->assertStringNotContainsString('5-Pack', $vac['title']);
+
+        // #3283 Little Movers: bare number 198 must NEVER corrupt "(8-14 lbs)" into "(8-198 lbs)"
+        $movers = $this->resolver->resolve(
+            null,
+            'Huggies Baby Diapers Size 1 (8-14 lbs), 198ct',
+            ['Size 1', '198'],
+            [['Size 1', 'Size 5'], ['14', '132', '198']]
+        );
+        $this->assertStringNotContainsString('8-198 lbs', $movers['title']);
+
+        // #825 Hefty: "Lavender Vanilla" -> "Citrus Twist" (not "Citrus Twist Vanilla")
+        $hefty = $this->resolver->resolve(
+            null,
+            'Hefty Ultra Strong 13 Gal Kitchen Trash Bags, Lavender Vanilla, 110ct',
+            ['40 Count (Pack of 1)', 'Citrus Twist'],
+            [['110 Count (Pack of 1)', '40 Count (Pack of 1)'], ['Lavender & Sweet Vanilla', 'Citrus Twist']]
+        );
+        $this->assertStringContainsString('Citrus Twist', $hefty['title']);
+        $this->assertStringNotContainsString('Vanilla', $hefty['title']);
+
+        // #2400 Power Strip: "6FT Power Strip..." -> "20FT Power Strip... - without wireless charging"
+        $strip = $this->resolver->resolve(
+            null,
+            '6FT Power Strip Tower Surge Protector, 16 Outlets',
+            ['Black', '20FT without wireless charging'],
+            [['Black'], ['6FT without wireless charging', '20FT without wireless charging']]
+        );
+        $this->assertStringStartsWith('20FT Power Strip', $strip['title']);
+
+        // Plain color extraction strips style/code/pack clutter
+        $this->assertSame('Black', $this->sanitizer->extractPlainColor('A-Double Layer Black'));
+        $this->assertSame('White', $this->sanitizer->extractPlainColor('White 6-Pack'));
+        $this->assertSame('Gray', $this->sanitizer->extractPlainColor('Gray-MF70'));
+        $this->assertSame('Purple', $this->sanitizer->extractPlainColor('Aa11 Purple'));
+        $this->assertSame('Mesa', $this->sanitizer->extractPlainColor('Mesa - 728N'));
+
+        // Orphaned JS tail stripping (#2335)
+        $this->assertSame('iPhone 16', $this->sanitizer->sanitizeDescription('}); })); iPhone 16'));
+
+        // Suspicious fallback price detection (#3289 WaterWipes Pack of 1 OOS = $43.97 = Pack of 12)
+        $wipes = new Product(['name' => 'WaterWipes', 'price' => 11.87]);
+        $wipes->id = 3289;
+        $v12 = new ProductVariant(['combination_label' => '60 Count (Pack of 12)', 'price' => 43.97, 'available_quantity' => 20]);
+        $v12->id = 1;
+        $v1 = new ProductVariant(['combination_label' => '60 Count (Pack of 1)', 'price' => 43.97, 'available_quantity' => 0]);
+        $v1->id = 2;
+        $wipes->setRelation('variants', new Collection([$v12, $v1]));
+        $flagged = $this->audit->detectSuspiciousFallbackPrices($wipes);
+        $this->assertCount(1, $flagged);
+        $this->assertSame(2, $flagged[0]['variant_id']);
     }
 }

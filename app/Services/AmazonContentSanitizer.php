@@ -14,6 +14,14 @@ class AmazonContentSanitizer
         'khaki', 'coral', 'rose', 'mint', 'lavender', 'ivory', 'charcoal', 'tan',
         'olive', 'sage', 'burgundy', 'maroon', 'turquoise', 'magenta', 'peach', 'cyan',
         'indigo', 'bronze', 'copper', 'champagne', 'taupe', 'espresso', 'slate',
+        'lilac', 'mauve', 'violet', 'aqua', 'blush', 'berry', 'plum', 'wine',
+        'crimson', 'emerald', 'lime', 'forest', 'sky', 'cobalt', 'mustard', 'amber',
+        'sand', 'camel', 'chestnut', 'mocha', 'chocolate', 'cocoa', 'mahogany', 'walnut',
+        'almond', 'pearl', 'snow', 'ash', 'graphite', 'gunmetal', 'pewter', 'platinum',
+        'titanium', 'steel', 'chrome', 'fuchsia', 'orchid', 'periwinkle', 'denim',
+        'moss', 'jade', 'pistachio', 'apricot', 'terracotta', 'rust', 'sienna',
+        'multi', 'multicolor', 'clear', 'transparent', 'rainbow', 'camo', 'leopard',
+        'marble', 'floral', 'confetti', 'seashell', 'canyon', 'cedar', 'ironstone', 'petal', 'mesa',
     ];
 
     /**
@@ -34,6 +42,9 @@ class AmazonContentSanitizer
             '/\b(?:window\.)?P\.(?:when|register|execute|declare)\s*\([\s\S]*?\}\s*\)\s*;?/i',
             '/\bA\.declarative\s*\([\s\S]*?\)\s*;?/i',
             '/\b(?:uet|uex|ue_t0|window\.ue)\s*\([^)]*\)\s*;?/i',
+            // Strip orphaned JS closing tail fragments left after partial script stripping (e.g. "}); }));")
+            '/(?:\}\s*\)+;?\s*){2,}/',
+            '/\}\s*\)+;\s*\}\s*\)+;?/',
             '/(?:<(?:p|div|span|a|li)\b[^>]*>\s*)?(?:[›»>]\s*)?See\s+more\s+product\s+details(?:\s*<\/(?:p|div|span|a|li)>)?/iu',
             '/(?:<(?:p|div|span|a|li)\b[^>]*>\s*)?Report\s+an\s+issue\s+with\s+this\s+product(?:\s*<\/(?:p|div|span|a|li)>)?/iu',
         ];
@@ -55,7 +66,7 @@ class AmazonContentSanitizer
         }
 
         $flags = [];
-        if (preg_match('/<script\b|window\.P\b|P\.when\(|P\.register\(|\(function\s*\(\w*\)\s*\{|A\.declarative|var\s+_np\s*=/i', $html)) {
+        if (preg_match('/<script\b|window\.P\b|P\.when\(|P\.register\(|\(function\s*\(\w*\)\s*\{|A\.declarative|var\s+_np\s*=|\}\s*\)\s*;\s*\}\s*\)\s*;/i', $html)) {
             $flags[] = 'script_or_js_junk';
         }
         if (stripos($html, 'See more product details') !== false) {
@@ -106,6 +117,33 @@ class AmazonContentSanitizer
             return false;
         }
         return true;
+    }
+
+    /**
+     * Extract a plain color name by stripping style/code prefixes and pack/model suffixes
+     * (e.g. "A-Double Layer Black" -> "Black", "White 6-Pack" -> "White",
+     *  "Gray-MF70" -> "Gray", "Aa11 Purple" -> "Purple", "Mesa - 728N" -> "Mesa").
+     */
+    public function extractPlainColor(?string $value): ?string
+    {
+        $v = trim((string) preg_replace('/\s+/', ' ', (string) ($value ?? '')));
+        if ($v === '' || !$this->isGenuineColorValue($v)) {
+            return null;
+        }
+        // Strip leading style/layer/code prefixes
+        $v = (string) preg_replace('/^(?:[A-Z]-)?(?:Double|Single|Triple)\s+Layer\s+/i', '', $v);
+        $v = (string) preg_replace('/^[A-Za-z]{1,2}\d{1,3}\s+/', '', $v);
+        $v = (string) preg_replace('/^Matte-/i', '', $v);
+        // Strip trailing pack/count/model/pantone suffixes
+        $v = (string) preg_replace('/\s+\d+[\s-]*(?:Pack|Packs|Count|Ct|Pcs?)\b.*$/i', '', $v);
+        $v = (string) preg_replace('/\s*-\s*[A-Z]{2,}\d+[A-Z0-9]*\b.*$/i', '', $v);
+        $v = (string) preg_replace('/\s*-\s*\d{2,4}[A-Z]\b.*$/i', '', $v);
+        $v = trim($v, " \t\n\r\0\x0B-/");
+
+        if ($v === '' || !$this->isGenuineColorValue($v)) {
+            return null;
+        }
+        return $v;
     }
 
     /**

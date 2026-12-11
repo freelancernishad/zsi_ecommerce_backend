@@ -33,12 +33,16 @@ class AmazonCatalogAuditCommand extends Command
                 ['Title token conflicts (AFTER resolver)', $s['variants_title_token_conflicts_resolved']],
                 ['Variants with blank image', $s['variants_with_blank_image']],
                 ['Variants with non-color in color column', $s['variants_non_color_in_color_col']],
+                ['Variants color with style/pack/code clutter', $s['variants_color_needs_plain_extract']],
                 ['Variants with specs-color mismatch (raw HTML)', $s['variants_specs_color_mismatch']],
                 ['Products with stale/wrong ASIN in desc table', $s['products_desc_asin_stale_or_wrong']],
                 ['Products with script/junk in description', $s['products_desc_script_or_junk']],
+                ['Products with wrong-product description', $s['products_description_wrong_product']],
                 ['Products with "/" inside option values', $s['products_slash_option_values']],
                 ['Variants with available_quantity != stock', $s['variants_stock_avail_neq_stock']],
                 ['Variants with low-stock scarcity (1..5)', $s['variants_low_stock_scarcity']],
+                ['Variants with suspicious fallback price', $s['variants_suspicious_fallback_price']],
+                ['Soft-deleted variants (restore candidates)', $s['soft_deleted_variants_restore_candidates']],
                 ['Duplicate ASIN clusters (dry-run review)', $s['duplicate_asin_clusters']],
                 ['Products in duplicate ASIN clusters', $s['duplicate_asin_products']],
                 ['Mixed-model variant flags (manual review)', $s['model_mismatch_flags']],
@@ -63,14 +67,19 @@ class AmazonCatalogAuditCommand extends Command
         File::put($diffPath, json_encode($diff, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES));
         $this->info("Source-vs-storefront diff report saved: {$diffPath} (products compared: {$diff['compared_products']}, diffs found: {$diff['products_with_diffs']})");
 
-        // Save dry-run duplicate & mixed-model cleanup plan (strictly read-only — no deletes/merges)
+        // Save dry-run duplicate, mixed-model & soft-deleted variant restore plan (strictly read-only — no deletes/merges/restores)
         $cleanupPlan = [
             'generated_at' => $audit['generated_at'],
-            'mode' => 'DRY_RUN_REVIEW_ONLY_NO_DELETES_OR_MERGES',
+            'mode' => 'DRY_RUN_REVIEW_ONLY_NO_DELETES_MERGES_OR_RESTORES',
             'duplicate_asin_clusters_count' => count($audit['duplicate_clusters']),
             'duplicate_asin_clusters' => $audit['duplicate_clusters'],
             'mixed_model_variants_count' => count($audit['model_mismatch_items']),
             'mixed_model_variants' => $audit['model_mismatch_items'],
+            'soft_deleted_restore_candidates_count' => count($audit['soft_deleted_restore_items'] ?? []),
+            'soft_deleted_restore_candidates' => $audit['soft_deleted_restore_items'] ?? [],
+            'wrong_description_products' => $audit['wrong_description_items'] ?? [],
+            'suspicious_fallback_price_count' => count($audit['suspicious_price_items'] ?? []),
+            'suspicious_fallback_price_sample' => array_slice($audit['suspicious_price_items'] ?? [], 0, 50),
         ];
         $planPath = $outDir . DIRECTORY_SEPARATOR . "cleanup_plan_dryrun_{$ts}.json";
         File::put($planPath, json_encode($cleanupPlan, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES));

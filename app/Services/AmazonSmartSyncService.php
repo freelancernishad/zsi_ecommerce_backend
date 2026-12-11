@@ -1687,7 +1687,8 @@ class AmazonSmartSyncService
             $product->loadMissing('variants:id,product_id,amazon_asin');
             $knownVariantAsins = $product->variants->pluck('amazon_asin')->filter()->unique()->values()->all();
 
-            $importedProduct = app(\Amazon\Services\AmazonImportService::class)->importAmazonProduct(
+            $importService = app(\Amazon\Services\AmazonImportService::class);
+            $importService->importAmazonProduct(
                 (string) $product->amazon_asin,
                 $pct,
                 $product->category_id ? (int) $product->category_id : null,
@@ -1697,11 +1698,7 @@ class AmazonSmartSyncService
                 $fixed,
                 $knownVariantAsins
             );
-            $variantChanges = $importedProduct?->getAttribute('last_sync_variant_changes') ?? [
-                'added' => [],
-                'soft_disabled' => [],
-                'blank_image_variants' => [],
-            ];
+            $variantChanges = $importService->getLastSyncVariantChanges((int) $product->id);
             $this->recordApiRequests(1);
             $product->refresh();
             $product->load(['variants', 'images']);
@@ -1779,9 +1776,17 @@ class AmazonSmartSyncService
                 'error' => null,
             ];
         } catch (Exception $e) {
-            $this->logSyncError($product, $e->getMessage(), $isBroken ? 'detail_view_repair' : 'detail_view_direct_import', [
+            $errMsg = $e->getMessage();
+            $isCaptcha = (bool) preg_match('/captcha|robot\s*check|automated\s*access/i', $errMsg);
+            $friendlyError = $isCaptcha
+                ? 'Amazon returned a CAPTCHA verification page — existing product data was preserved. Click Retry Sync to try again.'
+                : $errMsg;
+
+            $this->logSyncError($product, $friendlyError, $isBroken ? 'detail_view_repair' : 'detail_view_direct_import', [
                 'trigger' => $trigger,
                 'repaired' => $isBroken,
+                'error_code' => $isCaptcha ? 'captcha_blocked' : 'sync_exception',
+                'retryable' => true,
             ]);
             return [
                 'synced' => false,
@@ -1789,7 +1794,9 @@ class AmazonSmartSyncService
                 'supplier' => 'amazon',
                 'product_id' => $product->id,
                 'changes_detected' => false,
-                'error' => $e->getMessage(),
+                'error_code' => $isCaptcha ? 'captcha_blocked' : 'sync_exception',
+                'retryable' => true,
+                'error' => $friendlyError,
             ];
         }
     }
@@ -1835,6 +1842,8 @@ class AmazonSmartSyncService
             'asin' => $product->amazon_asin,
             'name' => $product->name,
             'repaired' => false,
+            'error_code' => $syncRes['error_code'] ?? 'sync_failed',
+            'retryable' => (bool) ($syncRes['retryable'] ?? true),
             'error' => $syncRes['error'] ?? 'Sync failed',
         ];
     }

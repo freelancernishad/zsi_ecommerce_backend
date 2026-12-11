@@ -10,6 +10,7 @@ use App\Models\Category;
 use App\Support\SyncClock;
 use Illuminate\Support\Str;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Log;
 use Exception;
 use Throwable;
 
@@ -17,9 +18,26 @@ class AmazonImportService
 {
     protected AmazonScraperService $scraperService;
 
+    /**
+     * In-memory per-product variant change telemetry from the most recent import/sync.
+     * Kept off Eloquent model attributes so $product->save() never tries to persist it to MySQL.
+     *
+     * @var array<int, array{added: array, soft_disabled: array, blank_image_variants: array}>
+     */
+    protected array $lastSyncVariantChanges = [];
+
     public function __construct(AmazonScraperService $scraperService)
     {
         $this->scraperService = $scraperService;
+    }
+
+    public function getLastSyncVariantChanges(int $productId): array
+    {
+        return $this->lastSyncVariantChanges[$productId] ?? [
+            'added' => [],
+            'soft_disabled' => [],
+            'blank_image_variants' => [],
+        ];
     }
 
     /**
@@ -506,11 +524,11 @@ class AmazonImportService
                     }
                 }
 
-                $product->setAttribute('last_sync_variant_changes', [
+                $this->lastSyncVariantChanges[$product->id] = [
                     'added' => $addedVariants,
                     'soft_disabled' => $softDisabledVariants,
                     'blank_image_variants' => $blankImageVariants,
-                ]);
+                ];
             }
 
             $product->syncLowestVariantPrice();

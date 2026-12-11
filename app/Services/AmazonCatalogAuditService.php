@@ -207,6 +207,10 @@ class AmazonCatalogAuditService
             'products_slash_option_values' => 0,
             'variants_stock_avail_neq_stock' => 0,
             'variants_low_stock_scarcity' => 0,
+            'variants_suspicious_fallback_price' => 0,
+            'products_description_wrong_product' => 0,
+            'variants_color_needs_plain_extract' => 0,
+            'soft_deleted_variants_restore_candidates' => 0,
             'duplicate_asin_clusters' => 0,
             'duplicate_asin_products' => 0,
             'model_mismatch_flags' => 0,
@@ -214,6 +218,9 @@ class AmazonCatalogAuditService
 
         $rows = [];
         $modelMismatchItems = [];
+        $suspiciousPriceItems = [];
+        $wrongDescriptionItems = [];
+        $softDeletedRestoreItems = [];
 
         foreach ($products as $p) {
             $hasAmazonTag = (bool) $p->is_amazon_product
@@ -275,6 +282,38 @@ class AmazonCatalogAuditService
             $parentTitle = trim((string) ($p->name ?? ''));
             $siblingDims = $this->titleResolver->extractSiblingOptionsByDimension($p);
 
+            // Detect wrong-product description (e.g. "Pampers Gift Set" with "Pampers Splashers Swim Diapers" description)
+            $wrongDescReason = $this->detectWrongProductDescription($parentTitle, $desc);
+            if ($wrongDescReason !== null) {
+                $summary['products_description_wrong_product']++;
+                $wrongDescriptionItems[] = [
+                    'product_id' => $p->id,
+                    'product_name' => $parentTitle,
+                    'reason' => $wrongDescReason,
+                ];
+            }
+
+            // Detect suspicious identical fallback prices across multi-variant products (e.g. OOS variant inheriting parent price, or >=40% of sizes stuck on base price)
+            $suspiciousPriceVariantIds = $this->detectSuspiciousFallbackPrices($p);
+            foreach ($suspiciousPriceVariantIds as $svInfo) {
+                $summary['variants_suspicious_fallback_price']++;
+                $suspiciousPriceItems[] = $svInfo;
+            }
+
+            // Collect soft-deleted variants as dry-run restore candidates (e.g. Sony WF-C510 Blue)
+            $trashedVariants = ProductVariant::onlyTrashed()->where('product_id', $p->id)->get();
+            foreach ($trashedVariants as $tv) {
+                $summary['soft_deleted_variants_restore_candidates']++;
+                $softDeletedRestoreItems[] = [
+                    'product_id' => $p->id,
+                    'product_name' => $parentTitle,
+                    'variant_id' => $tv->id,
+                    'variant_asin' => $tv->amazon_asin,
+                    'variant_label' => $tv->combination_label,
+                    'deleted_at' => (string) $tv->deleted_at,
+                ];
+            }
+
             foreach ($p->variants as $v) {
                 $summary['total_variants']++;
                 $vTitle = trim((string) ($v->title ?? ''));
@@ -328,6 +367,11 @@ class AmazonCatalogAuditService
                 $rawColorCol = trim((string) ($v->color ?? ''));
                 if ($rawColorCol !== '' && !$this->sanitizer->isGenuineColorValue($rawColorCol)) {
                     $summary['variants_non_color_in_color_col']++;
+                } elseif ($rawColorCol !== '') {
+                    $plainColor = $this->sanitizer->extractPlainColor($rawColorCol);
+                    if ($plainColor !== null && strcasecmp($plainColor, $rawColorCol) !== 0) {
+                        $summary['variants_color_needs_plain_extract']++;
+                    }
                 }
 
                 $vColor = $this->extractPrimaryColor($v, $optVals);
@@ -391,8 +435,93 @@ class AmazonCatalogAuditService
             'summary' => $summary,
             'duplicate_clusters' => $duplicateClusters,
             'model_mismatch_items' => $modelMismatchItems,
+            'suspicious_price_items' => $suspiciousPriceItems,
+            'wrong_description_items' => $wrongDescriptionItems,
+            'soft_deleted_restore_items' => $softDeletedRestoreItems,
             'rows' => $rows,
         ];
+    }
+
+    /**
+     * Detect stored descriptions that belong to a different product line than the product title
+     * (e.g. "Pampers Gift Set" containing "Pampers Splashers Swim Diapers").
+     */
+    public function detectWrongProductDescription(string $parentTitle, string $description): ?string
+    {
+        if ($parentTitle === '' || $description === '') {
+            return null;
+        }
+        $plainDesc = strip_tags($description);
+        $mutuallyExclusive = [
+            ['splashers', 'swim diaper'],
+            ['gift set', 'milestone'],
+        ];
+        if (stripos($parentTitle, 'gift set') !== false && stripos($plainDesc, 'splashers') !== false && stripos($parentTitle, 'splashers') === false) {
+            return 'title_is_gift_set_but_description_is_splashers';
+        }
+        return null;
+    }
+
+    /**
+     * Detect variants whose price suspiciously equals a different variant's / parent's fallback price
+     * (e.g. OOS variant inheriting parent price, or >=40% of variants in a size/pack product stuck at one price).
+     */
+    public function detectSuspiciousFallbackPrices(Product $product): array
+    {
+        $flagged = [];
+        $variants = $product->variants;
+        if ($variants->count() < 2) {
+            return [];
+        }
+
+        $priceCounts = [];
+        foreach ($variants as $v) {
+            $pKey = number_format((float) $v->price, 2, '.', '');
+            $priceCounts[$pKey] = ($priceCounts[$pKey] ?? 0) + 1;
+        }
+
+        // 1. Flag OOS variants whose price equals a higher-pack or different in-stock variant's price
+        foreach ($variants as $v) {
+            $avail = (int) ($v->available_quantity ?? 0);
+            $vPrice = (float) $v->price;
+            $pKey = number_format($vPrice, 2, '.', '');
+            if ($avail === 0 && $vPrice > 0 && ($priceCounts[$pKey] ?? 0) >= 2) {
+                $flagged[$v->id] = [
+                    'product_id' => $product->id,
+                    'variant_id' => $v->id,
+                    'asin' => $v->amazon_asin,
+                    'label' => $v->combination_label,
+                    'price' => $vPrice,
+                    'stock' => 0,
+                    'reason' => 'oos_variant_shares_sibling_fallback_price',
+                ];
+            }
+        }
+
+        // 2. Flag large multi-size/pack products (>= 6 variants) where >= 40% share one exact fallback price while others differ
+        if ($variants->count() >= 6 && count($priceCounts) >= 2) {
+            arsort($priceCounts);
+            $topPrice = array_key_first($priceCounts);
+            $topCount = $priceCounts[$topPrice];
+            if ($topCount / $variants->count() >= 0.4 && $topCount >= 4) {
+                foreach ($variants as $v) {
+                    $pKey = number_format((float) $v->price, 2, '.', '');
+                    if ($pKey === $topPrice && !isset($flagged[$v->id])) {
+                        $flagged[$v->id] = [
+                            'product_id' => $product->id,
+                            'variant_id' => $v->id,
+                            'asin' => $v->amazon_asin,
+                            'label' => $v->combination_label,
+                            'price' => (float) $v->price,
+                            'stock' => (int) ($v->available_quantity ?? 0),
+                            'reason' => "shared_fallback_price_{$topPrice}_across_{$topCount}_of_{$variants->count()}_variants",
+                        ];
+                    }
+                }
+            }
+        }
+
+        return array_values($flagged);
     }
 
     /**

@@ -85,7 +85,8 @@ class AmazonVariantTitleResolver
             $validation = $this->validateVariantTitle($cleanFetched, $selectedOptions, $siblingOptionsByDim, $cleanParent);
             $sameAsParent = strcasecmp($cleanFetched, $cleanParent) === 0;
 
-            if ($validation['valid'] && (!$sameAsParent || $this->containsAllOptions($cleanFetched, $cleanSelected))) {
+            // Require ALL selected option values to be reflected (fixes Boean Pink / ERGONOV Pink where Amazon child title omitted "Pink")
+            if ($validation['valid'] && $this->containsAllOptions($cleanFetched, $cleanSelected)) {
                 return [
                     'title' => $cleanFetched,
                     'source' => 'asin',
@@ -126,7 +127,7 @@ class AmazonVariantTitleResolver
             // Determine siblings ONLY for this option's dimension (never cross-dimension)
             $dimSiblings = $this->resolveDimensionSiblings($opt, $dimIdx, $cleanSelected, $siblingOptionsByDim);
 
-            // Diaper size change: strip stale weight range like "(8-14 lbs)" or "(35+ lbs)" before/during replacement
+            // Diaper size change: strip stale weight range like "(8-14 lbs)", "(up to 10 lbs)", "(35+ lbs)"
             if ($this->isDiaperSizeToken($opt)) {
                 $stripped = $this->stripStaleDiaperWeightRange($base, $opt);
                 if ($stripped !== $base) {
@@ -145,6 +146,28 @@ class AmazonVariantTitleResolver
                 continue;
             }
 
+            // 0. Bare numeric count option (e.g. diapers "198", globbles "32"): ONLY replace against "<N> Count"/"<N>ct"
+            //    NEVER run generic sibling replacement on bare numbers (prevents "(8-14 lbs)" -> "(8-198 lbs)"!)
+            if (preg_match('/^\d{1,4}$/', $opt)) {
+                $countReplaced = $this->replaceBareNumericCount($base, $opt);
+                if ($countReplaced !== null) {
+                    $base = $countReplaced;
+                    $replacedConflict = true;
+                    continue;
+                }
+                $missingToAppend[] = $opt . ' Count';
+                continue;
+            }
+
+            // 0b. Diaper size replacement even if base title has "Size 0" not listed in dimSiblings
+            if ($this->isDiaperSizeToken($opt) && preg_match('/\b(Size\s*\d+|Newborn|Preemie)\b/i', $base, $dm)) {
+                if (strcasecmp(trim($dm[1]), $opt) !== 0) {
+                    $base = (string) preg_replace('/\b(Size\s*\d+|Newborn|Preemie)\b/i', $opt, $base, 1);
+                    $replacedConflict = true;
+                    continue;
+                }
+            }
+
             // 1. Try replacing an exact conflicting sibling from the SAME dimension
             $replaced = $this->replaceConflictingSibling($base, $opt, $dimSiblings);
             if ($replaced !== null) {
@@ -161,8 +184,16 @@ class AmazonVariantTitleResolver
                 continue;
             }
 
+            // 2b. Try replacing a dimension pair (e.g. "2x3" -> "3' X 5' (Rectangular)")
+            $dimPairReplaced = $this->replaceConflictingDimensionPair($base, $opt);
+            if ($dimPairReplaced !== null) {
+                $base = $dimPairReplaced;
+                $replacedConflict = true;
+                continue;
+            }
+
             // 3. Try replacing a conflicting measurement token in the same unit family
-            //    (e.g. "100 Count" -> "300 Count", "6FT" -> "20FT", "40oz" -> "32 Ounces", "12 Ounces" -> "24 Ounces")
+            //    (e.g. "100 Count" -> "300 Count", "5-Pack" -> "Large (Pack of 10)", "6FT" -> "20FT", "40oz" -> "32 Ounces")
             $unitReplaced = $this->replaceConflictingMeasurement($base, $opt, $dimSiblings);
             if ($unitReplaced !== null) {
                 $base = $unitReplaced;
@@ -170,17 +201,7 @@ class AmazonVariantTitleResolver
                 continue;
             }
 
-            // 4. Try replacing a bare numeric count option against "<N> Count" in title (e.g. diapers: "198 Count" -> "120 Count")
-            if (preg_match('/^\d{1,4}$/', $opt)) {
-                $countReplaced = $this->replaceBareNumericCount($base, $opt);
-                if ($countReplaced !== null) {
-                    $base = $countReplaced;
-                    $replacedConflict = true;
-                    continue;
-                }
-            }
-
-            // 5. Try replacing a base color word extracted from a same-dimension sibling
+            // 4. Try replacing a base color word extracted from a same-dimension sibling
             //    (e.g. title has "Beige", sibling is "A-Double Layer Beige", selected is "A-Double Layer Black")
             $colorReplaced = $this->replaceConflictingSiblingColorWord($base, $opt, $dimSiblings);
             if ($colorReplaced !== null) {
@@ -273,7 +294,7 @@ class AmazonVariantTitleResolver
                 $baseSize = $this->extractDiaperSizeToken($parentTitle);
                 $selSize = $this->extractDiaperSizeToken($opt);
                 if ($baseSize !== null && $selSize !== null && strcasecmp($baseSize, $selSize) !== 0) {
-                    if (preg_match('/\(?\s*\d+\s*[-–+]\s*\d*\s*lbs?\)?/i', $cleanTitle)) {
+                    if (preg_match('/\(?\s*(?:up\s+to\s+|under\s+|over\s+)?\d+(?:\s*[-–+]\s*\d*)?\s*(?:lbs?|pounds?)\)?/i', $cleanTitle)) {
                         $conflicts[] = "stale_diaper_weight_range:selected:{$opt}";
                     }
                 }
@@ -508,6 +529,18 @@ class AmazonVariantTitleResolver
                 return preg_replace('/(?<![a-zA-Z0-9])Buzz\s+Lightyear(?![a-zA-Z0-9])/i', $selectedOpt, $title, 1);
             }
 
+            // Handle scent/compound "&" siblings where title omits "& Sweet" (e.g. sibling "Lavender & Sweet Vanilla" vs title "Lavender Vanilla")
+            if (str_contains($sib, '&')) {
+                $words = array_values(array_filter(preg_split('/[\s&]+/', $sib), fn($w) => mb_strlen($w) >= 3 && !in_array(strtolower($w), ['and', 'sweet', 'with', 'the'], true)));
+                if (count($words) >= 2) {
+                    $shortPair = preg_quote($words[0], '/') . '\s+' . preg_quote((string) end($words), '/');
+                    $pairPattern = '/(?<![a-zA-Z0-9])' . $shortPair . '(?![a-zA-Z0-9])/i';
+                    if (preg_match($pairPattern, $title)) {
+                        return preg_replace($pairPattern, $selectedOpt, $title, 1);
+                    }
+                }
+            }
+
             $escaped = preg_quote($sib, '/');
             $pattern = '/(?<![a-zA-Z0-9])' . $escaped . '(?![a-zA-Z0-9])/i';
             if (preg_match($pattern, $title)) {
@@ -602,9 +635,10 @@ class AmazonVariantTitleResolver
     protected function findConflictingMeasurementToken(string $title, string $selectedOpt): ?string
     {
         foreach (self::UNIT_FAMILIES as $unitRegex) {
-            if (preg_match('/(?<![a-zA-Z0-9])(\d+(?:\.\d+)?)\s*(?:' . $unitRegex . ')(?![a-zA-Z0-9])/i', $selectedOpt, $selMatch)) {
+            if (preg_match('/(?<![a-zA-Z0-9])(\d+(?:\.\d+)?)[\s-]*(?:' . $unitRegex . ')(?![a-zA-Z0-9])/i', $selectedOpt, $selMatch)
+                || preg_match('/\bPack\s+of\s+(\d+)\b/i', $selectedOpt, $selMatch)) {
                 $selNum = (float) $selMatch[1];
-                if (preg_match_all('/(?<![a-zA-Z0-9])(\d+(?:\.\d+)?)\s*(?:' . $unitRegex . ')(?![a-zA-Z0-9])/i', $title, $titleMatches, PREG_SET_ORDER)) {
+                if (preg_match_all('/(?<![a-zA-Z0-9])(\d+(?:\.\d+)?)[\s-]*(?:' . $unitRegex . ')(?![a-zA-Z0-9])/i', $title, $titleMatches, PREG_SET_ORDER)) {
                     foreach ($titleMatches as $tm) {
                         $titleNum = (float) $tm[1];
                         if (abs($titleNum - $selNum) > 0.0001 && stripos($selectedOpt, $tm[0]) === false) {
@@ -619,16 +653,45 @@ class AmazonVariantTitleResolver
 
     protected function replaceConflictingMeasurement(string $title, string $selectedOpt, array $dimSiblings = []): ?string
     {
-        foreach (self::UNIT_FAMILIES as $unitRegex) {
-            if (preg_match('/(?<![a-zA-Z0-9])(\d+(?:\.\d+)?)\s*(?:' . $unitRegex . ')(?![a-zA-Z0-9])/i', $selectedOpt, $selMatch)) {
+        foreach (self::UNIT_FAMILIES as $family => $unitRegex) {
+            $selNum = null;
+            $selCoreToken = null;
+            if (preg_match('/(?<![a-zA-Z0-9])(\d+(?:\.\d+)?)[\s-]*(?:' . $unitRegex . ')(?![a-zA-Z0-9])/i', $selectedOpt, $selMatch)) {
                 $selNum = (float) $selMatch[1];
-                $pattern = '/(?<![a-zA-Z0-9])(\d+(?:\.\d+)?)\s*(?:' . $unitRegex . ')(?![a-zA-Z0-9])/i';
-                if (preg_match($pattern, $title, $tm)) {
-                    $titleNum = (float) $tm[1];
-                    if (abs($titleNum - $selNum) > 0.0001) {
-                        return preg_replace($pattern, $selectedOpt, $title, 1);
+                $selCoreToken = $selMatch[0];
+            } elseif ($family === 'count' && preg_match('/\bPack\s+of\s+(\d+)\b/i', $selectedOpt, $selMatch)) {
+                $selNum = (float) $selMatch[1];
+                $selCoreToken = $selMatch[0];
+            }
+            if ($selNum === null) {
+                continue;
+            }
+            $pattern = '/(?<![a-zA-Z0-9])(\d+(?:\.\d+)?)[\s-]*(?:' . $unitRegex . ')(?![a-zA-Z0-9])/i';
+            if (preg_match($pattern, $title, $tm, PREG_OFFSET_CAPTURE)) {
+                $titleNum = (float) $tm[1][0];
+                if (abs($titleNum - $selNum) > 0.0001) {
+                    // If replacing at the very start of the title and selectedOpt has extra trailing words
+                    // (e.g. "20FT without wireless charging" replacing "6FT" in "6FT Power Strip..."),
+                    // replace the measurement cleanly in-place and append the extra qualifier at the end.
+                    $matchPos = (int) $tm[0][1];
+                    $remainder = trim(str_ireplace((string) $selCoreToken, '', $selectedOpt));
+                    if ($matchPos === 0 && $remainder !== '' && mb_strlen($remainder) > 6) {
+                        $replaced = preg_replace($pattern, (string) $selCoreToken, $title, 1);
+                        return rtrim((string) $replaced, " \t\n\r\0\x0B-,") . ' - ' . $remainder;
                     }
+                    return preg_replace($pattern, $selectedOpt, $title, 1);
                 }
+            }
+        }
+        return null;
+    }
+
+    protected function replaceConflictingDimensionPair(string $title, string $selectedOpt): ?string
+    {
+        $pairRegex = '/(?<![a-zA-Z0-9])\d+(?:\.\d+)?(?:\'|\'\'|"|\s*(?:ft|in))?\s*[x×]\s*\d+(?:\.\d+)?(?:\'|\'\'|"|\s*(?:ft|in))?(?![a-zA-Z0-9])/iu';
+        if (preg_match($pairRegex, $selectedOpt, $selM) && preg_match($pairRegex, $title, $titleM)) {
+            if (strcasecmp(trim($selM[0]), trim($titleM[0])) !== 0) {
+                return preg_replace($pairRegex, $selectedOpt, $title, 1);
             }
         }
         return null;
@@ -639,7 +702,8 @@ class AmazonVariantTitleResolver
         $pattern = '/(?<![a-zA-Z0-9])(\d{1,4})\s*(Count|Ct)(?![a-zA-Z0-9])/i';
         if (preg_match($pattern, $title, $m)) {
             if ((int) $m[1] !== (int) $selectedCount) {
-                return preg_replace($pattern, $selectedCount . ' ' . $m[2], $title, 1);
+                $sep = preg_match('/\d\s+[a-z]/i', $m[0]) ? ' ' : '';
+                return preg_replace($pattern, $selectedCount . $sep . $m[2], $title, 1);
             }
             return $title;
         }
@@ -683,9 +747,9 @@ class AmazonVariantTitleResolver
         if ($baseSize === null || strcasecmp($baseSize, $selectedSize) === 0) {
             return $title;
         }
-        // Strip parenthetical weight ranges like "(8-14 lbs)", "(15-34 lbs)", "(35+ lbs)" or bare ", 35+ lbs"
-        $title = (string) preg_replace('/\s*\(\s*\d+(?:\s*[-–+]\s*\d*)?\s*(?:lbs?|pounds?)\s*\)/i', '', $title);
-        $title = (string) preg_replace('/\s*,?\s*\b\d+\s*(?:[-–]\s*\d+|\+)\s*(?:lbs?|pounds?)\b/i', '', $title);
+        // Strip parenthetical weight ranges like "(8-14 lbs)", "(up to 10 lbs)", "(15-34 lbs)", "(35+ lbs)" or bare ", 35+ lbs"
+        $title = (string) preg_replace('/\s*\(\s*(?:up\s+to\s+|under\s+|over\s+)?\d+(?:\s*[-–+]\s*\d*)?\s*(?:lbs?|pounds?)\s*\)/i', '', $title);
+        $title = (string) preg_replace('/\s*,?\s*\b(?:up\s+to\s+)?\d+\s*(?:[-–]\s*\d+|\+)\s*(?:lbs?|pounds?)\b/i', '', $title);
         return $this->cleanPunctuation($title);
     }
 }
