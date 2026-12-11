@@ -475,6 +475,20 @@ class AlibabaService
             ? ($raw['result']['result_data'] ?? $raw['product'] ?? $raw['result'] ?? $raw)
             : ($raw['result']['item'] ?? $raw['item'] ?? $raw);
 
+        if ($source === 'official') {
+            $isCountryRisk = filter_var($item['is_country_risk'] ?? false, FILTER_VALIDATE_BOOLEAN);
+            $hasTitle = !empty($item['title']) || !empty($item['subject']);
+            $hasSkus = !empty($item['skus']);
+
+            if ($isCountryRisk && !$hasTitle && !$hasSkus) {
+                throw new Exception("Alibaba product #{$productId} is unavailable or restricted for dropshipping to the selected destination country (is_country_risk).");
+            }
+
+            if (!$hasTitle && !$hasSkus) {
+                throw new Exception("Alibaba product #{$productId} is not available in the Dropshipping API. Only dropship-eligible products can be imported via Official API.");
+            }
+        }
+
         $images = [];
         $rawImages = $item['images'] ?? $item['image_urls'] ?? $item['product_images'] ?? [];
         if (is_string($rawImages)) {
