@@ -644,4 +644,176 @@ class AmazonSyncRegressionTest extends TestCase
         $this->assertEmpty($syncRes['failed_variants']);
         $this->assertStringContainsString('Cozy Comfort', (string) $cozy->fresh()->title);
     }
+
+    /**
+     * Regression: Storefront detail-view sync runs on-demand per selected variant with per-variant cooldown
+     * (never triggers eager bulk remaining-variant scraping; repeat clicks within cooldown make 0 API calls).
+     */
+    public function test_detail_view_on_demand_variant_sync_respects_per_variant_cooldown(): void
+    {
+        $product = Product::create([
+            'name' => 'Beats Flex Wireless Earbuds - Black',
+            'slug' => 'beats-ondemand-' . uniqid(),
+            'sku' => 'AMZ-B0BEATS001',
+            'price' => 39.99,
+            'cost_per_item' => 30.00,
+            'stock_quantity' => 40,
+            'status' => 'published',
+            'description' => '<p>Beats Flex wireless earbuds with all-day comfort.</p>',
+            'variant_options' => [['name' => 'Color', 'values' => ['Black', 'Flame Blue']]],
+            'is_amazon_product' => true,
+            'amazon_asin' => 'B0BEATS001',
+            'amazon_synced_at' => now()->subDays(2),
+        ]);
+        \App\Models\ProductImage::create([
+            'product_id' => $product->id,
+            'image_path' => 'https://m.media-amazon.com/images/I/beats1.jpg',
+        ]);
+        $v1 = \App\Models\ProductVariant::create([
+            'product_id' => $product->id,
+            'combination_label' => 'Black',
+            'title' => 'Beats Flex Wireless Earbuds - Black',
+            'image' => 'https://m.media-amazon.com/images/I/beats1.jpg',
+            'price' => 39.99,
+            'stock' => 20,
+            'available_quantity' => 20,
+            'sku' => 'AMZ-B0BEATS001',
+            'amazon_asin' => 'B0BEATS001',
+        ]);
+        $v2 = \App\Models\ProductVariant::create([
+            'product_id' => $product->id,
+            'combination_label' => 'Flame Blue',
+            'title' => 'Beats Flex Wireless Earbuds - Flame Blue',
+            'image' => 'https://m.media-amazon.com/images/I/beats2.jpg',
+            'price' => 44.99,
+            'stock' => 20,
+            'available_quantity' => 20,
+            'sku' => 'AMZ-B0BEATS002',
+            'amazon_asin' => 'B0BEATS002',
+        ]);
+
+        \App\Models\SiteSetting::updateOrCreate(
+            ['key' => 'amazon_sync_on_product_view'],
+            ['value' => '1']
+        );
+        $baseConfig = app(AmazonSmartSyncService::class)->getConfig();
+        $syncMock = $this->getMockBuilder(AmazonSmartSyncService::class)
+            ->onlyMethods(['fetchSingleAsinPriceStock', 'getConfig'])
+            ->getMock();
+        $syncMock->method('getConfig')->willReturn(array_merge($baseConfig, [
+            'jit_sync_enabled' => true,
+            'jit_on_product_view' => true,
+            'sync_provider' => 'brightdata_lightweight',
+            'detail_view_cooldown_hours' => 6,
+            'default_stock' => 20,
+            'daily_request_cap_enabled' => false,
+            'daily_request_cap' => 5000,
+        ]));
+        $syncMock->expects($this->exactly(2))
+            ->method('fetchSingleAsinPriceStock')
+            ->willReturnCallback(function (string $asin) {
+                return [
+                    'api_calls' => 1,
+                    'data' => [
+                        'price' => $asin === 'B0BEATS001' ? 37.99 : 42.99,
+                        'stock' => 20,
+                        'available' => true,
+                    ],
+                ];
+            });
+
+        // 1. Page load (primary) syncs ONLY v1 and returns has_remaining = false
+        $product->load(['images', 'variants']);
+        $res1 = $syncMock->syncSingleOnDetailView($product, 'primary', [], $v1->id);
+        $this->assertTrue($res1['synced'], 'res1=' . json_encode($res1));
+        $this->assertFalse($res1['has_remaining']);
+
+        // 2. Re-selecting v1 within 6h cooldown makes ZERO API calls
+        $res1Again = $syncMock->syncSingleOnDetailView($product, 'variant', [], $v1->id);
+        $this->assertFalse($res1Again['synced']);
+        $this->assertTrue($res1Again['fresh']);
+        $this->assertSame('variant_recently_synced', $res1Again['reason']);
+
+        // 3. Selecting v2 syncs ONLY v2 (2nd and final API call)
+        $res2 = $syncMock->syncSingleOnDetailView($product, 'variant', [], $v2->id);
+        $this->assertTrue($res2['synced']);
+        $this->assertFalse($res2['has_remaining']);
+    }
+
+    /**
+     * Regression: Storefront listing/search aligns card title, price, image, and matched_variant_sku
+     * to the lowest-priced variant on general listing (Option 1) AND to the matched variant on
+     * variant-specific search like "Swaddlers Size 3" (Option 2), while keeping payload slim.
+     */
+    public function test_storefront_search_aligns_card_to_lowest_variant_and_matches_variant_queries(): void
+    {
+        $product = Product::create([
+            'name' => 'Pampers Swaddlers Diapers, Size 0 (up to 10 lbs), 84 Count',
+            'slug' => 'pampers-swaddlers-search-' . uniqid(),
+            'sku' => 'AMZ-B0SIZE0084',
+            'price' => 8.97,
+            'stock_quantity' => 60,
+            'status' => 'published',
+            'is_amazon_product' => true,
+            'amazon_asin' => 'B0SIZE0084',
+            'variant_options' => [
+                ['name' => '1', 'values' => ['Newborn', 'Size 3']],
+                ['name' => 'Option 2', 'values' => ['31', '136']],
+            ],
+        ]);
+        \App\Models\ProductImage::create([
+            'product_id' => $product->id,
+            'image_path' => 'https://m.media-amazon.com/images/I/base.jpg',
+        ]);
+        \App\Models\ProductVariant::create([
+            'product_id' => $product->id,
+            'combination_label' => 'Newborn / 31',
+            'title' => null,
+            'image' => 'https://m.media-amazon.com/images/I/newborn31.jpg',
+            'price' => 8.97,
+            'stock' => 20,
+            'available_quantity' => 20,
+            'sku' => 'AMZ-B0NEWBORN1',
+            'amazon_asin' => 'B0NEWBORN1',
+        ]);
+        \App\Models\ProductVariant::create([
+            'product_id' => $product->id,
+            'combination_label' => 'Size 3 / 136',
+            'title' => null,
+            'image' => 'https://m.media-amazon.com/images/I/size3136.jpg',
+            'price' => 39.29,
+            'stock' => 20,
+            'available_quantity' => 20,
+            'sku' => 'AMZ-B0SIZE3136',
+            'amazon_asin' => 'B0SIZE3136',
+        ]);
+
+        $controller = app(\App\Http\Controllers\Common\ProductController::class);
+
+        // Option 1: General search ("Swaddlers") -> aligns title, price, image, and SKU to lowest-priced variant ($8.97 Newborn / 31)
+        $genReq = \Illuminate\Http\Request::create('/api/ecommerce/products', 'GET', ['q' => 'Swaddlers']);
+        $genJson = $controller->index($genReq)->getData(true);
+        $genItem = collect($genJson['data']['data'])->firstWhere('id', $product->id);
+
+        $this->assertNotNull($genItem);
+        $this->assertEquals(8.97, (float) $genItem['price']);
+        $this->assertSame('AMZ-B0NEWBORN1', $genItem['matched_variant_sku']);
+        $this->assertStringContainsString('Newborn', $genItem['name']);
+        $this->assertStringContainsString('31 Count', $genItem['name']);
+        $this->assertStringNotContainsString('Size 0', $genItem['name']);
+        $this->assertSame('https://m.media-amazon.com/images/I/newborn31.jpg', $genItem['images'][0]['image_path']);
+        $this->assertArrayNotHasKey('variants', $genItem);
+
+        // Option 2: Variant-specific search ("Swaddlers Size 3") -> aligns card to Size 3 / 136 ($39.29)
+        $varReq = \Illuminate\Http\Request::create('/api/ecommerce/products', 'GET', ['q' => 'Swaddlers Size 3']);
+        $varJson = $controller->index($varReq)->getData(true);
+        $varItem = collect($varJson['data']['data'])->firstWhere('id', $product->id);
+
+        $this->assertNotNull($varItem);
+        $this->assertEquals(39.29, (float) $varItem['price']);
+        $this->assertSame('AMZ-B0SIZE3136', $varItem['matched_variant_sku']);
+        $this->assertStringContainsString('Size 3', $varItem['name']);
+        $this->assertStringContainsString('136 Count', $varItem['name']);
+        $this->assertSame('https://m.media-amazon.com/images/I/size3136.jpg', $varItem['images'][0]['image_path']);
+    }
 }

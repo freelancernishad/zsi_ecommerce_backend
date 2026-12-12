@@ -23,13 +23,46 @@ class ProductController extends Controller
             ->withCount('variants')
             ->where('status', 'published');
 
-        // Search by name or description
-        if ($request->has('q') && !empty($request->q)) {
-            $searchTerm = '%' . $request->q . '%';
-            $query->where(function ($q) use ($searchTerm) {
+        // Variant-aware search by product name/description AND variant title/options/SKU
+        $rawSearchQuery = $request->has('q') ? trim((string) $request->q) : '';
+        if ($rawSearchQuery !== '') {
+            $searchTerm = '%' . $rawSearchQuery . '%';
+            $tokens = array_values(array_filter(
+                preg_split('/[\s,\/\-]+/', $rawSearchQuery) ?: [],
+                fn($t) => mb_strlen(trim((string) $t)) >= 2
+            ));
+            $query->where(function ($q) use ($searchTerm, $tokens) {
                 $q->where('name', 'like', $searchTerm)
                   ->orWhere('description', 'like', $searchTerm)
-                  ->orWhere('short_description', 'like', $searchTerm);
+                  ->orWhere('short_description', 'like', $searchTerm)
+                  ->orWhereHas('variants', function ($vq) use ($searchTerm) {
+                      $vq->where('title', 'like', $searchTerm)
+                         ->orWhere('combination_label', 'like', $searchTerm)
+                         ->orWhere('color', 'like', $searchTerm)
+                         ->orWhere('size', 'like', $searchTerm)
+                         ->orWhere('sku', 'like', $searchTerm);
+                  });
+
+                // Multi-word variant search (e.g. "Swaddlers Size 3" or "Boean Pink"):
+                // every token must match either the product or one of its variants
+                if (count($tokens) >= 2 && count($tokens) <= 6) {
+                    $q->orWhere(function ($multi) use ($tokens) {
+                        foreach ($tokens as $tok) {
+                            $like = '%' . $tok . '%';
+                            $multi->where(function ($sub) use ($like) {
+                                $sub->where('name', 'like', $like)
+                                    ->orWhere('tags', 'like', $like)
+                                    ->orWhereHas('variants', function ($vq) use ($like) {
+                                        $vq->where('title', 'like', $like)
+                                           ->orWhere('combination_label', 'like', $like)
+                                           ->orWhere('color', 'like', $like)
+                                           ->orWhere('size', 'like', $like)
+                                           ->orWhere('sku', 'like', $like);
+                                    });
+                            });
+                        }
+                    });
+                }
             });
         }
 
@@ -300,6 +333,8 @@ class ProductController extends Controller
             'walmart_item_id',
             'walmart_url',
         ];
+        $this->alignProductCardsToVariants($products->getCollection(), $rawSearchQuery !== '' ? $rawSearchQuery : null);
+
         $products->getCollection()->each(function ($p) use ($hiddenFields) {
             $p->makeHidden($hiddenFields);
             if ($p->relationLoaded('images')) {
@@ -325,22 +360,177 @@ class ProductController extends Controller
             'category.parent.parent.parent:id,name,slug,parent_id',
         ])
         ->where('status', 'published')
-        ->select('id', 'name', 'slug', 'price', 'original_price', 'category_id', 'rating');
+        ->select('id', 'name', 'slug', 'sku', 'price', 'original_price', 'category_id', 'rating', 'variant_options', 'continue_selling');
 
-        if ($request->has('q') && !empty($request->q)) {
-            $searchTerm = '%' . $request->q . '%';
-            $query->where(function ($q) use ($searchTerm) {
+        $rawSearchQuery = $request->has('q') ? trim((string) $request->q) : '';
+        if ($rawSearchQuery !== '') {
+            $searchTerm = '%' . $rawSearchQuery . '%';
+            $tokens = array_values(array_filter(
+                preg_split('/[\s,\/\-]+/', $rawSearchQuery) ?: [],
+                fn($t) => mb_strlen(trim((string) $t)) >= 2
+            ));
+            $query->where(function ($q) use ($searchTerm, $tokens) {
                 $q->where('name', 'like', $searchTerm)
-                  ->orWhere('tags', 'like', $searchTerm);
+                  ->orWhere('tags', 'like', $searchTerm)
+                  ->orWhereHas('variants', function ($vq) use ($searchTerm) {
+                      $vq->where('title', 'like', $searchTerm)
+                         ->orWhere('combination_label', 'like', $searchTerm)
+                         ->orWhere('color', 'like', $searchTerm)
+                         ->orWhere('size', 'like', $searchTerm)
+                         ->orWhere('sku', 'like', $searchTerm);
+                  });
+
+                if (count($tokens) >= 2 && count($tokens) <= 6) {
+                    $q->orWhere(function ($multi) use ($tokens) {
+                        foreach ($tokens as $tok) {
+                            $like = '%' . $tok . '%';
+                            $multi->where(function ($sub) use ($like) {
+                                $sub->where('name', 'like', $like)
+                                    ->orWhere('tags', 'like', $like)
+                                    ->orWhereHas('variants', function ($vq) use ($like) {
+                                        $vq->where('title', 'like', $like)
+                                           ->orWhere('combination_label', 'like', $like)
+                                           ->orWhere('color', 'like', $like)
+                                           ->orWhere('size', 'like', $like)
+                                           ->orWhere('sku', 'like', $like);
+                                    });
+                            });
+                        }
+                    });
+                }
             });
         }
 
         $products = $query->limit(8)->get();
+        $this->alignProductCardsToVariants($products, $rawSearchQuery !== '' ? $rawSearchQuery : null);
+        $products->each(fn($p) => $p->makeHidden(['variant_options', 'continue_selling']));
 
         return response()->json([
             'status' => 'success',
             'data'   => $products
         ]);
+    }
+
+    /**
+     * Align each multi-variant product card's title, price, image, and matched_variant_sku
+     * to ONE consistent variant:
+     * - When a search query specifically matches a variant (e.g. "Swaddlers Size 3" or "Boean Pink"),
+     *   picks that best-matching variant so title, image, price, and link (?sku=...) all agree.
+     * - Otherwise picks the lowest-priced in-stock variant (matching products.price) so cards never
+     *   show one variant's title alongside a different variant's price.
+     * Unsets the variants relation afterward so listing responses remain slim.
+     */
+    protected function alignProductCardsToVariants($products, ?string $searchQuery = null): void
+    {
+        if ($products->isEmpty()) {
+            return;
+        }
+
+        $products->load([
+            'variants:id,product_id,sku,title,combination_label,color,size,price,discount_price,image,available_quantity,stock',
+        ]);
+
+        $titleResolver = app(\App\Services\AmazonVariantTitleResolver::class);
+        $queryLower = mb_strtolower(trim((string) $searchQuery));
+        $queryTokens = $queryLower !== ''
+            ? array_values(array_filter(
+                preg_split('/[\s,\/\-]+/', $queryLower) ?: [],
+                fn($t) => mb_strlen(trim((string) $t)) >= 2
+            ))
+            : [];
+
+        foreach ($products as $p) {
+            $variants = $p->relationLoaded('variants') ? $p->variants : collect();
+            if ($variants->count() <= 1) {
+                $p->unsetRelation('variants');
+                continue;
+            }
+
+            $allowOos = (int) ($p->continue_selling ?? 0) === 1;
+            $inStock = $variants->filter(fn($v) => max((int) ($v->available_quantity ?? 0), (int) ($v->stock ?? 0)) > 0);
+            $pool = (!$allowOos && $inStock->isNotEmpty()) ? $inStock : $variants;
+
+            $effectivePrice = function ($v): float {
+                $disc = (float) ($v->discount_price ?? 0);
+                $base = (float) ($v->price ?? 0);
+                return ($disc > 0 && ($base <= 0 || $disc < $base)) ? $disc : $base;
+            };
+
+            $selectedVariant = null;
+
+            // Option 2: Variant-specific search match (only when query differentiates a variant from siblings)
+            if (!empty($queryTokens)) {
+                $scores = [];
+                foreach ($pool as $v) {
+                    $haystack = mb_strtolower(trim(implode(' ', array_filter([
+                        (string) ($v->combination_label ?? ''),
+                        (string) ($v->color ?? ''),
+                        (string) ($v->size ?? ''),
+                        (string) ($v->sku ?? ''),
+                    ]))));
+                    $titleHay = mb_strtolower((string) ($v->title ?? ''));
+                    $score = 0;
+                    if ($queryLower !== '' && $haystack !== '' && str_contains($haystack, $queryLower)) {
+                        $score += 10;
+                    }
+                    foreach ($queryTokens as $tok) {
+                        if ($haystack !== '' && preg_match('/(?<![a-z0-9])' . preg_quote($tok, '/') . '(?![a-z0-9])/i', $haystack)) {
+                            $score += 3;
+                        } elseif ($titleHay !== '' && preg_match('/(?<![a-z0-9])' . preg_quote($tok, '/') . '(?![a-z0-9])/i', $titleHay)) {
+                            $score += 1;
+                        }
+                    }
+                    $scores[$v->id] = $score;
+                }
+                $maxScore = !empty($scores) ? max($scores) : 0;
+                $minScore = !empty($scores) ? min($scores) : 0;
+                if ($maxScore > 0 && $maxScore > $minScore) {
+                    $topCandidates = $pool->filter(fn($v) => ($scores[$v->id] ?? 0) === $maxScore);
+                    $selectedVariant = $topCandidates
+                        ->sortBy(fn($v) => $effectivePrice($v) > 0 ? $effectivePrice($v) : PHP_FLOAT_MAX)
+                        ->first();
+                }
+            }
+
+            // Option 1: Default lowest-priced in-stock variant (aligns title/image/sku with products.price)
+            if (!$selectedVariant) {
+                $selectedVariant = $pool
+                    ->sortBy(fn($v) => $effectivePrice($v) > 0 ? $effectivePrice($v) : PHP_FLOAT_MAX)
+                    ->first();
+            }
+
+            if ($selectedVariant) {
+                $vPrice = $effectivePrice($selectedVariant);
+                if ($vPrice > 0) {
+                    $p->price = number_format($vPrice, 2, '.', '');
+                }
+
+                $siblingDims = $titleResolver->extractSiblingOptionsByDimension($p);
+                $optVals = $titleResolver->extractVariantOptionValues($selectedVariant);
+                $resolved = $titleResolver->resolve(
+                    $selectedVariant->title ?: null,
+                    (string) ($p->name ?? ''),
+                    $optVals,
+                    $siblingDims
+                );
+                if (!empty($resolved['title'])) {
+                    $p->name = $resolved['title'];
+                }
+
+                if (!empty($selectedVariant->sku)) {
+                    $p->setAttribute('matched_variant_sku', (string) $selectedVariant->sku);
+                }
+
+                $vImg = trim((string) ($selectedVariant->image ?? ''));
+                if ($vImg !== '' && $p->relationLoaded('images')) {
+                    $existingImgs = $p->images->filter(fn($img) => trim((string) $img->image_path) !== $vImg)->values();
+                    $lead = new \App\Models\ProductImage(['product_id' => $p->id, 'image_path' => $vImg]);
+                    $p->setRelation('images', collect([$lead])->merge($existingImgs)->take(2)->values());
+                }
+            }
+
+            $p->unsetRelation('variants');
+        }
     }
 
     /**

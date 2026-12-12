@@ -828,20 +828,24 @@ class AmazonSmartSyncService
             return $this->syncRemainingVariantsOnDetailView($product, $config, $excludeAsins);
         }
 
-        if ($stage === 'variant' && $variantId !== null) {
-            return $this->syncSingleVariantOnDetailView($product, $config, $variantId);
+        if (($stage === 'variant' || $stage === 'primary') && $variantId !== null) {
+            $syncHelper = app(InventorySyncService::class);
+            if (!$syncHelper->isProductStructurallyBroken($product)) {
+                return $this->syncSingleVariantOnDetailView($product, $config, $variantId);
+            }
         }
 
         $tenant = $this->tenantCachePrefix();
+        $cooldownHours = $this->resolveDetailViewCooldownHours($config);
 
-        $isRecentlySynced = function (Product $prod, bool $broken = false) use ($tenant): bool {
+        $isRecentlySynced = function (Product $prod, bool $broken = false) use ($tenant, $cooldownHours): bool {
             if ($broken) {
                 return Cache::has("{$tenant}_detail_view_repair_cooldown_{$prod->id}");
             }
             if (Cache::has("{$tenant}_detail_view_sync_recent_{$prod->id}")) {
                 return true;
             }
-            if (SyncClock::isFresh($prod->amazon_synced_at, self::DETAIL_VIEW_COOLDOWN_HOURS)) {
+            if (SyncClock::isFresh($prod->amazon_synced_at, $cooldownHours)) {
                 return true;
             }
             return false;
@@ -899,11 +903,13 @@ class AmazonSmartSyncService
             }
 
             $syncRes = $this->syncPrimaryVariantOnDetailView($product, $config);
+            // On-demand lazy variant sync: primary stage syncs ONLY the initial variant;
+            // other variants sync individually only when a shopper selects them (with per-variant cooldown).
+            $syncRes['has_remaining'] = false;
             if (!empty($syncRes['synced'])) {
-                if (!empty($syncRes['has_remaining'])) {
-                    Cache::put("{$tenant}_detail_view_primary_recent_{$product->id}", true, now()->addMinutes(2));
-                } else {
-                    Cache::put("{$tenant}_detail_view_sync_recent_{$product->id}", true, now()->addHours(self::DETAIL_VIEW_COOLDOWN_HOURS));
+                Cache::put("{$tenant}_detail_view_primary_recent_{$product->id}", true, now()->addHours($cooldownHours));
+                foreach (($syncRes['synced_asins'] ?? []) as $sAsin) {
+                    Cache::put("{$tenant}_detail_view_asin_recent_{$product->id}_{$sAsin}", true, now()->addHours($cooldownHours));
                 }
             } else {
                 Cache::put("{$tenant}_detail_view_primary_recent_{$product->id}", true, 60);
@@ -913,6 +919,12 @@ class AmazonSmartSyncService
         } finally {
             optional($lock)->release();
         }
+    }
+
+    protected function resolveDetailViewCooldownHours(array $config): int
+    {
+        $raw = (int) ($config['detail_view_cooldown_hours'] ?? self::DETAIL_VIEW_COOLDOWN_HOURS);
+        return max(1, min(48, $raw > 0 ? $raw : self::DETAIL_VIEW_COOLDOWN_HOURS));
     }
 
     /**
@@ -1260,7 +1272,7 @@ class AmazonSmartSyncService
                 'repaired' => false,
                 'supplier' => 'amazon',
                 'stage' => 'primary',
-                'has_remaining' => $hasRemaining,
+                'has_remaining' => false,
                 'synced_asins' => $syncedAsins,
                 'synced_variant_ids' => $syncedVariantIds,
                 'product_id' => $product->id,
@@ -1529,9 +1541,10 @@ class AmazonSmartSyncService
     protected function syncSingleVariantOnDetailView(Product $product, array $config, int $variantId): array
     {
         $tenant = $this->tenantCachePrefix();
+        $cooldownHours = $this->resolveDetailViewCooldownHours($config);
         if (
             Cache::has("{$tenant}_detail_view_sync_recent_{$product->id}")
-            || SyncClock::isFresh($product->amazon_synced_at, self::DETAIL_VIEW_COOLDOWN_HOURS)
+            || SyncClock::isFresh($product->amazon_synced_at, $cooldownHours)
         ) {
             return [
                 'synced' => false,
@@ -1539,6 +1552,7 @@ class AmazonSmartSyncService
                 'reason' => 'recently_synced',
                 'stage' => 'variant',
                 'has_remaining' => false,
+                'cooldown_hours' => $cooldownHours,
                 'synced_variant_ids' => [$variantId],
             ];
         }
@@ -1610,11 +1624,12 @@ class AmazonSmartSyncService
             }
 
             $updateRes = $this->applyVariantPriceStockMap($product, $asinDataMap, $config, false);
+            $product->syncLowestVariantPrice();
             $syncedAsins = array_keys($asinDataMap);
             $syncedVariantIds = $this->resolveSyncedVariantIds($product, $syncedAsins);
 
             foreach ($syncedAsins as $sAsin) {
-                Cache::put("{$tenant}_detail_view_asin_recent_{$product->id}_{$sAsin}", true, now()->addMinutes(2));
+                Cache::put("{$tenant}_detail_view_asin_recent_{$product->id}_{$sAsin}", true, now()->addHours($cooldownHours));
             }
 
             InventorySyncLog::create([
