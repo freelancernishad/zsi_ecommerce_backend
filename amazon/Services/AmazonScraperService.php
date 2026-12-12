@@ -2208,14 +2208,21 @@ class AmazonScraperService
                     }
                 }
 
+                $isExplicitlyOos = (bool) preg_match('/currently unavailable|temporarily out of stock/i', $body);
                 if ($parsedPrice > 0) {
                     $fetchedPrices[$vAsin] = $parsedPrice;
-                    $fetchedAvail[$vAsin] = true;
-                } elseif (preg_match('/currently unavailable|temporarily out of stock/i', $body)) {
+                    if (!$isExplicitlyOos) {
+                        $fetchedAvail[$vAsin] = true;
+                    } else {
+                        $fetchedAvail[$vAsin] = false;
+                    }
+                } elseif ($isExplicitlyOos) {
                     $fetchedAvail[$vAsin] = false;
                 }
 
-                // Opportunistically harvest sibling variant OLP/prices from twister-sort-filter-data on this page
+                // Opportunistically harvest current + sibling variant OLP/prices from twister-sort-filter-data
+                // (including Temporarily out of stock variants like Pack of 2 that still show $6.97 in twister slot,
+                //  without falsely flipping an out-of-stock variant to available=true).
                 if (preg_match('/<script[^>]*data-a-state=["\'][^>]*twister-sort-filter-data[^>]*["\'][^>]*>(.*?)<\/script>/s', $body, $tm)) {
                     $tJson = json_decode(html_entity_decode($tm[1], ENT_QUOTES | ENT_HTML5, 'UTF-8'), true);
                     foreach ($tJson['sortedDimValuesForAllDims'] ?? [] as $items) {
@@ -2223,6 +2230,7 @@ class AmazonScraperService
                         foreach ($items as $item) {
                             $sAsin = strtoupper(trim((string) ($item['defaultAsin'] ?? '')));
                             if (strlen($sAsin) !== 10) continue;
+                            $dimState = strtoupper((string) ($item['dimensionValueState'] ?? ''));
                             foreach ($item['slots'] ?? [] as $slot) {
                                 $dd = $slot['displayData'] ?? [];
                                 $sPrice = 0.0;
@@ -2233,7 +2241,9 @@ class AmazonScraperService
                                 }
                                 if ($sPrice > 0 && empty($fetchedPrices[$sAsin])) {
                                     $fetchedPrices[$sAsin] = $sPrice;
-                                    $fetchedAvail[$sAsin] = true;
+                                    if ($sAsin !== $vAsin && !array_key_exists($sAsin, $fetchedAvail) && $dimState !== 'UNAVAILABLE') {
+                                        $fetchedAvail[$sAsin] = true;
+                                    }
                                 }
                             }
                         }

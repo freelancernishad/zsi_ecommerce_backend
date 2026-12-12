@@ -3400,7 +3400,9 @@ class AmazonSmartSyncService
                             if (!empty($dd['olpMessage']) && preg_match('/\$([\d,]+\.\d{2})/', (string) $dd['olpMessage'], $om)) {
                                 $pVal = (float) str_replace(',', '', $om[1]);
                                 if ($pVal > 0) {
-                                    $vAvail = true;
+                                    if (!($isSelected && $explicitlyOutOfStock)) {
+                                        $vAvail = true;
+                                    }
                                     if ($vPrice === null) {
                                         $vPrice = $pVal;
                                     }
@@ -3437,13 +3439,32 @@ class AmazonSmartSyncService
             }
         }
 
-        // Fallback: if main Buy Box price was 0 (suppressed Buy Box or local-pickup-only),
-        // promote the selected variant's OLP/twister price (or OLP widget price)
+        // Fallback: if main Buy Box price was 0 (e.g. Temporarily out of stock or suppressed Buy Box),
+        // promote the selected variant's twister-slot price WITHOUT flipping explicitlyOutOfStock to available=true.
         if ($price <= 0 && $selectedAsin !== null && !empty($variants[$selectedAsin]['price']) && (float) $variants[$selectedAsin]['price'] > 0) {
             $price = (float) $variants[$selectedAsin]['price'];
-            if (!empty($variants[$selectedAsin]['available'])) {
+            if (!$explicitlyOutOfStock && !empty($variants[$selectedAsin]['available'])) {
                 $available = true;
                 $stock = (int) ($variants[$selectedAsin]['stock'] ?? $defaultStock) ?: $defaultStock;
+            }
+        }
+        // Also check rendered twister swatch DOM price for the active selected swatch when twister-sort-filter-data omits it
+        if ($price <= 0) {
+            $swatchExpr = $selectedAsin
+                ? '//li[contains(@class, "swatchSelect") or @data-csa-c-item-id="' . $selectedAsin . '" or @data-defaultasin="' . $selectedAsin . '"]'
+                : '//li[contains(@class, "swatchSelect")]';
+            $swatchPriceNodes = $xpath->query(
+                $swatchExpr . '//span[contains(@class, "a-price") or contains(@class, "a-color-price") or contains(@id, "price")]'
+            );
+            foreach ($swatchPriceNodes as $sNode) {
+                $sText = trim((string) $sNode->nodeValue);
+                if (preg_match('/\$([\d,]+\.\d{2})/', $sText, $sm)) {
+                    $sp = (float) str_replace(',', '', $sm[1]);
+                    if ($sp > 0) {
+                        $price = $sp;
+                        break;
+                    }
+                }
             }
         }
         if ($price <= 0) {

@@ -816,4 +816,40 @@ class AmazonSyncRegressionTest extends TestCase
         $this->assertStringContainsString('136 Count', $varItem['name']);
         $this->assertSame('https://m.media-amazon.com/images/I/size3136.jpg', $varItem['images'][0]['image_path']);
     }
+
+    /**
+     * Regression: Temporarily out-of-stock variant (e.g. Pampers Ultraclean Pack of 2 B0CMK2VXFH)
+     * extracts its real $6.97 twister-slot price while staying available=false / stock=0.
+     */
+    public function test_temporarily_out_of_stock_variant_extracts_twister_slot_price_without_faking_stock(): void
+    {
+        $twisterJson = json_encode([
+            'sortedDimValuesForAllDims' => [[
+                [
+                    'defaultAsin' => 'B0CMK2VXFH',
+                    'dimensionValueState' => 'SELECTED',
+                    'slots' => [['displayData' => ['priceWithoutCurrencySymbol' => '6.97']]],
+                ],
+                [
+                    'defaultAsin' => 'B0CVH1SPNX',
+                    'dimensionValueState' => 'AVAILABLE',
+                    'slots' => [['displayData' => ['priceWithoutCurrencySymbol' => '34.23']]],
+                ],
+            ]],
+        ]);
+        $html = '<html><body>'
+            . '<div id="availability"><span>Temporarily out of stock.</span></div>'
+            . '<script type="a-state" data-a-state=\'{"key":"twister-sort-filter-data"}\'>' . $twisterJson . '</script>'
+            . '</body></html>';
+
+        $service = app(AmazonSmartSyncService::class);
+        $method = new \ReflectionMethod(AmazonSmartSyncService::class, 'parseLightweightHtml');
+        $method->setAccessible(true);
+        $parsed = $method->invoke($service, $html, 20);
+
+        $this->assertIsArray($parsed);
+        $this->assertEquals(6.97, (float) $parsed['price']);
+        $this->assertFalse((bool) $parsed['available']);
+        $this->assertSame(0, (int) $parsed['stock']);
+    }
 }
