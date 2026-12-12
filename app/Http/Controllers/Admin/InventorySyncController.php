@@ -217,12 +217,16 @@ class InventorySyncController extends Controller
             ]);
 
             $isSuccess = ($result['status'] ?? 'success') !== 'failed';
+            $isBackgroundActive = !empty($result['background_job'])
+                && !empty($result['background_job']['pending_variant_ids']);
 
             return response()->json([
                 'success' => $isSuccess,
-                'message' => $isSuccess
-                    ? 'Product resynced successfully' . (!empty($result['repaired']) ? ' (and repaired)' : '') . '.'
-                    : ($result['error'] ?? 'Product resync failed.'),
+                'message' => !$isSuccess
+                    ? ($result['error'] ?? 'Product resync failed.')
+                    : ($isBackgroundActive
+                        ? ($result['notice'] ?? 'Initial sync completed; remaining variants are completing automatically in the background.')
+                        : 'Product resynced successfully' . (!empty($result['repaired']) ? ' (and repaired)' : '') . '.'),
                 'data' => $payload,
             ]);
         } catch (\Throwable $e) {
@@ -235,6 +239,45 @@ class InventorySyncController extends Controller
                     'error' => $e->getMessage(),
                     'retryable' => true,
                 ],
+            ], 500);
+        }
+    }
+
+    /**
+     * Poll live background sync progress for a product (and optionally advance one resumable batch
+     * when tick=1 so one-click sync completes even if no queue worker daemon is running).
+     */
+    public function productSyncStatus(Request $request, int $productId)
+    {
+        try {
+            $jobService = app(\App\Services\AmazonVariantSyncJobService::class);
+            $shouldTick = in_array((string) $request->query('tick', '0'), ['1', 'true'], true);
+
+            $state = $jobService->getJobState($productId);
+            if ($shouldTick && $state && !empty($state['pending_variant_ids'])) {
+                $state = $jobService->processNextBatch($productId, null, 8, 6.0);
+            }
+
+            $freshProduct = Product::find($productId);
+            $rawSyncedAt = $freshProduct?->amazon_synced_at;
+            $nowUtc = Carbon::now('UTC');
+            $syncedCarbon = SyncClock::parseFromDb($rawSyncedAt);
+
+            return response()->json([
+                'success' => true,
+                'data' => [
+                    'product_id' => $productId,
+                    'job' => $state,
+                    'price' => $freshProduct ? (float) $freshProduct->price : null,
+                    'stock_quantity' => $freshProduct ? (int) $freshProduct->stock_quantity : null,
+                    'last_synced_at' => $syncedCarbon ? $syncedCarbon->toIso8601String() : null,
+                    'last_synced_ago' => $syncedCarbon ? $syncedCarbon->diffForHumans($nowUtc) : null,
+                ],
+            ]);
+        } catch (\Throwable $e) {
+            return response()->json([
+                'success' => false,
+                'message' => 'Failed to read sync status: ' . $e->getMessage(),
             ], 500);
         }
     }

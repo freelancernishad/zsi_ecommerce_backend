@@ -1,0 +1,350 @@
+<?php
+
+namespace App\Services;
+
+use App\Jobs\CompleteAmazonVariantSyncJob;
+use App\Models\InventorySyncLog;
+use App\Models\Product;
+use App\Models\ProductVariant;
+use Illuminate\Support\Facades\Cache;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Log;
+use Illuminate\Support\Facades\Storage;
+use Illuminate\Support\Str;
+
+/**
+ * Manages resumable, idempotent background continuation for Amazon product variant syncs.
+ *
+ * When a web "Sync Now" request hits its wall-clock budget (leaving deferred variants) or
+ * encounters an upstream scrape timeout/restriction (e.g. JLab / Lahome), this service
+ * persists the remaining variant IDs to local storage and drives them to 100% completion
+ * via Laravel Queue + Cron fallback + Admin live-progress polling without requiring manual
+ * Retry clicks.
+ */
+class AmazonVariantSyncJobService
+{
+    public const STORAGE_DIR = 'amazon_sync_jobs';
+    public const DEFAULT_BATCH_SIZE = 8;
+
+    protected function tenantDb(): string
+    {
+        return (string) (config('database.connections.mysql.database') ?: 'default');
+    }
+
+    public function jobPath(int $productId, ?string $tenantDb = null): string
+    {
+        $tenant = preg_replace('/[^a-zA-Z0-9_-]/', '_', $tenantDb ?: $this->tenantDb());
+        return self::STORAGE_DIR . "/product_{$tenant}_{$productId}.json";
+    }
+
+    protected function lockKey(int $productId, ?string $tenantDb = null): string
+    {
+        $tenant = preg_replace('/[^a-zA-Z0-9_-]/', '_', $tenantDb ?: $this->tenantDb());
+        return "amz_variant_sync_lock_{$tenant}_{$productId}";
+    }
+
+    public function getJobState(int $productId, ?string $tenantDb = null): ?array
+    {
+        $path = $this->jobPath($productId, $tenantDb);
+        if (!Storage::disk('local')->exists($path)) {
+            return null;
+        }
+        $raw = Storage::disk('local')->get($path);
+        $data = json_decode((string) $raw, true);
+        return is_array($data) ? $data : null;
+    }
+
+    public function saveJobState(int $productId, array $state, ?string $tenantDb = null): array
+    {
+        $state['updated_at'] = now()->toIso8601String();
+        $path = $this->jobPath($productId, $tenantDb);
+        Storage::disk('local')->put($path, json_encode($state, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES));
+        return $state;
+    }
+
+    /**
+     * Queue remaining/deferred variants for automatic background completion.
+     * Idempotent: merges cleanly if a job is already queued for this product.
+     */
+    public function enqueueContinuation(
+        Product $product,
+        array $syncedVariantIds,
+        array $pendingVariantIds,
+        array $initialFailedVariants = [],
+        string $reason = 'deferred_by_web_time_budget',
+        bool $fallbackMode = false
+    ): array {
+        $product->loadMissing(['variants']);
+        $allVariantIds = $product->variants->pluck('id')->map(fn($id) => (int) $id)->values()->all();
+        $syncedSet = array_values(array_unique(array_map('intval', $syncedVariantIds)));
+        $pendingSet = array_values(array_unique(array_diff(array_map('intval', $pendingVariantIds), $syncedSet)));
+
+        $tenantDb = $this->tenantDb();
+        $existing = $this->getJobState((int) $product->id, $tenantDb);
+
+        $state = [
+            'job_id' => $existing['job_id'] ?? ('amz-sync-' . $product->id . '-' . Str::random(8)),
+            'product_id' => (int) $product->id,
+            'product_name' => (string) $product->name,
+            'asin' => (string) ($product->amazon_asin ?? ''),
+            'tenant_db' => $tenantDb,
+            'status' => empty($pendingSet) ? (empty($initialFailedVariants) ? 'completed' : 'partial') : 'queued',
+            'reason' => $reason,
+            'fallback_mode' => $fallbackMode,
+            'total_variants' => count($allVariantIds),
+            'synced_count' => count($syncedSet),
+            'pending_count' => count($pendingSet),
+            'failed_count' => count($initialFailedVariants),
+            'synced_variant_ids' => $syncedSet,
+            'pending_variant_ids' => $pendingSet,
+            'failed_variants' => array_values($initialFailedVariants),
+            'started_at' => $existing['started_at'] ?? now()->toIso8601String(),
+            'updated_at' => now()->toIso8601String(),
+            'completed_at' => empty($pendingSet) ? now()->toIso8601String() : null,
+            'attempts' => (int) ($existing['attempts'] ?? 0),
+            'last_error' => null,
+        ];
+
+        $saved = $this->saveJobState((int) $product->id, $state, $tenantDb);
+
+        if (!empty($pendingSet)) {
+            try {
+                CompleteAmazonVariantSyncJob::dispatch((int) $product->id, $tenantDb)->afterResponse();
+            } catch (\Throwable $e) {
+                Log::warning("Failed to dispatch CompleteAmazonVariantSyncJob for product #{$product->id}: " . $e->getMessage());
+            }
+        }
+
+        return $saved;
+    }
+
+    /**
+     * Process a resumable batch of pending variants for a product.
+     * Safe across worker restarts and concurrent callers (protected by atomic cache lock).
+     */
+    public function processNextBatch(
+        int $productId,
+        ?string $tenantDb = null,
+        int $batchSize = self::DEFAULT_BATCH_SIZE,
+        float $maxSeconds = 8.0
+    ): ?array {
+        $tenant = $tenantDb ?: $this->tenantDb();
+        $state = $this->getJobState($productId, $tenant);
+        if (!$state) {
+            return null;
+        }
+        if (in_array($state['status'] ?? '', ['completed', 'failed'], true) && empty($state['pending_variant_ids'])) {
+            return $state;
+        }
+
+        $lock = Cache::lock($this->lockKey($productId, $tenant), 45);
+        if (!$lock->get()) {
+            // Another worker/poll is actively processing a batch — return latest persisted state
+            return $this->getJobState($productId, $tenant) ?: $state;
+        }
+
+        try {
+            // Re-read inside lock for strict idempotency
+            $state = $this->getJobState($productId, $tenant) ?: $state;
+            $pendingIds = array_values(array_unique(array_map('intval', $state['pending_variant_ids'] ?? [])));
+            $syncedIds = array_values(array_unique(array_map('intval', $state['synced_variant_ids'] ?? [])));
+            $pendingIds = array_values(array_diff($pendingIds, $syncedIds));
+
+            $product = Product::with(['variants', 'images'])->find($productId);
+            if (!$product) {
+                $state['status'] = 'failed';
+                $state['last_error'] = "Product #{$productId} no longer exists.";
+                $state['completed_at'] = now()->toIso8601String();
+                return $this->saveJobState($productId, $state, $tenant);
+            }
+
+            if (empty($pendingIds)) {
+                return $this->finalizeJob($product, $state, $tenant);
+            }
+
+            $state['status'] = 'running';
+            $state['attempts'] = (int) ($state['attempts'] ?? 0) + 1;
+            $this->saveJobState($productId, $state, $tenant);
+
+            $smartSync = app(AmazonSmartSyncService::class);
+            $titleResolver = app(AmazonVariantTitleResolver::class);
+            $sanitizer = app(AmazonContentSanitizer::class);
+            $siblingDims = $titleResolver->extractSiblingOptionsByDimension($product);
+
+            $failedById = [];
+            foreach (($state['failed_variants'] ?? []) as $fv) {
+                if (!empty($fv['variant_id'])) {
+                    $failedById[(int) $fv['variant_id']] = $fv;
+                }
+            }
+
+            // Sanitize product description once on first batch (handles snapshot/fallback syncs too)
+            if ($state['attempts'] === 1 && !empty($product->description)) {
+                $cleanDesc = $sanitizer->sanitizeDescriptionForProduct((string) $product->description, (string) $product->name);
+                if ($cleanDesc !== (string) $product->description) {
+                    $product->description = $cleanDesc;
+                    $product->save();
+                }
+            }
+
+            $batchIds = array_slice($pendingIds, 0, max(1, $batchSize));
+            $deadline = microtime(true) + max(2.0, $maxSeconds);
+            $processedInBatch = [];
+
+            foreach ($batchIds as $vId) {
+                if (!empty($processedInBatch) && microtime(true) >= $deadline) {
+                    break;
+                }
+
+                /** @var ProductVariant|null $variant */
+                $variant = $product->variants->firstWhere('id', $vId);
+                if (!$variant) {
+                    $processedInBatch[] = $vId;
+                    unset($failedById[$vId]);
+                    continue;
+                }
+
+                try {
+                    // Attempt lightweight single-variant sync with graceful fallback to stored snapshot data
+                    // if live Amazon scraping is restricted/timed out.
+                    $res = $smartSync->syncSingleVariantFromJobOrSnapshot($product, $variant, $titleResolver, $siblingDims, (bool) ($state['fallback_mode'] ?? false));
+
+                    $processedInBatch[] = $vId;
+                    if (($res['status'] ?? 'failed') === 'success') {
+                        $syncedIds[] = $vId;
+                        unset($failedById[$vId]);
+                    } else {
+                        $syncedIds[] = $vId; // Processed; keep named failure for explicit Retry
+                        $failedById[$vId] = [
+                            'variant_id' => $variant->id,
+                            'asin' => $variant->amazon_asin,
+                            'sku' => $variant->sku,
+                            'label' => $variant->combination_label,
+                            'issues' => $res['issues'] ?? ['variant_sync_incomplete'],
+                            'reason' => $res['reason'] ?? ($res['error'] ?? 'Variant sync incomplete'),
+                        ];
+                    }
+                } catch (\Throwable $e) {
+                    $processedInBatch[] = $vId;
+                    $failedById[$vId] = [
+                        'variant_id' => $variant->id,
+                        'asin' => $variant->amazon_asin,
+                        'sku' => $variant->sku,
+                        'label' => $variant->combination_label,
+                        'issues' => ['sync_exception'],
+                        'reason' => $e->getMessage(),
+                    ];
+                }
+            }
+
+            $syncedIds = array_values(array_unique($syncedIds));
+            $remainingPending = array_values(array_diff($pendingIds, $processedInBatch));
+
+            $state['synced_variant_ids'] = $syncedIds;
+            $state['pending_variant_ids'] = $remainingPending;
+            $state['failed_variants'] = array_values($failedById);
+            $state['synced_count'] = count($syncedIds);
+            $state['pending_count'] = count($remainingPending);
+            $state['failed_count'] = count($failedById);
+
+            if (empty($remainingPending)) {
+                return $this->finalizeJob($product, $state, $tenant);
+            }
+
+            $state['status'] = 'running';
+            return $this->saveJobState($productId, $state, $tenant);
+        } finally {
+            optional($lock)->release();
+        }
+    }
+
+    /**
+     * Finalize product state once all pending variants have been processed.
+     */
+    protected function finalizeJob(Product $product, array $state, string $tenant): array
+    {
+        $product->refresh();
+        $product->load(['variants', 'images']);
+
+        // Recompute truthful total stock & lowest variant price (never alters intentional negative margin)
+        $totalStock = (int) $product->variants->sum(fn($v) => max(0, (int) ($v->available_quantity ?: $v->stock)));
+        $product->stock_quantity = $totalStock;
+        $product->amazon_synced_at = now();
+        $product->save();
+        $product->syncLowestVariantPrice();
+
+        $failedVariants = array_values($state['failed_variants'] ?? []);
+        $finalStatus = empty($failedVariants) ? 'completed' : 'partial';
+
+        $state['status'] = $finalStatus;
+        $state['pending_variant_ids'] = [];
+        $state['pending_count'] = 0;
+        $state['failed_variants'] = $failedVariants;
+        $state['failed_count'] = count($failedVariants);
+        $state['total_variants'] = $product->variants->count();
+        $state['synced_count'] = max(0, $product->variants->count() - count($failedVariants));
+        $state['completed_at'] = now()->toIso8601String();
+        $state['new_price'] = (float) $product->price;
+        $state['new_stock'] = (int) $product->stock_quantity;
+
+        InventorySyncLog::create([
+            'product_id' => $product->id,
+            'product_name' => $product->name,
+            'supplier' => 'amazon',
+            'supplier_id' => (string) $product->amazon_asin,
+            'status' => $finalStatus === 'completed' ? 'success' : 'partial',
+            'changes_detected' => true,
+            'old_stock' => $totalStock,
+            'new_stock' => $totalStock,
+            'old_price' => (float) $product->price,
+            'new_price' => (float) $product->price,
+            'details' => [
+                'engine' => 'amazon_background_variant_continuation',
+                'trigger' => 'auto_continuation',
+                'fallback_mode' => (bool) ($state['fallback_mode'] ?? false),
+                'total_variants' => $state['total_variants'],
+                'synced_count' => $state['synced_count'],
+                'failed_variants' => $failedVariants,
+            ],
+        ]);
+
+        return $this->saveJobState((int) $product->id, $state, $tenant);
+    }
+
+    /**
+     * Find and process any queued or stale (worker-restarted) sync jobs for the scheduler.
+     */
+    public function processNextPendingJobForScheduler(): bool
+    {
+        $files = Storage::disk('local')->files(self::STORAGE_DIR);
+        foreach ($files as $file) {
+            if (!str_ends_with($file, '.json')) {
+                continue;
+            }
+            $data = json_decode((string) Storage::disk('local')->get($file), true);
+            if (!is_array($data) || empty($data['product_id'])) {
+                continue;
+            }
+            $status = (string) ($data['status'] ?? '');
+            $pending = $data['pending_variant_ids'] ?? [];
+            if (empty($pending)) {
+                continue;
+            }
+            $isQueued = $status === 'queued';
+            $isStaleRunning = $status === 'running'
+                && (time() - (int) Storage::disk('local')->lastModified($file)) > 60;
+
+            if ($isQueued || $isStaleRunning) {
+                $tenantDb = (string) ($data['tenant_db'] ?? '');
+                if ($tenantDb !== '' && $tenantDb !== 'default' && $tenantDb !== $this->tenantDb()) {
+                    config(['database.connections.mysql.database' => $tenantDb]);
+                    DB::purge('mysql');
+                    DB::reconnect('mysql');
+                }
+                $this->processNextBatch((int) $data['product_id'], $tenantDb ?: null, 15, 25.0);
+                return true;
+            }
+        }
+        return false;
+    }
+}

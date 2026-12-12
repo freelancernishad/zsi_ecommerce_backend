@@ -269,25 +269,42 @@ class AmazonSyncRegressionTest extends TestCase
 
         $this->assertSame(200, $resp->getStatusCode());
         $this->assertTrue($json['success']);
-        $this->assertSame('partial', $json['data']['status']);
+        $this->assertSame('running', $json['data']['status']);
         $this->assertCount(55, $json['data']['variant_results']);
         $this->assertCount(3, $json['data']['failed_variants']);
         $this->assertContains('deferred_by_web_time_budget', $json['data']['failed_variants'][0]['issues']);
-        $this->assertNotEmpty($json['data']['last_synced_at']);
-        $this->assertNotNull($product->fresh()->amazon_synced_at);
-        $this->assertTrue(\Carbon\Carbon::parse($product->fresh()->amazon_synced_at)->greaterThan(now()->subMinutes(2)));
+        $this->assertNotEmpty($json['data']['background_job']);
+        $this->assertSame('queued', $json['data']['background_job']['status']);
+        $this->assertCount(3, $json['data']['background_job']['pending_variant_ids']);
 
-        // Now verify single-variant retry through the exact same admin controller endpoint
-        $failedVariantId = (int) $json['data']['failed_variants'][0]['variant_id'];
+        // Automatic background continuation via productSyncStatus(?tick=1) completes all 55 variants with NO manual Retry
         $syncStub = $this->getMockBuilder(AmazonSmartSyncService::class)
             ->onlyMethods(['fetchSingleVariantDataForAsin'])
             ->getMock();
         $syncStub->method('fetchSingleVariantDataForAsin')->willReturn(null);
         $this->app->instance(AmazonSmartSyncService::class, $syncStub);
 
+        $pollReq = \Illuminate\Http\Request::create("/api/admin/settings/inventory-sync/product-status/{$product->id}", 'GET', [
+            'tick' => '1',
+        ]);
+        $pollResp = $controller->productSyncStatus($pollReq, $product->id);
+        $pollJson = $pollResp->getData(true);
+
+        $this->assertSame(200, $pollResp->getStatusCode());
+        $this->assertTrue($pollJson['success']);
+        $this->assertSame('completed', $pollJson['data']['job']['status']);
+        $this->assertSame(55, $pollJson['data']['job']['synced_count']);
+        $this->assertSame(0, $pollJson['data']['job']['pending_count']);
+        $this->assertEmpty($pollJson['data']['job']['failed_variants']);
+        $this->assertNotNull($product->fresh()->amazon_synced_at);
+        $this->assertTrue(\Carbon\Carbon::parse($product->fresh()->amazon_synced_at)->greaterThan(now()->subMinutes(2)));
+        $this->assertSame(55, $product->fresh()->variants()->count());
+
+        // Single-variant manual retry still works when explicitly invoked
+        $targetVariantId = (int) $json['data']['failed_variants'][0]['variant_id'];
         $retryReq = \Illuminate\Http\Request::create('/api/admin/settings/inventory-sync/retry-product', 'POST', [
             'product_id' => $product->id,
-            'variant_id' => $failedVariantId,
+            'variant_id' => $targetVariantId,
         ]);
         $retryResp = $controller->retryProduct($retryReq);
         $retryJson = $retryResp->getData(true);
@@ -295,8 +312,125 @@ class AmazonSyncRegressionTest extends TestCase
         $this->assertSame(200, $retryResp->getStatusCode());
         $this->assertTrue($retryJson['success']);
         $this->assertSame('success', $retryJson['data']['status']);
-        $this->assertSame($failedVariantId, $retryJson['data']['variant_id']);
+        $this->assertSame($targetVariantId, $retryJson['data']['variant_id']);
         $this->assertEmpty($retryJson['data']['failed_variants']);
+    }
+
+    /**
+     * Regression: Resumable worker-restart test — processes batch 1 (leaves pending variants on disk),
+     * simulates a worker restart, and resumes cleanly to 100% completion without duplicating variants.
+     */
+    public function test_background_variant_sync_survives_worker_restart_and_resumes_idempotently(): void
+    {
+        $product = Product::create([
+            'name' => 'eos Shea Better Body Lotion - Vanilla Cashmere',
+            'slug' => 'eos-resume-test-' . uniqid(),
+            'sku' => 'AMZ-B0EOSBASE0',
+            'price' => 8.97,
+            'stock_quantity' => 100,
+            'status' => 'published',
+            'is_amazon_product' => true,
+            'amazon_asin' => 'B0EOSBASE0',
+        ]);
+
+        $variantIds = [];
+        for ($i = 1; $i <= 5; $i++) {
+            $v = \App\Models\ProductVariant::create([
+                'product_id' => $product->id,
+                'combination_label' => "Scent {$i} / 16 Fl Oz (Pack of 1)",
+                'title' => null,
+                'size' => null,
+                'image' => "https://m.media-amazon.com/images/I/eos{$i}.jpg",
+                'price' => 8.97,
+                'stock' => 20,
+                'available_quantity' => 20,
+                'sku' => sprintf('AMZ-B0EOS0000%d', $i),
+                'amazon_asin' => sprintf('B0EOS0000%d', $i),
+            ]);
+            $variantIds[] = $v->id;
+        }
+
+        $jobService = app(\App\Services\AmazonVariantSyncJobService::class);
+        $initial = $jobService->enqueueContinuation($product, [], $variantIds, [], 'deferred_by_web_time_budget', true);
+        $this->assertSame('queued', $initial['status']);
+        $this->assertCount(5, $initial['pending_variant_ids']);
+
+        // Batch 1 processes only 2 variants (simulating worker stop/restart mid-job)
+        $afterBatch1 = $jobService->processNextBatch($product->id, null, 2, 10.0);
+        $this->assertSame('running', $afterBatch1['status']);
+        $this->assertCount(2, $afterBatch1['synced_variant_ids']);
+        $this->assertCount(3, $afterBatch1['pending_variant_ids']);
+
+        // Worker restart resumes from persisted JSON state and completes remaining 3 variants
+        $afterBatch2 = $jobService->processNextBatch($product->id, null, 5, 10.0);
+        $this->assertSame('completed', $afterBatch2['status']);
+        $this->assertSame(5, $afterBatch2['synced_count']);
+        $this->assertSame(0, $afterBatch2['pending_count']);
+        $this->assertSame(5, $product->fresh()->variants()->count());
+        // Verify Size was also populated from combination_label segment
+        $this->assertSame('16 Fl Oz (Pack of 1)', $product->fresh()->variants()->first()->size);
+    }
+
+    /**
+     * Regression: When live Amazon scraping times out or is restricted (JLab / Lahome shape),
+     * admin Sync Now returns HTTP 200 structured JSON and queues automatic snapshot-fallback completion.
+     */
+    public function test_admin_sync_now_queues_snapshot_fallback_when_live_scrape_is_restricted(): void
+    {
+        $product = Product::create([
+            'name' => 'Lahome Moroccan Front Door Mat',
+            'slug' => 'lahome-fallback-test-' . uniqid(),
+            'sku' => 'AMZ-B0LAHOME00',
+            'price' => 24.99,
+            'stock_quantity' => 60,
+            'status' => 'published',
+            'is_amazon_product' => true,
+            'amazon_asin' => 'B0LAHOME00',
+        ]);
+
+        for ($i = 1; $i <= 3; $i++) {
+            \App\Models\ProductVariant::create([
+                'product_id' => $product->id,
+                'combination_label' => "Charcoal / {$i}' X 5' (Runner)",
+                'title' => null,
+                'image' => "https://m.media-amazon.com/images/I/mat{$i}.jpg",
+                'price' => 24.99 + $i,
+                'stock' => 20,
+                'available_quantity' => 20,
+                'sku' => sprintf('AMZ-B0LAHOM00%d', $i),
+                'amazon_asin' => sprintf('B0LAHOM00%d', $i),
+            ]);
+        }
+
+        $scraperMock = $this->createMock(AmazonScraperService::class);
+        $scraperMock->method('getProductDetail')->willThrowException(
+            new \Exception('Unable to scrape Amazon product page for ASIN: B0LAHOME00. The upstream request timed out or was temporarily restricted by Amazon.', 429)
+        );
+        $this->app->instance(AmazonScraperService::class, $scraperMock);
+
+        $controller = app(\App\Http\Controllers\Admin\InventorySyncController::class);
+        $req = \Illuminate\Http\Request::create('/api/admin/settings/inventory-sync/retry-product', 'POST', [
+            'product_id' => $product->id,
+        ]);
+        $resp = $controller->retryProduct($req);
+        $json = $resp->getData(true);
+
+        $this->assertSame(200, $resp->getStatusCode());
+        $this->assertTrue($json['success']);
+        $this->assertSame('queued', $json['data']['status']);
+        $this->assertTrue($json['data']['fallback_mode']);
+        $this->assertCount(3, $json['data']['background_job']['pending_variant_ids']);
+
+        // Poll tick completes all 3 variants cleanly using stored snapshot data
+        $pollReq = \Illuminate\Http\Request::create("/api/admin/settings/inventory-sync/product-status/{$product->id}", 'GET', [
+            'tick' => '1',
+        ]);
+        $pollResp = $controller->productSyncStatus($pollReq, $product->id);
+        $pollJson = $pollResp->getData(true);
+
+        $this->assertSame('completed', $pollJson['data']['job']['status']);
+        $this->assertSame(3, $pollJson['data']['job']['synced_count']);
+        $this->assertNotNull($product->fresh()->amazon_synced_at);
     }
 
     /**

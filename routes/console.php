@@ -116,6 +116,8 @@ Schedule::call(function () {
             }
         }
     }
+    // Process queued or worker-restarted Amazon variant sync continuation jobs
+    app(\App\Services\AmazonVariantSyncJobService::class)->processNextPendingJobForScheduler();
 })->everyMinute()->name('process-pending-bulk-imports')->withoutOverlapping();
 
 // Automatic Supplier Inventory, Stock & Variant Sync (Checks hourly, runs according to configured frequency)

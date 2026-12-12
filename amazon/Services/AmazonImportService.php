@@ -445,6 +445,29 @@ class AmazonImportService
                         ];
                     }
 
+                    $vSize = $v['attributes']['Size'] ?? $v['attributes']['size'] ?? null;
+                    if (empty($vSize) && !empty($v['attributes']) && is_array($v['attributes'])) {
+                        foreach ($v['attributes'] as $attrK => $attrV) {
+                            $cleanAttrV = trim((string) $attrV);
+                            if ($cleanAttrV !== '' && (
+                                stripos((string) $attrK, 'size') !== false ||
+                                preg_match('/\b(?:fl\s*oz|oz|ounces?|ml|liters?|size\s*\d+|newborn|preemie|small|medium|large|x-?large)\b|\d+\'\s*[x×]\s*\d+\'/i', $cleanAttrV)
+                            )) {
+                                $vSize = $cleanAttrV;
+                                break;
+                            }
+                        }
+                    }
+                    if (empty($vSize) && str_contains((string) $vLabel, ' / ')) {
+                        foreach (explode(' / ', (string) $vLabel) as $seg) {
+                            $seg = trim($seg);
+                            if ($seg !== '' && preg_match('/\b(?:fl\s*oz|oz|ounces?|ml|liters?|size\s*\d+|newborn|preemie|small|medium|large|x-?large)\b|\d+\'\s*[x×]\s*\d+\'/i', $seg)) {
+                                $vSize = $seg;
+                                break;
+                            }
+                        }
+                    }
+
                     $payload = [
                         'combination_label' => $vLabel,
                         'title' => $vProductTitle,
@@ -454,7 +477,7 @@ class AmazonImportService
                         'stock' => $vStock,
                         'available_quantity' => $vStock,
                         'color' => $vColor,
-                        'size' => $v['attributes']['Size'] ?? null,
+                        'size' => $vSize,
                         'image' => $vImage,
                         'amazon_asin' => $vAsin,
                         'amazon_variant_sku' => $vSku,

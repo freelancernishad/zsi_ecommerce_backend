@@ -250,9 +250,10 @@ class AmazonScraperService
         $brightDataFailed = false;
         $isWeb = PHP_SAPI !== 'cli';
         // Single end-to-end wall-clock budget across Phase 1 + main fallback + variant enrichment
-        // so high-variant products (22–110+ variants) ALWAYS finish and commit cleanly before
-        // Nginx (60s) / Cloudflare (100s 524) gateway timeouts.
-        $syncDeadline = microtime(true) + ($isWeb ? 22.0 : 180.0);
+        // Tightened to 14s under web so even 22–110+ variant products (JLab/Lahome/Kitchen Mats)
+        // ALWAYS return structured JSON well before Nginx (60s) / Cloudflare (100s 524) timeouts,
+        // handing any remaining variants off to automatic background continuation.
+        $syncDeadline = microtime(true) + ($isWeb ? 14.0 : 180.0);
 
         // 1. Try Bright Data Web Unlocker if configured and active
         // If known variant ASINs are provided, fetch main ASIN + siblings in a single parallel batch
@@ -265,8 +266,8 @@ class AmazonScraperService
                     $siblingAsins[$clean] = true;
                 }
             }
-            $siblingCap = $isWeb ? 9 : 19;
-            $phase1Timeout = $isWeb ? 12 : 25;
+            $siblingCap = $isWeb ? 8 : 19;
+            $phase1Timeout = $isWeb ? 8 : 25;
             $siblingList = array_slice(array_keys($siblingAsins), 0, $siblingCap);
 
             if (!empty($siblingList)) {
@@ -335,7 +336,7 @@ class AmazonScraperService
                     if ($isWeb && $remaining < 3.0) {
                         break;
                     }
-                    $reqTimeout = $isWeb ? (int) max(4, min(12, floor($remaining))) : 45;
+                    $reqTimeout = $isWeb ? (int) max(4, min(8, floor($remaining))) : 45;
                     try {
                         $candidateHtml = $this->scrapeWithBrightData($url, $reqTimeout, !$isWeb);
                     } catch (\Throwable $e) {
@@ -365,7 +366,7 @@ class AmazonScraperService
             }
             $remaining = $syncDeadline - microtime(true);
             if (!$isWeb || $remaining >= 3.0) {
-                $httpTimeout = $isWeb ? (int) max(4, min(10, floor($remaining))) : 20;
+                $httpTimeout = $isWeb ? (int) max(3, min(6, floor($remaining))) : 20;
                 $html = $this->scrapeWithHttp($url, $isWeb ? 1 : 3, $httpTimeout);
             }
         }
