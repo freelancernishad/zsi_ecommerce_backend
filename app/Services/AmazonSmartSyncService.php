@@ -1285,7 +1285,10 @@ class AmazonSmartSyncService
                 'changes_detected' => $updateRes['changes_detected'],
                 'error' => null,
             ];
-        } catch (Exception $e) {
+        } catch (\Throwable $e) {
+            if (!empty($primaryAsin)) {
+                Cache::put("{$tenant}_detail_view_asin_recent_{$product->id}_{$primaryAsin}", true, now()->addMinutes(2));
+            }
             $this->logSyncError($product, $e->getMessage(), $provider, [
                 'trigger' => 'detail_view',
                 'stage' => 'primary',
@@ -1497,7 +1500,7 @@ class AmazonSmartSyncService
                 'changes_detected' => $updateRes['changes_detected'],
                 'error' => null,
             ];
-        } catch (Exception $e) {
+        } catch (\Throwable $e) {
             $this->logSyncError($product, $e->getMessage(), $provider, [
                 'trigger' => 'detail_view',
                 'stage' => 'remaining',
@@ -1671,7 +1674,9 @@ class AmazonSmartSyncService
                 'changes_detected' => $updateRes['changes_detected'],
                 'error' => null,
             ];
-        } catch (Exception $e) {
+        } catch (\Throwable $e) {
+            // Short 2-minute failure cooldown so page reloads don't hammer Bright Data repeatedly
+            Cache::put("{$tenant}_detail_view_asin_recent_{$product->id}_{$targetAsin}", true, now()->addMinutes(2));
             $this->logSyncError($product, $e->getMessage(), $provider, [
                 'trigger' => 'detail_view',
                 'stage' => 'variant',
