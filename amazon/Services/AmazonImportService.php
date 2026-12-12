@@ -393,13 +393,19 @@ class AmazonImportService
                     } else {
                         $vPrice = round($vCost * (1 + ($profitMarginPercent / 100)), 2);
                     }
-                    if ($vPrice <= 0) $vPrice = $salePrice;
-
                     $vLabel = $v['title'] ?? 'Default Title';
                     $vSku = $v['sku'] ?? ($product->sku . '-' . ($v['id'] ?? Str::random(4)));
                     $vStock = (isset($v['available']) && $v['available'] === false)
                         ? 0
                         : (isset($v['stock']) && is_numeric($v['stock']) ? max(0, (int)$v['stock']) : $defaultStock);
+
+                    // Never copy a different pack/parent variant's price onto an out-of-stock variant
+                    // when Amazon provides no price (keep 0 so storefront hides price like Amazon).
+                    if ($vPrice <= 0 && $vStock > 0) {
+                        $vPrice = $salePrice;
+                    } elseif ($vCost <= 0 && $vStock <= 0) {
+                        $vPrice = 0.0;
+                    }
 
                     $isDefaultPlaceholder = in_array(strtolower(trim($vLabel)), ['default', 'default title', 'default variant', 'one size'], true);
                     $rawColorCandidate = $v['attributes']['Color'] ?? $v['attributes']['Colour'] ?? null;

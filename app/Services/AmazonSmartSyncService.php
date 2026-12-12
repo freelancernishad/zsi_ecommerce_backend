@@ -1059,13 +1059,19 @@ class AmazonSmartSyncService
                             }
                             if (($config['markup_mode'] ?? 'product_field_or_preserve') !== 'cost_only_keep_price') {
                                 $vCalc = $this->calculateTargetRetailPrice($product, $vCost, $oldVarPrice, $config);
+                                // Detect bogus fallback price copied from a larger sibling pack (e.g. Pack of 2 == Pack of 12 == $33.23 vs real $5.97)
+                                $hasSiblingWithSamePrice = $oldVarPrice > 0 && $product->variants->contains(
+                                    fn($sv) => $sv->id !== $variant->id && abs((float) ($sv->price ?? 0) - $oldVarPrice) < 0.01
+                                );
+                                $isStaleFallbackCopy = $hasSiblingWithSamePrice && $vCalc > 0 && $vCalc < ($oldVarPrice * 0.75);
+
                                 if ($oldVarPrice <= 0) {
                                     $newVarPrice = $vCalc;
                                     $priceChanged = true;
                                 } elseif ($vCalc > $oldVarPrice && $config['price_increase_action'] === 'auto_update_markup') {
                                     $newVarPrice = $vCalc;
                                     $priceChanged = true;
-                                } elseif ($vCalc < $oldVarPrice && $config['price_decrease_action'] === 'update_lower_price') {
+                                } elseif ($vCalc < $oldVarPrice && ($config['price_decrease_action'] === 'update_lower_price' || $isStaleFallbackCopy)) {
                                     $newVarPrice = $vCalc;
                                     $priceChanged = true;
                                 }
