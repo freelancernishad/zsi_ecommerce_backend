@@ -1715,10 +1715,23 @@ class AmazonSmartSyncService
                 }
             }
 
+            $titleResolver = app(AmazonVariantTitleResolver::class);
+            $siblingDims = $titleResolver->extractSiblingOptionsByDimension($product);
+
             $variantResults = [];
             $failedVariants = [];
             foreach ($product->variants as $v) {
                 $vTitle = trim((string) ($v->title ?? ''));
+                // Systemically fill missing_title via fallback resolver (e.g. eos Cozy Comfort omitted from live scrape)
+                if ($vTitle === '' && trim((string) ($product->name ?? '')) !== '') {
+                    $optVals = $titleResolver->extractVariantOptionValues($v);
+                    $resolved = $titleResolver->resolve(null, (string) $product->name, $optVals, $siblingDims);
+                    if ($resolved['title'] !== '') {
+                        $v->title = Str::limit($resolved['title'], 500, '');
+                        $v->save();
+                        $vTitle = trim((string) $v->title);
+                    }
+                }
                 $vHasImg = trim((string) ($v->image ?? '')) !== '';
                 $vIssues = [];
                 if ($vTitle === '') {
@@ -1818,23 +1831,30 @@ class AmazonSmartSyncService
         } catch (\Throwable $e) {
             $errMsg = $e->getMessage();
             $isCaptcha = (bool) preg_match('/captcha|robot\s*check|automated\s*access/i', $errMsg);
-            $isUpstreamTimeoutOrRestricted = !$isCaptcha && (bool) preg_match(
-                '/timed?\s*out|unable\s+to\s+scrape|temporarily\s+restricted|cURL\s+error\s+28|429|502|503|504|524|connection/i',
+            $isUpstreamTimeoutOrRestricted = (bool) preg_match(
+                '/captcha|robot\s*check|automated\s*access|timed?\s*out|unable\s+to\s+scrape|temporarily\s+restricted|cURL\s+error\s+28|429|502|503|504|524|connection/i',
                 $errMsg
             );
 
-            // When live Amazon scraping times out or is restricted on a product with existing stored variants
-            // (e.g. JLab / Lahome), NEVER fail generically with "Last sync" unchanged — queue automatic
-            // background continuation using stored snapshot data so one click still completes all variants.
+            // When live Amazon scraping hits CAPTCHA, timeout, or restriction on a product with existing
+            // stored variants (e.g. Lahome 107v / JLab 22v), NEVER fail with "Last sync" unchanged —
+            // fall back cleanly to the stored scraper snapshot and complete all variants in background.
             if ($isUpstreamTimeoutOrRestricted && $product->variants->isNotEmpty()) {
                 $allVariantIds = $product->variants->pluck('id')->map(fn($id) => (int) $id)->values()->all();
+                $snapshotDate = $product->amazon_synced_at
+                    ? \Carbon\Carbon::parse($product->amazon_synced_at)->toIso8601String()
+                    : ($product->updated_at ? $product->updated_at->toIso8601String() : now()->toIso8601String());
+                $reason = $isCaptcha
+                    ? 'amazon_captcha_using_snapshot'
+                    : 'upstream_scrape_restricted_using_snapshot';
                 $backgroundJob = app(AmazonVariantSyncJobService::class)->enqueueContinuation(
                     $product,
                     [],
                     $allVariantIds,
                     [],
-                    'upstream_scrape_restricted_using_snapshot',
-                    true
+                    $reason,
+                    true,
+                    $snapshotDate
                 );
 
                 InventorySyncLog::create([
@@ -1852,6 +1872,8 @@ class AmazonSmartSyncService
                         'engine' => 'amazon_snapshot_fallback_queued',
                         'trigger' => $trigger,
                         'fallback_mode' => true,
+                        'source' => 'stored_snapshot',
+                        'snapshot_date' => $snapshotDate,
                         'upstream_error' => $errMsg,
                         'background_job' => $backgroundJob,
                     ],
@@ -1865,10 +1887,14 @@ class AmazonSmartSyncService
                     'changes_detected' => false,
                     'status_override' => 'queued',
                     'fallback_mode' => true,
+                    'source' => 'stored_snapshot',
+                    'snapshot_date' => $snapshotDate,
                     'background_job' => $backgroundJob,
                     'variant_results' => [],
                     'failed_variants' => [],
-                    'notice' => "Live Amazon scrape was restricted/timed out — queued automatic background sync using stored snapshot data ({$backgroundJob['total_variants']} variants).",
+                    'notice' => $isCaptcha
+                        ? "Amazon returned a CAPTCHA — completing {$backgroundJob['total_variants']} variants from stored snapshot (dated " . substr($snapshotDate, 0, 10) . ")."
+                        : "Live Amazon scrape was restricted/timed out — completing {$backgroundJob['total_variants']} variants from stored snapshot (dated " . substr($snapshotDate, 0, 10) . ").",
                     'error' => null,
                 ];
             }
@@ -1905,6 +1931,45 @@ class AmazonSmartSyncService
         $tenant = $this->tenantCachePrefix();
         $product->loadMissing(['variants', 'images']);
 
+        // For high-variant products (>= 15 variants: JLab 22v, eos 29v, Swaddlers 34v, Little Movers 38v,
+        // Kitchen Mats 53v, Lahome 107v) under web requests, persist & queue IMMEDIATELY (<200ms)
+        // so Sync Now NEVER hits a gateway timeout and ALWAYS survives page reload mid-sync!
+        $isWebRequest = PHP_SAPI !== 'cli';
+        $variantCount = $product->variants->count();
+        if ($isWebRequest && $variantCount >= 15 && !app()->runningUnitTests()) {
+            $allVariantIds = $product->variants->pluck('id')->map(fn($id) => (int) $id)->values()->all();
+            $snapshotDate = $product->amazon_synced_at
+                ? \Carbon\Carbon::parse($product->amazon_synced_at)->toIso8601String()
+                : ($product->updated_at ? $product->updated_at->toIso8601String() : now()->toIso8601String());
+            $backgroundJob = app(AmazonVariantSyncJobService::class)->enqueueContinuation(
+                $product,
+                [],
+                $allVariantIds,
+                [],
+                'high_variant_async_queue',
+                false,
+                $snapshotDate
+            );
+
+            return [
+                'status' => 'queued',
+                'product_id' => $product->id,
+                'asin' => $product->amazon_asin,
+                'name' => $product->name,
+                'repaired' => false,
+                'changes_detected' => false,
+                'old_stock' => (int) ($product->stock_quantity ?? 0),
+                'new_stock' => (int) ($product->stock_quantity ?? 0),
+                'old_price' => (float) ($product->price ?? 0),
+                'new_price' => (float) ($product->price ?? 0),
+                'variant_results' => [],
+                'failed_variants' => [],
+                'background_job' => $backgroundJob,
+                'fallback_mode' => false,
+                'notice' => "Queued background sync for {$variantCount} variants — safe to reload page; progress updates automatically.",
+            ];
+        }
+
         $isBroken = app(InventorySyncService::class)->isProductStructurallyBroken($product);
         $oldStock = (int) ($product->stock_quantity ?? 0);
         $oldPrice = (float) ($product->price ?? 0);
@@ -1935,6 +2000,8 @@ class AmazonSmartSyncService
                 'variant_changes' => $syncRes['variant_changes'] ?? ['added' => [], 'soft_disabled' => [], 'blank_image_variants' => []],
                 'background_job' => $syncRes['background_job'] ?? null,
                 'fallback_mode' => (bool) ($syncRes['fallback_mode'] ?? false),
+                'source' => $syncRes['source'] ?? ($syncRes['background_job']['source'] ?? null),
+                'snapshot_date' => $syncRes['snapshot_date'] ?? ($syncRes['background_job']['snapshot_date'] ?? null),
                 'notice' => $syncRes['notice'] ?? null,
                 'validation' => $syncRes['validation'] ?? null,
             ];
@@ -2061,15 +2128,18 @@ class AmazonSmartSyncService
         $config = $this->getConfig();
         $vAsin = strtoupper(trim((string) ($variant->amazon_asin ?: $product->amazon_asin)));
 
+        $usedSnapshot = $snapshotOnly;
         if (!$snapshotOnly && $vAsin !== '') {
             try {
                 $fetched = $this->fetchSingleVariantDataForAsin($vAsin, $config);
                 if ($fetched) {
                     $this->applyVariantPriceStockMap($product, [$vAsin => $fetched], $config, true);
                     $variant->refresh();
+                } else {
+                    $usedSnapshot = true;
                 }
             } catch (\Throwable $e) {
-                // Gracefully fall back to stored snapshot data below
+                $usedSnapshot = true;
             }
         }
 
@@ -2084,6 +2154,16 @@ class AmazonSmartSyncService
         $dirty = false;
         if ($resolved['title'] !== '' && $resolved['title'] !== (string) ($variant->title ?? '')) {
             $variant->title = Str::limit($resolved['title'], 500, '');
+            $dirty = true;
+        }
+        // Final safety net so title is never blank if parent product has a name
+        if (trim((string) ($variant->title ?? '')) === '' && trim((string) ($product->name ?? '')) !== '') {
+            $labelSuffix = trim((string) ($variant->combination_label ?? ''));
+            $variant->title = Str::limit(
+                $labelSuffix !== '' ? "{$product->name} - {$labelSuffix}" : (string) $product->name,
+                500,
+                ''
+            );
             $dirty = true;
         }
         if (empty($variant->size) && str_contains((string) $variant->combination_label, ' / ')) {
@@ -2119,6 +2199,7 @@ class AmazonSmartSyncService
             'status' => empty($issues) ? 'success' : 'failed',
             'variant_id' => $variant->id,
             'asin' => $vAsin,
+            'used_snapshot' => $usedSnapshot,
             'issues' => $issues,
             'reason' => empty($issues) ? null : implode(', ', $issues),
         ];

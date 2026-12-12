@@ -72,7 +72,8 @@ class AmazonVariantSyncJobService
         array $pendingVariantIds,
         array $initialFailedVariants = [],
         string $reason = 'deferred_by_web_time_budget',
-        bool $fallbackMode = false
+        bool $fallbackMode = false,
+        ?string $snapshotDate = null
     ): array {
         $product->loadMissing(['variants']);
         $allVariantIds = $product->variants->pluck('id')->map(fn($id) => (int) $id)->values()->all();
@@ -81,9 +82,12 @@ class AmazonVariantSyncJobService
 
         $tenantDb = $this->tenantDb();
         $existing = $this->getJobState((int) $product->id, $tenantDb);
+        $resolvedSnapshotDate = $snapshotDate
+            ?: ($product->amazon_synced_at ? \Carbon\Carbon::parse($product->amazon_synced_at)->toIso8601String() : null)
+            ?: ($product->updated_at ? $product->updated_at->toIso8601String() : now()->toIso8601String());
 
         $state = [
-            'job_id' => $existing['job_id'] ?? ('amz-sync-' . $product->id . '-' . Str::random(8)),
+            'job_id' => 'amz-sync-' . $product->id . '-' . Str::random(8),
             'product_id' => (int) $product->id,
             'product_name' => (string) $product->name,
             'asin' => (string) ($product->amazon_asin ?? ''),
@@ -91,6 +95,8 @@ class AmazonVariantSyncJobService
             'status' => empty($pendingSet) ? (empty($initialFailedVariants) ? 'completed' : 'partial') : 'queued',
             'reason' => $reason,
             'fallback_mode' => $fallbackMode,
+            'source' => $fallbackMode ? 'stored_snapshot' : 'live_and_snapshot',
+            'snapshot_date' => $resolvedSnapshotDate,
             'total_variants' => count($allVariantIds),
             'synced_count' => count($syncedSet),
             'pending_count' => count($pendingSet),
@@ -98,10 +104,10 @@ class AmazonVariantSyncJobService
             'synced_variant_ids' => $syncedSet,
             'pending_variant_ids' => $pendingSet,
             'failed_variants' => array_values($initialFailedVariants),
-            'started_at' => $existing['started_at'] ?? now()->toIso8601String(),
+            'started_at' => now()->toIso8601String(),
             'updated_at' => now()->toIso8601String(),
             'completed_at' => empty($pendingSet) ? now()->toIso8601String() : null,
-            'attempts' => (int) ($existing['attempts'] ?? 0),
+            'attempts' => 0,
             'last_error' => null,
         ];
 
@@ -116,6 +122,37 @@ class AmazonVariantSyncJobService
         }
 
         return $saved;
+    }
+
+    /**
+     * List all active (queued/running) or recently finished (< 30 min) sync jobs for current tenant.
+     * Enables Admin UI to survive page reloads and show honest per-product status/partial badges.
+     */
+    public function listRecentAndActiveJobs(?string $tenantDb = null): array
+    {
+        $tenant = preg_replace('/[^a-zA-Z0-9_-]/', '_', $tenantDb ?: $this->tenantDb());
+        $prefix = self::STORAGE_DIR . "/product_{$tenant}_";
+        $files = Storage::disk('local')->files(self::STORAGE_DIR);
+        $jobs = [];
+        $cutoff = time() - 1800; // 30 minutes for completed/partial; always include queued/running
+
+        foreach ($files as $file) {
+            if (!str_starts_with($file, $prefix) || !str_ends_with($file, '.json')) {
+                continue;
+            }
+            $data = json_decode((string) Storage::disk('local')->get($file), true);
+            if (!is_array($data) || empty($data['product_id'])) {
+                continue;
+            }
+            $status = (string) ($data['status'] ?? '');
+            $isActive = in_array($status, ['queued', 'running'], true) && !empty($data['pending_variant_ids']);
+            $mtime = (int) Storage::disk('local')->lastModified($file);
+            if ($isActive || $mtime >= $cutoff || $status === 'partial') {
+                $jobs[(int) $data['product_id']] = $data;
+            }
+        }
+
+        return $jobs;
     }
 
     /**
@@ -206,8 +243,12 @@ class AmazonVariantSyncJobService
 
                 try {
                     // Attempt lightweight single-variant sync with graceful fallback to stored snapshot data
-                    // if live Amazon scraping is restricted/timed out.
+                    // if live Amazon scraping is restricted/timed out/CAPTCHA.
                     $res = $smartSync->syncSingleVariantFromJobOrSnapshot($product, $variant, $titleResolver, $siblingDims, (bool) ($state['fallback_mode'] ?? false));
+                    if (!empty($res['used_snapshot'])) {
+                        $state['fallback_mode'] = true;
+                        $state['source'] = 'stored_snapshot';
+                    }
 
                     $processedInBatch[] = $vId;
                     if (($res['status'] ?? 'failed') === 'success') {

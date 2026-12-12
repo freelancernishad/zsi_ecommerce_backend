@@ -468,4 +468,180 @@ class AmazonSyncRegressionTest extends TestCase
         $this->assertStringContainsString('Simulated upstream extraction TypeError on B0JLABERR1', (string) $json['message']);
         $this->assertTrue((bool) ($json['data']['retryable'] ?? false));
     }
+
+    /**
+     * Regression: Queued sync persists on server across Admin page reload (Kitchen Mats 53v shape)
+     * and is surfaced by GET /admin/settings/inventory-sync/active-jobs.
+     */
+    public function test_active_sync_jobs_endpoint_preserves_queued_state_across_page_reload(): void
+    {
+        $product = Product::create([
+            'name' => 'Kitchen Mats for Floor 2PCS, Black Kitchen Rugs',
+            'slug' => 'kitchen-mats-reload-' . uniqid(),
+            'sku' => 'AMZ-B0RELOAD00',
+            'price' => 29.99,
+            'stock_quantity' => 100,
+            'status' => 'published',
+            'is_amazon_product' => true,
+            'amazon_asin' => 'B0RELOAD00',
+        ]);
+
+        $ids = [];
+        for ($i = 1; $i <= 5; $i++) {
+            $v = \App\Models\ProductVariant::create([
+                'product_id' => $product->id,
+                'combination_label' => "Black / {$i}x{$i}",
+                'title' => null,
+                'image' => "https://m.media-amazon.com/images/I/km{$i}.jpg",
+                'price' => 29.99,
+                'stock' => 20,
+                'available_quantity' => 20,
+                'sku' => sprintf('AMZ-B0REL0000%d', $i),
+                'amazon_asin' => sprintf('B0REL0000%d', $i),
+            ]);
+            $ids[] = $v->id;
+        }
+
+        $jobService = app(\App\Services\AmazonVariantSyncJobService::class);
+        $jobService->enqueueContinuation($product, [], $ids, [], 'high_variant_async_queue', true);
+
+        // Simulate Admin reload calling GET /active-jobs
+        $controller = app(\App\Http\Controllers\Admin\InventorySyncController::class);
+        $activeResp = $controller->activeSyncJobs();
+        $activeJson = $activeResp->getData(true);
+
+        $this->assertSame(200, $activeResp->getStatusCode());
+        $this->assertTrue($activeJson['success']);
+        $this->assertArrayHasKey($product->id, $activeJson['data']['jobs']);
+        $this->assertSame('queued', $activeJson['data']['jobs'][$product->id]['status']);
+        $this->assertCount(5, $activeJson['data']['jobs'][$product->id]['pending_variant_ids']);
+
+        // Poll completes all 5 variants cleanly
+        $pollReq = \Illuminate\Http\Request::create("/api/admin/settings/inventory-sync/product-status/{$product->id}", 'GET', ['tick' => '1']);
+        $pollJson = $controller->productSyncStatus($pollReq, $product->id)->getData(true);
+        $this->assertSame('completed', $pollJson['data']['job']['status']);
+        $this->assertSame(5, $pollJson['data']['job']['synced_count']);
+    }
+
+    /**
+     * Regression: Amazon CAPTCHA on a multi-variant product (Lahome 107v shape) completes cleanly
+     * from stored scraper snapshot and reports source=stored_snapshot + snapshot_date.
+     */
+    public function test_captcha_on_multi_variant_product_completes_from_stored_snapshot(): void
+    {
+        $product = Product::create([
+            'name' => 'Lahome Moroccan Front Door Mat',
+            'slug' => 'lahome-captcha-snap-' . uniqid(),
+            'sku' => 'AMZ-B0CAPSNAP0',
+            'price' => 24.99,
+            'stock_quantity' => 60,
+            'status' => 'published',
+            'is_amazon_product' => true,
+            'amazon_asin' => 'B0CAPSNAP0',
+            'amazon_synced_at' => now()->subDays(10),
+        ]);
+
+        for ($i = 1; $i <= 3; $i++) {
+            \App\Models\ProductVariant::create([
+                'product_id' => $product->id,
+                'combination_label' => "Terracotta / {$i}' X 5' (Runner)",
+                'title' => null,
+                'image' => "https://m.media-amazon.com/images/I/lah{$i}.jpg",
+                'price' => 24.99 + $i,
+                'stock' => 20,
+                'available_quantity' => 20,
+                'sku' => sprintf('AMZ-B0CAP0000%d', $i),
+                'amazon_asin' => sprintf('B0CAP0000%d', $i),
+            ]);
+        }
+
+        $scraperMock = $this->createMock(AmazonScraperService::class);
+        $scraperMock->method('getProductDetail')->willThrowException(
+            new \Exception('CAPTCHA page detected while scraping Amazon ASIN B0CAPSNAP0')
+        );
+        $this->app->instance(AmazonScraperService::class, $scraperMock);
+
+        $controller = app(\App\Http\Controllers\Admin\InventorySyncController::class);
+        $req = \Illuminate\Http\Request::create('/api/admin/settings/inventory-sync/retry-product', 'POST', [
+            'product_id' => $product->id,
+        ]);
+        $json = $controller->retryProduct($req)->getData(true);
+
+        $this->assertTrue($json['success']);
+        $this->assertSame('queued', $json['data']['status']);
+        $this->assertSame('stored_snapshot', $json['data']['source']);
+        $this->assertNotEmpty($json['data']['snapshot_date']);
+
+        $pollReq = \Illuminate\Http\Request::create("/api/admin/settings/inventory-sync/product-status/{$product->id}", 'GET', ['tick' => '1']);
+        $pollJson = $controller->productSyncStatus($pollReq, $product->id)->getData(true);
+        $this->assertSame('completed', $pollJson['data']['job']['status']);
+        $this->assertSame('stored_snapshot', $pollJson['data']['job']['source']);
+        $this->assertSame(3, $pollJson['data']['job']['synced_count']);
+    }
+
+    /**
+     * Regression: Omitted/null-title variant (e.g. eos Cozy Comfort / 16 Fl Oz) gets a clean
+     * resolved fallback title during sync instead of failing with [missing_title].
+     */
+    public function test_missing_title_variant_resolves_via_fallback_during_sync(): void
+    {
+        $product = Product::create([
+            'name' => 'eos Shea Better Body Lotion - Vanilla Cashmere',
+            'slug' => 'eos-cozy-title-' . uniqid(),
+            'sku' => 'AMZ-B0EOSCOZY0',
+            'price' => 8.97,
+            'stock_quantity' => 40,
+            'status' => 'published',
+            'is_amazon_product' => true,
+            'amazon_asin' => 'B0EOSCOZY0',
+            'variant_options' => [
+                ['name' => '1', 'values' => ['Vanilla Cashmere', 'Cozy Comfort']],
+                ['name' => 'Option 2', 'values' => ['16 Fl Oz (Pack of 1)']],
+            ],
+        ]);
+
+        $cozy = \App\Models\ProductVariant::create([
+            'product_id' => $product->id,
+            'combination_label' => 'Cozy Comfort / 16 Fl Oz (Pack of 1)',
+            'title' => null,
+            'image' => 'https://m.media-amazon.com/images/I/cozy.jpg',
+            'price' => 8.97,
+            'stock' => 20,
+            'available_quantity' => 20,
+            'sku' => 'AMZ-B0COZY0001',
+            'amazon_asin' => 'B0COZY0001',
+        ]);
+
+        // Live scrape omits Cozy Comfort; sync must still resolve Cozy Comfort's fallback title
+        $scraperMock = $this->createMock(AmazonScraperService::class);
+        $scraperMock->method('getProductDetail')->willReturn([
+            'asin' => 'B0EOSCOZY0',
+            'title' => 'eos Shea Better Body Lotion - Vanilla Cashmere',
+            'price' => 8.97,
+            'cost_price' => 8.97,
+            'description' => '<p>24H hydration body lotion.</p>',
+            'images' => ['https://m.media-amazon.com/images/I/cozy.jpg'],
+            'variants' => [[
+                'asin' => 'B0EOSCOZY0',
+                'sku' => 'AMZ-B0EOSCOZY0',
+                'title' => 'Vanilla Cashmere / 16 Fl Oz (Pack of 1)',
+                'product_title' => 'eos Shea Better Body Lotion - Vanilla Cashmere, 16 Fl Oz (Pack of 1)',
+                'price' => 8.97,
+                'cost_price' => 8.97,
+                'available' => true,
+                'stock' => 20,
+                'image' => 'https://m.media-amazon.com/images/I/cozy.jpg',
+                'attributes' => ['Scent' => 'Vanilla Cashmere', 'Size' => '16 Fl Oz (Pack of 1)'],
+            ]],
+            'brand' => 'eos',
+            'available' => true,
+            'stock' => 20,
+        ]);
+        $this->app->instance(AmazonScraperService::class, $scraperMock);
+
+        $syncRes = app(AmazonSmartSyncService::class)->syncSingleManualProduct($product);
+        $this->assertSame('success', $syncRes['status']);
+        $this->assertEmpty($syncRes['failed_variants']);
+        $this->assertStringContainsString('Cozy Comfort', (string) $cozy->fresh()->title);
+    }
 }

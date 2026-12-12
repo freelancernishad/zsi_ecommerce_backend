@@ -283,6 +283,29 @@ class InventorySyncController extends Controller
     }
 
     /**
+     * List active (queued/running) and recently completed/partial background sync jobs
+     * so Admin survives page reloads and displays honest per-product status/partial badges.
+     */
+    public function activeSyncJobs()
+    {
+        try {
+            $jobService = app(\App\Services\AmazonVariantSyncJobService::class);
+            $jobs = $jobService->listRecentAndActiveJobs();
+            return response()->json([
+                'success' => true,
+                'data' => [
+                    'jobs' => $jobs,
+                ],
+            ]);
+        } catch (\Throwable $e) {
+            return response()->json([
+                'success' => false,
+                'message' => 'Failed to load active sync jobs: ' . $e->getMessage(),
+            ], 500);
+        }
+    }
+
+    /**
      * Get paginated detail-page view sync logs (or all sync logs) with product links and next-sync countdowns.
      */
     public function detailViewLogs(Request $request)

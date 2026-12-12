@@ -51,6 +51,7 @@ Route::prefix('admin/settings')->middleware(AuthenticateAdmin::class)->group(fun
         Route::get('/out-of-stock', [\App\Http\Controllers\Admin\InventorySyncController::class, 'outOfStock']);
         Route::post('/retry-product', [\App\Http\Controllers\Admin\InventorySyncController::class, 'retryProduct']);
         Route::get('/product-status/{productId}', [\App\Http\Controllers\Admin\InventorySyncController::class, 'productSyncStatus']);
+        Route::get('/active-jobs', [\App\Http\Controllers\Admin\InventorySyncController::class, 'activeSyncJobs']);
         Route::post('/retry-failed', [\App\Http\Controllers\Admin\InventorySyncController::class, 'retryFailed']);
     });
 });
