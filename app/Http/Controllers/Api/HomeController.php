@@ -122,6 +122,7 @@ class HomeController extends Controller
         
         $productWith = [
             'images:id,product_id,image_path',
+            'variants:id,product_id,sku,title,combination_label,color,size,price,discount_price,image,available_quantity,stock',
             'category:id,name,slug,parent_id',
             'category.parent:id,name,slug,parent_id',
             'category.parent.parent:id,name,slug,parent_id',
@@ -226,7 +227,8 @@ class HomeController extends Controller
                 return $cat;
             });
 
-        $formatProduct = function($product) {
+        $titleResolver = app(\App\Services\AmazonVariantTitleResolver::class);
+        $formatProduct = function($product) use ($titleResolver) {
             if (!$product) return null;
 
             $rawImages = is_array($product)
@@ -248,6 +250,61 @@ class HomeController extends Controller
             $get = fn(string $key, $default = null) => is_array($product)
                 ? ($product[$key] ?? $default)
                 : ($product->{$key} ?? $default);
+
+            $resolvedName = $get('name');
+            $resolvedPrice = $get('price');
+            $matchedVariantSku = $get('matched_variant_sku');
+
+            // Align multi-variant homepage cards (Deal Of The Day, New Arrivals, Popular, etc.)
+            // so title, image, price, and link (?sku=...) all come from the exact same lowest-priced variant.
+            if ($product instanceof Product && $product->relationLoaded('variants') && $product->variants->count() > 1) {
+                $allowOos = (int) ($product->continue_selling ?? 0) === 1;
+                $inStock = $product->variants->filter(fn($v) => max((int) ($v->available_quantity ?? 0), (int) ($v->stock ?? 0)) > 0);
+                $pool = (!$allowOos && $inStock->isNotEmpty()) ? $inStock : $product->variants;
+                $effPrice = function ($v): float {
+                    $disc = (float) ($v->discount_price ?? 0);
+                    $base = (float) ($v->price ?? 0);
+                    return ($disc > 0 && ($base <= 0 || $disc < $base)) ? $disc : $base;
+                };
+                $bestVariant = $pool
+                    ->sortBy(fn($v) => $effPrice($v) > 0 ? $effPrice($v) : PHP_FLOAT_MAX)
+                    ->first();
+
+                if ($bestVariant) {
+                    $vPrice = $effPrice($bestVariant);
+                    if ($vPrice > 0) {
+                        $resolvedPrice = number_format($vPrice, 2, '.', '');
+                    }
+                    $siblingDims = $titleResolver->extractSiblingOptionsByDimension($product);
+                    $optVals = $titleResolver->extractVariantOptionValues($bestVariant);
+                    $resolved = $titleResolver->resolve(
+                        $bestVariant->title ?: null,
+                        (string) ($resolvedName ?? ''),
+                        $optVals,
+                        $siblingDims
+                    );
+                    if (!empty($resolved['title'])) {
+                        $resolvedName = $resolved['title'];
+                    }
+                    if (!empty($bestVariant->sku)) {
+                        $matchedVariantSku = (string) $bestVariant->sku;
+                    }
+                    $vImg = trim((string) ($bestVariant->image ?? ''));
+                    if ($vImg !== '') {
+                        if (!str_starts_with($vImg, 'http')) {
+                            $vImg = asset('storage/' . $vImg);
+                        }
+                        $images = array_slice(
+                            array_merge(
+                                [['image_path' => $vImg]],
+                                array_values(array_filter($images, fn($i) => ($i['image_path'] ?? '') !== $vImg))
+                            ),
+                            0,
+                            2
+                        );
+                    }
+                }
+            }
 
             $formatCategory = function($rawCat, int $depth = 0) use (&$formatCategory) {
                 if (!$rawCat || $depth > 5) return null;
@@ -271,9 +328,10 @@ class HomeController extends Controller
 
             return [
                 'id' => $get('id'),
-                'name' => $get('name'),
+                'name' => $resolvedName,
                 'slug' => $get('slug'),
-                'price' => $get('price'),
+                'matched_variant_sku' => $matchedVariantSku,
+                'price' => $resolvedPrice,
                 'original_price' => $get('original_price'),
                 'sale_price' => $get('sale_price'),
                 'stock_quantity' => $get('stock_quantity'),
