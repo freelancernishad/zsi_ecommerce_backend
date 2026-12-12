@@ -439,6 +439,9 @@ class ProductController extends Controller
             ))
             : [];
 
+        $usedCardImages = [];
+        $usedCardSkus = [];
+
         foreach ($products as $p) {
             $variants = $p->relationLoaded('variants') ? $p->variants : collect();
             if ($variants->count() <= 1) {
@@ -492,11 +495,27 @@ class ProductController extends Controller
                 }
             }
 
-            // Option 1: Default lowest-priced in-stock variant (aligns title/image/sku with products.price)
+            // Option 1 (Top 1–3 Lowest Variant Smart Picker):
+            // Pick from the 1st–3rd lowest-priced in-stock variants, avoiding duplicate images/SKUs
+            // already used by earlier cards on the same page so sibling cards look varied & accurate.
             if (!$selectedVariant) {
-                $selectedVariant = $pool
+                $sortedTop3 = $pool
                     ->sortBy(fn($v) => $effectivePrice($v) > 0 ? $effectivePrice($v) : PHP_FLOAT_MAX)
-                    ->first();
+                    ->values()
+                    ->take(3);
+
+                $selectedVariant = $sortedTop3->first(function ($v) use ($usedCardImages, $usedCardSkus) {
+                    $img = trim((string) ($v->image ?? ''));
+                    $sku = strtoupper(trim((string) ($v->sku ?? '')));
+                    $imgUsed = $img !== '' && isset($usedCardImages[$img]);
+                    $skuUsed = $sku !== '' && isset($usedCardSkus[$sku]);
+                    return !$imgUsed && !$skuUsed;
+                });
+
+                if (!$selectedVariant && $sortedTop3->isNotEmpty()) {
+                    $idx = ((int) $p->id) % $sortedTop3->count();
+                    $selectedVariant = $sortedTop3->get($idx) ?: $sortedTop3->first();
+                }
             }
 
             if ($selectedVariant) {
@@ -519,10 +538,12 @@ class ProductController extends Controller
 
                 if (!empty($selectedVariant->sku)) {
                     $p->setAttribute('matched_variant_sku', (string) $selectedVariant->sku);
+                    $usedCardSkus[strtoupper(trim((string) $selectedVariant->sku))] = true;
                 }
 
                 $vImg = trim((string) ($selectedVariant->image ?? ''));
                 if ($vImg !== '' && $p->relationLoaded('images')) {
+                    $usedCardImages[$vImg] = true;
                     $existingImgs = $p->images->filter(fn($img) => trim((string) $img->image_path) !== $vImg)->values();
                     $lead = new \App\Models\ProductImage(['product_id' => $p->id, 'image_path' => $vImg]);
                     $p->setRelation('images', collect([$lead])->merge($existingImgs)->take(2)->values());

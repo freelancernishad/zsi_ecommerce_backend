@@ -228,7 +228,9 @@ class HomeController extends Controller
             });
 
         $titleResolver = app(\App\Services\AmazonVariantTitleResolver::class);
-        $formatProduct = function($product) use ($titleResolver) {
+        $usedCardImages = [];
+        $usedCardSkus = [];
+        $formatProduct = function($product) use ($titleResolver, &$usedCardImages, &$usedCardSkus) {
             if (!$product) return null;
 
             $rawImages = is_array($product)
@@ -255,8 +257,9 @@ class HomeController extends Controller
             $resolvedPrice = $get('price');
             $matchedVariantSku = $get('matched_variant_sku');
 
-            // Align multi-variant homepage cards (Deal Of The Day, New Arrivals, Popular, etc.)
-            // so title, image, price, and link (?sku=...) all come from the exact same lowest-priced variant.
+            // Top 1–3 Lowest Variant Smart Picker for multi-variant homepage cards:
+            // Picks from the 1st–3rd lowest-priced in-stock variants, avoiding repeated images/SKUs
+            // across sibling cards while keeping card title, image, price, and ?sku=... 100% aligned.
             if ($product instanceof Product && $product->relationLoaded('variants') && $product->variants->count() > 1) {
                 $allowOos = (int) ($product->continue_selling ?? 0) === 1;
                 $inStock = $product->variants->filter(fn($v) => max((int) ($v->available_quantity ?? 0), (int) ($v->stock ?? 0)) > 0);
@@ -266,9 +269,25 @@ class HomeController extends Controller
                     $base = (float) ($v->price ?? 0);
                     return ($disc > 0 && ($base <= 0 || $disc < $base)) ? $disc : $base;
                 };
-                $bestVariant = $pool
+                $sortedTop3 = $pool
                     ->sortBy(fn($v) => $effPrice($v) > 0 ? $effPrice($v) : PHP_FLOAT_MAX)
-                    ->first();
+                    ->values()
+                    ->take(3);
+
+                // Prefer a top-3 variant whose image & SKU haven't already appeared on a sibling card
+                $bestVariant = $sortedTop3->first(function ($v) use ($usedCardImages, $usedCardSkus) {
+                    $img = trim((string) ($v->image ?? ''));
+                    $sku = strtoupper(trim((string) ($v->sku ?? '')));
+                    $imgUsed = $img !== '' && isset($usedCardImages[$img]);
+                    $skuUsed = $sku !== '' && isset($usedCardSkus[$sku]);
+                    return !$imgUsed && !$skuUsed;
+                });
+
+                // Deterministic spread across top 1-3 if all unused or all used
+                if (!$bestVariant && $sortedTop3->isNotEmpty()) {
+                    $idx = ((int) $product->id) % $sortedTop3->count();
+                    $bestVariant = $sortedTop3->get($idx) ?: $sortedTop3->first();
+                }
 
                 if ($bestVariant) {
                     $vPrice = $effPrice($bestVariant);
@@ -288,9 +307,11 @@ class HomeController extends Controller
                     }
                     if (!empty($bestVariant->sku)) {
                         $matchedVariantSku = (string) $bestVariant->sku;
+                        $usedCardSkus[strtoupper(trim((string) $bestVariant->sku))] = true;
                     }
                     $vImg = trim((string) ($bestVariant->image ?? ''));
                     if ($vImg !== '') {
+                        $usedCardImages[$vImg] = true;
                         if (!str_starts_with($vImg, 'http')) {
                             $vImg = asset('storage/' . $vImg);
                         }
