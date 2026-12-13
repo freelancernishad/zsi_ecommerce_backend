@@ -1,0 +1,1074 @@
+<?php
+
+namespace Amazon\Services;
+
+use App\Models\Product;
+use App\Models\ProductVariant;
+use App\Support\SyncClock;
+use Exception;
+use Illuminate\Http\Client\ConnectionException;
+use Illuminate\Http\Client\Response;
+use Illuminate\Support\Facades\Cache;
+use Illuminate\Support\Facades\Http;
+use Illuminate\Support\Facades\Log;
+use Throwable;
+
+class AmazonCustomScraperService
+{
+    public const SUPPORTED_COUNTRIES = [
+        'US', 'CA', 'MX', 'BR', 'GB', 'IE', 'DE', 'FR', 'IT', 'ES',
+        'NL', 'BE', 'SE', 'PL', 'TR', 'AE', 'SA', 'EG', 'IN', 'JP',
+        'SG', 'AU', 'ZA',
+    ];
+
+    public const BULK_CHUNK_SIZE = 10;
+    public const MAX_VARIATIONS_LIMIT = 30;
+
+    protected AmazonImportService $importService;
+
+    public function __construct(AmazonImportService $importService)
+    {
+        $this->importService = $importService;
+    }
+
+    public function getBaseUrl(): string
+    {
+        return rtrim((string) config('amazon.custom_scraper_api_url', 'http://amazon-scraper-api.goldenmarkstore.com'), '/');
+    }
+
+    public function getTimeout(): int
+    {
+        return max(45, (int) config('amazon.custom_scraper_timeout', 60));
+    }
+
+    public function sanitizeCountry(?string $country): string
+    {
+        $code = strtoupper(trim((string) $country));
+        if ($code === 'UK') {
+            $code = 'GB';
+        }
+        return in_array($code, self::SUPPORTED_COUNTRIES, true) ? $code : 'US';
+    }
+
+    /**
+     * Check self-hosted Amazon Scraper API health (GET /health).
+     */
+    public function health(): array
+    {
+        $baseUrl = $this->getBaseUrl();
+        try {
+            $response = Http::timeout(10)->acceptJson()->get("{$baseUrl}/health");
+            return [
+                'healthy' => $response->successful(),
+                'status_code' => $response->status(),
+                'base_url' => $baseUrl,
+                'supported_countries' => self::SUPPORTED_COUNTRIES,
+                'payload' => $response->json(),
+            ];
+        } catch (Throwable $e) {
+            return [
+                'healthy' => false,
+                'status_code' => 0,
+                'base_url' => $baseUrl,
+                'supported_countries' => self::SUPPORTED_COUNTRIES,
+                'error' => $e->getMessage(),
+            ];
+        }
+    }
+
+    /**
+     * Execute a GET request against the self-hosted Amazon Scraper API with 502 retry & backoff.
+     */
+    protected function requestGet(string $path, array $query = [], int $timeoutSeconds = 60, int $maxRetries = 2): array
+    {
+        $url = $this->getBaseUrl() . '/' . ltrim($path, '/');
+        $filteredQuery = array_filter($query, fn ($v) => $v !== null && $v !== '');
+
+        $attempt = 0;
+        $lastException = null;
+
+        while ($attempt <= $maxRetries) {
+            if ($attempt > 0) {
+                // Exponential backoff on 502 / transient connection errors: 2s, 4s
+                $delaySeconds = 2 * $attempt;
+                Log::warning("AmazonCustomScraperService retrying {$path} (attempt {$attempt}/{$maxRetries}) after {$delaySeconds}s backoff.");
+                sleep($delaySeconds);
+            }
+
+            try {
+                /** @var Response $response */
+                $response = Http::timeout($timeoutSeconds)
+                    ->acceptJson()
+                    ->get($url, $filteredQuery);
+
+                $status = $response->status();
+
+                if ($status === 200) {
+                    $json = $response->json();
+                    if (!is_array($json)) {
+                        throw new Exception("Invalid JSON response received from Amazon Scraper API ({$path}).", 502);
+                    }
+                    return $json;
+                }
+
+                $errorMsg = $this->extractApiError($response);
+
+                // Retry on 502 (Amazon temporary block / CAPTCHA / upstream error)
+                if ($status === 502 && $attempt < $maxRetries) {
+                    $attempt++;
+                    continue;
+                }
+
+                if ($status === 400) {
+                    throw new Exception("Invalid parameters for Amazon Scraper API: {$errorMsg}", 400);
+                }
+                if ($status === 404) {
+                    throw new Exception("Amazon resource not found: {$errorMsg}", 404);
+                }
+                if ($status === 502) {
+                    throw new Exception("Amazon temporarily blocked the scraper request (502): {$errorMsg}. Please retry shortly.", 502);
+                }
+
+                throw new Exception("Amazon Scraper API error (HTTP {$status}): {$errorMsg}", $status >= 400 ? $status : 500);
+            } catch (ConnectionException $e) {
+                $lastException = $e;
+                if ($attempt < $maxRetries) {
+                    $attempt++;
+                    continue;
+                }
+                throw new Exception("Could not reach Amazon Scraper API at {$this->getBaseUrl()}: {$e->getMessage()}", 502);
+            }
+        }
+
+        throw new Exception(
+            $lastException ? $lastException->getMessage() : "Amazon Scraper API request failed after retries.",
+            502
+        );
+    }
+
+    protected function extractApiError(Response $response): string
+    {
+        $json = $response->json();
+        if (is_array($json)) {
+            if (!empty($json['error']) && is_string($json['error'])) {
+                return $json['error'];
+            }
+            if (!empty($json['message']) && is_string($json['message'])) {
+                return $json['message'];
+            }
+            if (!empty($json['detail']) && is_string($json['detail'])) {
+                return $json['detail'];
+            }
+        }
+        $body = trim($response->body());
+        return $body !== '' ? substr($body, 0, 250) : "HTTP {$response->status()}";
+    }
+
+    /**
+     * Fetch full product details via GET /products/full.
+     */
+    public function fetchFullProduct(
+        string $product,
+        ?string $country = 'US',
+        array $options = []
+    ): array {
+        $product = trim($product);
+        if ($product === '') {
+            throw new Exception('Product ASIN or Amazon URL is required.', 400);
+        }
+
+        $includeOffers = array_key_exists('include_offers', $options)
+            ? (bool) $options['include_offers']
+            : true;
+        $includeVariationPrices = array_key_exists('include_variation_prices', $options)
+            ? (bool) $options['include_variation_prices']
+            : true;
+        $maxVariations = isset($options['max_variations'])
+            ? max(1, min(self::MAX_VARIATIONS_LIMIT, (int) $options['max_variations']))
+            : 10;
+        $postalCode = isset($options['postal_code']) ? trim((string) $options['postal_code']) : '';
+        $language = isset($options['language']) ? trim((string) $options['language']) : '';
+        $useCache = array_key_exists('use_cache', $options) ? (bool) $options['use_cache'] : false;
+
+        $query = [
+            'product' => $product,
+            'include_offers' => $includeOffers ? 'true' : 'false',
+            'include_variation_prices' => $includeVariationPrices ? 'true' : 'false',
+            'max_variations' => $maxVariations,
+        ];
+
+        // Only pass country when product isn't already a full Amazon URL (API auto-detects from URL)
+        if (!preg_match('/^https?:\/\//i', $product) || !empty($country)) {
+            $query['country'] = $this->sanitizeCountry($country);
+        }
+        if ($postalCode !== '') {
+            $query['postal_code'] = $postalCode;
+        }
+        if ($language !== '') {
+            $query['language'] = $language;
+        }
+
+        $cacheKey = 'amz_custom_scraper_full_' . md5(json_encode($query));
+        if ($useCache && Cache::has($cacheKey)) {
+            return Cache::get($cacheKey);
+        }
+
+        $timeout = $includeVariationPrices ? $this->getTimeout() : max(30, min(45, $this->getTimeout()));
+        $raw = $this->requestGet('/products/full', $query, $timeout, 2);
+
+        if ($useCache) {
+            Cache::put($cacheKey, $raw, now()->addHours(6));
+        }
+
+        return $raw;
+    }
+
+    /**
+     * Fetch multiple products in bulk via GET /products/bulk (chunks of up to 10 ASINs/URLs).
+     */
+    public function fetchBulkProducts(
+        array $products,
+        ?string $country = 'US',
+        array $options = []
+    ): array {
+        $cleaned = array_values(array_unique(array_filter(array_map(
+            fn ($item) => trim((string) $item),
+            $products
+        ))));
+
+        if (empty($cleaned)) {
+            throw new Exception('At least one Amazon ASIN or URL is required.', 400);
+        }
+
+        $countryCode = $this->sanitizeCountry($country);
+        $postalCode = isset($options['postal_code']) ? trim((string) $options['postal_code']) : '';
+        $language = isset($options['language']) ? trim((string) $options['language']) : '';
+        $chunks = array_chunk($cleaned, self::BULK_CHUNK_SIZE);
+
+        $allResults = [];
+        $chunkErrors = [];
+
+        foreach ($chunks as $chunkIndex => $chunk) {
+            if ($chunkIndex > 0) {
+                // 2s delay between bulk chunks to respect Amazon rate limits
+                sleep(2);
+            }
+
+            $query = [
+                'products' => implode(',', $chunk),
+                'country' => $countryCode,
+            ];
+            if ($postalCode !== '') {
+                $query['postal_code'] = $postalCode;
+            }
+            if ($language !== '') {
+                $query['language'] = $language;
+            }
+
+            try {
+                $response = $this->requestGet('/products/bulk', $query, $this->getTimeout(), 2);
+                $items = $this->extractBulkItems($response);
+                foreach ($items as $item) {
+                    $allResults[] = $item;
+                }
+            } catch (Throwable $e) {
+                Log::warning("AmazonCustomScraperService bulk chunk #{$chunkIndex} failed: {$e->getMessage()}", [
+                    'chunk' => $chunk,
+                ]);
+                $chunkErrors[] = [
+                    'chunk_index' => $chunkIndex,
+                    'products' => $chunk,
+                    'error' => $e->getMessage(),
+                ];
+            }
+        }
+
+        return [
+            'requested' => count($cleaned),
+            'chunks' => count($chunks),
+            'results' => $allResults,
+            'chunk_errors' => $chunkErrors,
+        ];
+    }
+
+    /**
+     * Enrich a batch of up to 10 variant ASINs via GET /products/bulk
+     * returning normalized price, availability, stock, title, and image for each ASIN.
+     */
+    public function enrichVariantsBatch(
+        array $asins,
+        ?string $country = 'US',
+        array $options = []
+    ): array {
+        $cleaned = array_values(array_unique(array_filter(array_map(
+            fn ($a) => strtoupper(trim((string) $a)),
+            $asins
+        ))));
+
+        if (empty($cleaned)) {
+            return [];
+        }
+
+        // Enforce single bulk chunk of at most 10 ASINs for fast progressive UI updates
+        $batch = array_slice($cleaned, 0, self::BULK_CHUNK_SIZE);
+        $defaultStock = max(1, (int) ($options['default_stock'] ?? 20));
+        $bulk = $this->fetchBulkProducts($batch, $country, $options);
+
+        $byAsin = [];
+        foreach ($bulk['results'] as $raw) {
+            if (!is_array($raw)) {
+                continue;
+            }
+            $asin = strtoupper(trim((string) ($raw['asin'] ?? '')));
+            if ($asin === '') {
+                continue;
+            }
+
+            $price = $this->extractCurrentPrice($raw);
+            $pricingSummary = is_array($raw['pricing_summary'] ?? null) ? $raw['pricing_summary'] : [];
+            $priceSource = isset($pricingSummary['price_source']) && is_string($pricingSummary['price_source'])
+                ? trim($pricingSummary['price_source'])
+                : null;
+            $hasBuybox = $this->detectHasBuybox($raw, $price);
+
+            $stockSummary = is_array($raw['stock_summary'] ?? null) ? $raw['stock_summary'] : [];
+            $availability = is_array($raw['availability'] ?? null) ? $raw['availability'] : [];
+            $isInStock = array_key_exists('is_in_stock', $stockSummary)
+                ? (bool) $stockSummary['is_in_stock']
+                : (array_key_exists('is_in_stock', $availability) ? (bool) $availability['is_in_stock'] : ($price !== null));
+            $qtyLeft = $stockSummary['quantity_left'] ?? $availability['quantity_left'] ?? null;
+            $stockQty = !$isInStock
+                ? 0
+                : (is_numeric($qtyLeft) && (int) $qtyLeft > 0 ? (int) $qtyLeft : $defaultStock);
+            $statusText = (string) ($stockSummary['status_text'] ?? $availability['text'] ?? ($isInStock ? 'In Stock' : 'Out of Stock'));
+
+            $image = null;
+            if (!empty($raw['images']) && is_array($raw['images'])) {
+                $firstImg = $raw['images'][0] ?? null;
+                if (is_string($firstImg)) {
+                    $image = trim($firstImg) ?: null;
+                } elseif (is_array($firstImg)) {
+                    $image = trim((string) ($firstImg['large'] ?? $firstImg['link'] ?? $firstImg['thumbnail'] ?? '')) ?: null;
+                }
+            } elseif (!empty($raw['image']) && is_string($raw['image'])) {
+                $image = trim($raw['image']) ?: null;
+            }
+
+            $byAsin[$asin] = [
+                'asin' => $asin,
+                'price' => $price ?? 0.0,
+                'available' => $isInStock,
+                'stock' => $stockQty,
+                'availability_text' => $statusText,
+                'has_buybox' => $hasBuybox,
+                'price_source' => $priceSource,
+                'product_title' => !empty($raw['title']) ? trim((string) $raw['title']) : null,
+                'image' => $image,
+                'price_fetched' => true,
+            ];
+        }
+
+        // Ensure every requested ASIN in the batch is accounted for so UI doesn't stay stuck loading
+        $results = [];
+        foreach ($batch as $asin) {
+            if (isset($byAsin[$asin])) {
+                $results[] = $byAsin[$asin];
+            } else {
+                $results[] = [
+                    'asin' => $asin,
+                    'price' => 0.0,
+                    'available' => false,
+                    'stock' => 0,
+                    'availability_text' => 'Unavailable',
+                    'has_buybox' => false,
+                    'price_source' => null,
+                    'product_title' => null,
+                    'image' => null,
+                    'price_fetched' => true,
+                ];
+            }
+        }
+
+        return $results;
+    }
+
+    /**
+     * Search Amazon products via GET /search.
+     */
+    public function searchProducts(string $queryText, array $options = []): array
+    {
+        $queryText = trim($queryText);
+        if ($queryText === '') {
+            throw new Exception('Search query is required.', 400);
+        }
+
+        $params = [
+            'query' => $queryText,
+            'country' => $this->sanitizeCountry($options['country'] ?? 'US'),
+            'page' => max(1, (int) ($options['page'] ?? 1)),
+        ];
+
+        $optionalKeys = [
+            'sort', 'min_price', 'max_price', 'brand', 'condition',
+            'is_prime', 'four_stars_and_up', 'deals', 'category', 'node', 'seller', 'language',
+        ];
+
+        foreach ($optionalKeys as $key) {
+            if (isset($options[$key]) && $options[$key] !== '' && $options[$key] !== null) {
+                $val = $options[$key];
+                if (is_bool($val)) {
+                    $params[$key] = $val ? 'true' : 'false';
+                } else {
+                    $params[$key] = $val;
+                }
+            }
+        }
+
+        return $this->requestGet('/search', $params, 35, 2);
+    }
+
+    /**
+     * Extract list of product payloads from /products/bulk response regardless of wrapper key.
+     */
+    protected function extractBulkItems(array $response): array
+    {
+        if (isset($response['products']) && is_array($response['products'])) {
+            return $response['products'];
+        }
+        if (isset($response['results']) && is_array($response['results'])) {
+            return $response['results'];
+        }
+        if (isset($response['items']) && is_array($response['items'])) {
+            return $response['items'];
+        }
+        if (array_is_list($response)) {
+            return $response;
+        }
+        return [];
+    }
+
+    /**
+     * Detect whether a product/variant payload has a direct Amazon Buy Box
+     * (vs "See All Buying Options" / 3rd-party offers only).
+     */
+    public function detectHasBuybox(array $raw, ?float $resolvedPrice = null): bool
+    {
+        $availText = strtolower(trim((string) (
+            $raw['availability']['text']
+            ?? $raw['stock_summary']['status_text']
+            ?? ''
+        )));
+        if (
+            $availText !== '' && (
+                str_contains($availText, 'see all buying options')
+                || str_contains($availText, 'no featured offers')
+                || str_contains($availText, 'currently unavailable')
+            )
+        ) {
+            return false;
+        }
+
+        $pricingSummary = is_array($raw['pricing_summary'] ?? null) ? $raw['pricing_summary'] : [];
+        if (array_key_exists('has_buybox', $pricingSummary) && is_bool($pricingSummary['has_buybox'])) {
+            return $pricingSummary['has_buybox'];
+        }
+
+        if (!empty($pricingSummary['price_source']) && is_string($pricingSummary['price_source'])) {
+            return strtolower(trim($pricingSummary['price_source'])) === 'buybox';
+        }
+
+        // /products/bulk and /products/details return a top-level "buybox" object (or null when suppressed)
+        if (array_key_exists('buybox', $raw)) {
+            return is_array($raw['buybox']) && !empty($raw['buybox']);
+        }
+
+        $directAmount = $raw['price']['amount'] ?? null;
+        if (is_numeric($directAmount) && (float) $directAmount > 0) {
+            return true;
+        }
+
+        return false;
+    }
+
+    /**
+     * Null-safe price extraction following API best practices:
+     * Always read from pricing_summary.current_price first (Buy Box -> lowest New offer fallback).
+     */
+    public function extractCurrentPrice(array $raw): ?float
+    {
+        $candidates = [
+            $raw['pricing_summary']['current_price'] ?? null,
+            $raw['price']['amount'] ?? null,
+            $raw['pricing_summary']['lowest_new_price'] ?? null,
+            $raw['pricing_summary']['lowest_offer_price'] ?? null,
+        ];
+
+        foreach ($candidates as $candidate) {
+            if (is_numeric($candidate) && (float) $candidate > 0) {
+                return round((float) $candidate, 2);
+            }
+        }
+
+        return null;
+    }
+
+    /**
+     * Normalize a GET /products/full payload into both preview & AmazonImportService-compatible structure.
+     */
+    public function normalizeFullProduct(array $raw, int $defaultStock = 20): array
+    {
+        $asin = strtoupper(trim((string) ($raw['asin'] ?? '')));
+        $title = trim((string) ($raw['title'] ?? ''));
+        $brandName = is_array($raw['brand'] ?? null)
+            ? trim((string) ($raw['brand']['name'] ?? ''))
+            : trim((string) ($raw['brand'] ?? ''));
+
+        $currentPrice = $this->extractCurrentPrice($raw);
+        $hasBuybox = $this->detectHasBuybox($raw, $currentPrice);
+        $priceSource = isset($raw['pricing_summary']['price_source']) && is_string($raw['pricing_summary']['price_source'])
+            ? trim($raw['pricing_summary']['price_source'])
+            : null;
+        $listPriceRaw = $raw['pricing_summary']['list_price'] ?? $raw['price']['list_price'] ?? null;
+        $listPrice = (is_numeric($listPriceRaw) && (float) $listPriceRaw > 0) ? round((float) $listPriceRaw, 2) : 0.0;
+        $currency = (string) ($raw['pricing_summary']['currency'] ?? $raw['price']['currency'] ?? 'USD');
+
+        $stockSummary = is_array($raw['stock_summary'] ?? null) ? $raw['stock_summary'] : [];
+        $availability = is_array($raw['availability'] ?? null) ? $raw['availability'] : [];
+
+        $isInStock = array_key_exists('is_in_stock', $stockSummary)
+            ? (bool) $stockSummary['is_in_stock']
+            : (array_key_exists('is_in_stock', $availability) ? (bool) $availability['is_in_stock'] : ($currentPrice !== null));
+
+        $quantityLeft = $stockSummary['quantity_left'] ?? $availability['quantity_left'] ?? null;
+        $stockQty = !$isInStock
+            ? 0
+            : (is_numeric($quantityLeft) && (int) $quantityLeft > 0 ? (int) $quantityLeft : $defaultStock);
+
+        $statusText = (string) ($stockSummary['status_text'] ?? $availability['text'] ?? ($isInStock ? 'In Stock' : 'Out of Stock'));
+
+        // Images (prefer large -> link -> thumbnail)
+        $images = [];
+        if (!empty($raw['images']) && is_array($raw['images'])) {
+            foreach ($raw['images'] as $img) {
+                if (is_string($img) && trim($img) !== '') {
+                    $images[] = trim($img);
+                } elseif (is_array($img)) {
+                    $url = trim((string) ($img['large'] ?? $img['link'] ?? $img['thumbnail'] ?? ''));
+                    if ($url !== '') {
+                        $images[] = $url;
+                    }
+                }
+            }
+        }
+        $images = array_values(array_unique($images));
+
+        // Description HTML (bullets + description + A+ + specs table)
+        $descriptionHtml = $this->buildDescriptionHtml($raw);
+
+        // Specifications (merge overview + details)
+        $specifications = [];
+        foreach (['overview', 'details'] as $specKey) {
+            if (!empty($raw[$specKey]) && is_array($raw[$specKey])) {
+                foreach ($raw[$specKey] as $k => $v) {
+                    if (is_scalar($v) && trim((string) $v) !== '') {
+                        $label = ucwords(str_replace('_', ' ', (string) $k));
+                        $specifications[$label] = trim((string) $v);
+                    }
+                }
+            }
+        }
+
+        // Variations (preserve nested dimension ordering from variations.dimensions)
+        $variants = [];
+        $variationsRaw = is_array($raw['variations'] ?? null) ? $raw['variations'] : [];
+        $variationProducts = is_array($variationsRaw['products'] ?? null) ? $variationsRaw['products'] : [];
+        $dimensionOrder = [];
+        if (!empty($variationsRaw['dimensions']) && is_array($variationsRaw['dimensions'])) {
+            foreach ($variationsRaw['dimensions'] as $dim) {
+                $dimName = is_array($dim) ? trim((string) ($dim['name'] ?? $dim['key'] ?? '')) : trim((string) $dim);
+                if ($dimName !== '') {
+                    $dimensionOrder[] = $dimName;
+                }
+            }
+        }
+
+        foreach ($variationProducts as $idx => $vp) {
+            if (!is_array($vp)) {
+                continue;
+            }
+            $vAsin = strtoupper(trim((string) ($vp['asin'] ?? '')));
+            if ($vAsin === '') {
+                continue;
+            }
+
+            $isCurrent = (bool) ($vp['is_current'] ?? false) || ($asin !== '' && $vAsin === $asin);
+
+            // Normalize nested variant attributes in consistent dimension order
+            $rawAttrs = is_array($vp['attributes'] ?? null) ? $vp['attributes'] : [];
+            $vAttrs = [];
+            if (!empty($dimensionOrder)) {
+                foreach ($dimensionOrder as $dimName) {
+                    foreach ($rawAttrs as $k => $val) {
+                        if (strcasecmp(trim((string) $k), $dimName) === 0 && trim((string) $val) !== '') {
+                            $vAttrs[$dimName] = trim((string) $val);
+                            break;
+                        }
+                    }
+                }
+            }
+            foreach ($rawAttrs as $k => $val) {
+                $cleanK = trim((string) $k);
+                $cleanV = trim((string) $val);
+                if ($cleanK !== '' && $cleanV !== '') {
+                    $alreadyExists = false;
+                    foreach (array_keys($vAttrs) as $existingK) {
+                        if (strcasecmp($existingK, $cleanK) === 0) {
+                            $alreadyExists = true;
+                            break;
+                        }
+                    }
+                    if (!$alreadyExists) {
+                        $vAttrs[$cleanK] = $cleanV;
+                    }
+                }
+            }
+
+            $vLabelParts = array_values(array_filter(array_map(fn ($val) => trim((string) $val), $vAttrs)));
+            $vLabel = !empty($vLabelParts)
+                ? implode(' / ', $vLabelParts)
+                : (trim((string) ($vp['title'] ?? '')) ?: ('Variant ' . ($idx + 1)));
+
+            if (empty($vAttrs) && $vLabel !== '') {
+                $vAttrs['Option'] = $vLabel;
+            }
+
+            $vPriceRaw = is_array($vp['price'] ?? null)
+                ? ($vp['price']['amount'] ?? null)
+                : ($vp['price'] ?? null);
+            $vPrice = (is_numeric($vPriceRaw) && (float) $vPriceRaw > 0)
+                ? round((float) $vPriceRaw, 2)
+                : ($isCurrent && $currentPrice !== null ? $currentPrice : 0.0);
+
+            $vAvail = is_array($vp['availability'] ?? null) ? $vp['availability'] : [];
+            $vInStock = array_key_exists('is_in_stock', $vp)
+                ? (bool) $vp['is_in_stock']
+                : (array_key_exists('is_in_stock', $vAvail) ? (bool) $vAvail['is_in_stock'] : ($isCurrent ? $isInStock : ($vPrice > 0)));
+
+            $vQtyLeft = $vAvail['quantity_left'] ?? ($isCurrent ? $quantityLeft : null);
+            $vStock = !$vInStock
+                ? 0
+                : (is_numeric($vQtyLeft) && (int) $vQtyLeft > 0 ? (int) $vQtyLeft : $defaultStock);
+
+            $vImage = trim((string) ($vp['image'] ?? ''));
+            if ($vImage === '' && $isCurrent && !empty($images[0])) {
+                $vImage = $images[0];
+            }
+
+            // Variant-specific product title (uses variant's own title, or parent title for current ASIN)
+            $vProductTitle = !empty($vp['title'])
+                ? trim((string) $vp['title'])
+                : ($isCurrent && $title !== '' ? $title : null);
+
+            $vPriceFetched = (bool) ($vp['price_fetched'] ?? false) || ($isCurrent && $currentPrice !== null) || $vPrice > 0;
+            $vHasBuybox = $isCurrent
+                ? $hasBuybox
+                : (array_key_exists('has_buybox', $vp) && is_bool($vp['has_buybox'])
+                    ? $vp['has_buybox']
+                    : ($vPriceFetched ? ($vPrice > 0) : null));
+            $vPriceSource = $isCurrent
+                ? $priceSource
+                : (isset($vp['price_source']) && is_string($vp['price_source']) ? trim($vp['price_source']) : null);
+
+            $variants[] = [
+                'id' => $vAsin,
+                'asin' => $vAsin,
+                'sku' => 'AMZ-' . $vAsin,
+                'title' => $vLabel,
+                'product_title' => $vProductTitle,
+                'attributes' => $vAttrs,
+                'price' => $vPrice,
+                'available' => $vInStock,
+                'stock' => $vStock,
+                'availability_text' => (string) ($vAvail['text'] ?? ($vInStock ? 'In Stock' : 'Out of Stock')),
+                'has_buybox' => $vHasBuybox,
+                'price_source' => $vPriceSource,
+                'image' => $vImage !== '' ? $vImage : null,
+                'link' => $vp['link'] ?? null,
+                'is_current' => $isCurrent,
+                'price_fetched' => $vPriceFetched,
+            ];
+        }
+
+        // Single-variant fallback (matches AmazonDatasetImportService)
+        if (empty($variants) && $asin !== '') {
+            $variants[] = [
+                'id' => $asin,
+                'asin' => $asin,
+                'sku' => 'AMZ-' . $asin,
+                'title' => $title !== '' ? 'Default Title' : $asin,
+                'product_title' => $title !== '' ? $title : null,
+                'attributes' => [],
+                'price' => $currentPrice ?? 0.0,
+                'available' => $isInStock,
+                'stock' => $stockQty,
+                'availability_text' => $statusText,
+                'has_buybox' => $hasBuybox,
+                'price_source' => $priceSource,
+                'image' => $images[0] ?? null,
+                'link' => (string) ($raw['link'] ?? "https://www.amazon.com/dp/{$asin}"),
+                'is_current' => true,
+                'price_fetched' => true,
+            ];
+        }
+
+        // Rating
+        $ratingAvg = (float) ($raw['rating']['average'] ?? 0.0);
+        $ratingCount = (int) ($raw['rating']['count'] ?? 0);
+
+        // Weight extraction (optional)
+        $weight = null;
+        $weightUnit = 'kg';
+        $rawWeight = (string) ($raw['details']['item_weight'] ?? $raw['overview']['item_weight'] ?? '');
+        if ($rawWeight !== '' && preg_match('/([\d.]+)\s*(pounds?|lbs?|ounces?|oz|kilograms?|kg|grams?|g)/i', $rawWeight, $wm)) {
+            $weight = (float) $wm[1];
+            $u = strtolower($wm[2]);
+            if (str_starts_with($u, 'lb') || str_starts_with($u, 'pound')) {
+                $weightUnit = 'lb';
+            } elseif (str_starts_with($u, 'oz') || str_starts_with($u, 'ounce')) {
+                $weightUnit = 'oz';
+            } elseif ($u === 'g' || str_starts_with($u, 'gram')) {
+                $weightUnit = 'g';
+            } else {
+                $weightUnit = 'kg';
+            }
+        }
+
+        return [
+            'asin' => $asin,
+            'parent_asin' => $variationsRaw['parent_asin'] ?? null,
+            'sku' => $asin !== '' ? 'AMZ-' . $asin : null,
+            'title' => $title,
+            'url' => (string) ($raw['link'] ?? ($asin !== '' ? "https://www.amazon.com/dp/{$asin}" : '')),
+            'brand' => $brandName,
+            'price' => $currentPrice ?? 0.0,
+            'current_price' => $currentPrice,
+            'has_buybox' => $hasBuybox,
+            'price_source' => $priceSource,
+            'list_price' => $listPrice,
+            'currency' => $currency,
+            'pricing_summary' => $raw['pricing_summary'] ?? null,
+            'stock_summary' => [
+                'is_in_stock' => $isInStock,
+                'status_text' => $statusText,
+                'quantity_left' => is_numeric($quantityLeft) ? (int) $quantityLeft : null,
+                'is_fulfilled_by_amazon' => (bool) ($stockSummary['is_fulfilled_by_amazon'] ?? false),
+                'is_sold_by_amazon' => (bool) ($stockSummary['is_sold_by_amazon'] ?? false),
+                'ships_from' => $stockSummary['ships_from'] ?? null,
+                'seller_name' => $stockSummary['seller_name'] ?? null,
+            ],
+            'available' => $isInStock,
+            'stock' => $stockQty,
+            'availability' => $statusText,
+            'is_prime' => (bool) ($raw['is_prime'] ?? false),
+            'delivery' => $raw['delivery'] ?? null,
+            'deal_badge' => $raw['deal_badge'] ?? null,
+            'coupon' => $raw['coupon'] ?? null,
+            'badges' => $raw['badges'] ?? null,
+            'bought_past_month' => $raw['bought_past_month'] ?? null,
+            'rating' => $ratingAvg,
+            'review_count' => $ratingCount,
+            'images' => $images,
+            'videos' => $raw['videos'] ?? [],
+            'bullets' => is_array($raw['bullets'] ?? null) ? $raw['bullets'] : [],
+            'description' => $descriptionHtml,
+            'specifications' => $specifications,
+            'identifiers' => $raw['identifiers'] ?? null,
+            'categories' => $raw['categories'] ?? [],
+            'weight' => $weight,
+            'weight_unit' => $weightUnit,
+            'variations_meta' => [
+                'parent_asin' => $variationsRaw['parent_asin'] ?? null,
+                'count' => (int) ($variationsRaw['count'] ?? count($variants)),
+                'prices_fetched_count' => (int) ($variationsRaw['prices_fetched_count'] ?? 0),
+                'dimensions' => $variationsRaw['dimensions'] ?? [],
+            ],
+            'variants' => $variants,
+            'offers_count' => (int) ($raw['offers_count'] ?? count($raw['offers'] ?? [])),
+            'offers' => is_array($raw['offers'] ?? null) ? array_slice($raw['offers'], 0, 10) : [],
+            'country' => $raw['country'] ?? 'US',
+            'domain' => $raw['domain'] ?? 'www.amazon.com',
+            'raw_payload' => $raw,
+        ];
+    }
+
+    protected function buildDescriptionHtml(array $raw): string
+    {
+        $parts = [];
+
+        if (!empty($raw['bullets']) && is_array($raw['bullets'])) {
+            $liItems = [];
+            foreach ($raw['bullets'] as $bullet) {
+                $b = trim((string) $bullet);
+                if ($b !== '') {
+                    $liItems[] = '<li>' . e($b) . '</li>';
+                }
+            }
+            if (!empty($liItems)) {
+                $parts[] = '<h3>About this item</h3><ul>' . implode('', $liItems) . '</ul>';
+            }
+        }
+
+        $desc = trim((string) ($raw['description'] ?? ''));
+        if ($desc !== '') {
+            $parts[] = '<p>' . nl2br(e($desc)) . '</p>';
+        }
+
+        $aplus = trim((string) ($raw['aplus_description'] ?? ''));
+        if ($aplus !== '' && $aplus !== $desc) {
+            $parts[] = '<div>' . nl2br(e($aplus)) . '</div>';
+        }
+
+        return implode("\n", $parts);
+    }
+
+    /**
+     * Import a single product into the local database using GET /products/full
+     * (or an already-normalized preview payload).
+     */
+    public function importProduct(
+        string $productOrAsin,
+        array $options = [],
+        ?array $prefetchedNormalized = null
+    ): Product {
+        $defaultStock = max(1, (int) ($options['default_stock'] ?? 20));
+        $profitMargin = (float) ($options['profit_margin_percent'] ?? 0.0);
+        $markupType = ($options['markup_type'] ?? 'percentage') === 'fixed' ? 'fixed' : 'percentage';
+        $fixedMarkup = (float) ($options['fixed_markup_amount'] ?? 0.0);
+        $categoryId = !empty($options['category_id']) ? (int) $options['category_id'] : null;
+        $status = in_array(($options['status'] ?? 'published'), ['published', 'draft'], true)
+            ? $options['status']
+            : 'published';
+
+        $markNoBuyboxUnavailable = !empty($options['mark_no_buybox_unavailable']);
+
+        if ($prefetchedNormalized !== null && !empty($prefetchedNormalized['title'])) {
+            $normalized = $prefetchedNormalized;
+        } else {
+            $raw = $this->fetchFullProduct($productOrAsin, $options['country'] ?? 'US', [
+                'postal_code' => $options['postal_code'] ?? null,
+                'language' => $options['language'] ?? null,
+                'include_offers' => $options['include_offers'] ?? true,
+                'include_variation_prices' => $options['include_variation_prices'] ?? true,
+                'max_variations' => $options['max_variations'] ?? 10,
+            ]);
+            $normalized = $this->normalizeFullProduct($raw, $defaultStock);
+        }
+
+        // Apply "No Direct Buy Box" unavailability rules & per-variant overrides
+        if (!empty($normalized['variants']) && is_array($normalized['variants'])) {
+            foreach ($normalized['variants'] as &$v) {
+                $forceUnavailable = !empty($v['force_unavailable']);
+                $forceAvailable = !empty($v['force_available']);
+                $vHasBuybox = array_key_exists('has_buybox', $v) ? $v['has_buybox'] : null;
+
+                if ($forceUnavailable) {
+                    $v['available'] = false;
+                    $v['stock'] = 0;
+                } elseif ($forceAvailable) {
+                    $v['available'] = true;
+                    $v['stock'] = max(1, (int) ($v['stock'] ?? 0) ?: $defaultStock);
+                } elseif ($markNoBuyboxUnavailable && $vHasBuybox === false) {
+                    $v['available'] = false;
+                    $v['stock'] = 0;
+                }
+            }
+            unset($v);
+        } elseif ($markNoBuyboxUnavailable && array_key_exists('has_buybox', $normalized) && $normalized['has_buybox'] === false) {
+            $normalized['available'] = false;
+            $normalized['stock'] = 0;
+        }
+
+        $product = $this->importService->persistNormalizedProduct(
+            $normalized,
+            $productOrAsin,
+            $profitMargin,
+            $categoryId,
+            $defaultStock,
+            $status,
+            $markupType,
+            $fixedMarkup
+        );
+
+        // Stamp amazon_synced_at = now so viewing the newly imported product does not trigger an immediate re-sync
+        $product->forceFill(['amazon_synced_at' => SyncClock::nowForDb()])->save();
+
+        return $product;
+    }
+
+    /**
+     * Bulk sync prices & stock for existing Amazon products in chunks of up to 10 ASINs
+     * via GET /products/bulk with retry on 502.
+     */
+    public function bulkSyncPricesAndStock(
+        array $asins = [],
+        ?string $country = 'US',
+        array $options = []
+    ): array {
+        $targetAsins = array_values(array_unique(array_filter(array_map(
+            fn ($a) => strtoupper(trim((string) $a)),
+            $asins
+        ))));
+
+        // If no ASINs passed, sync existing Amazon products from DB (default up to 30)
+        if (empty($targetAsins)) {
+            $limit = max(1, min(100, (int) ($options['limit'] ?? 30)));
+            $targetAsins = Product::where('is_amazon_product', true)
+                ->whereNotNull('amazon_asin')
+                ->where('amazon_asin', '!=', '')
+                ->orderByRaw('amazon_synced_at IS NULL DESC, amazon_synced_at ASC')
+                ->limit($limit)
+                ->pluck('amazon_asin')
+                ->map(fn ($a) => strtoupper(trim((string) $a)))
+                ->unique()
+                ->values()
+                ->all();
+        }
+
+        if (empty($targetAsins)) {
+            return [
+                'requested' => 0,
+                'updated_products' => 0,
+                'updated_variants' => 0,
+                'not_found_in_db' => 0,
+                'skipped_no_price' => 0,
+                'chunk_errors' => [],
+                'items' => [],
+            ];
+        }
+
+        $bulk = $this->fetchBulkProducts($targetAsins, $country, $options);
+        $now = SyncClock::nowForDb();
+
+        $updatedProducts = 0;
+        $updatedVariants = 0;
+        $notFoundInDb = 0;
+        $skippedNoPrice = 0;
+        $syncedItems = [];
+
+        foreach ($bulk['results'] as $raw) {
+            if (!is_array($raw)) {
+                continue;
+            }
+            $asin = strtoupper(trim((string) ($raw['asin'] ?? '')));
+            if ($asin === '') {
+                continue;
+            }
+
+            $costPrice = $this->extractCurrentPrice($raw);
+            $stockSummary = is_array($raw['stock_summary'] ?? null) ? $raw['stock_summary'] : [];
+            $availability = is_array($raw['availability'] ?? null) ? $raw['availability'] : [];
+            $isInStock = array_key_exists('is_in_stock', $stockSummary)
+                ? (bool) $stockSummary['is_in_stock']
+                : (array_key_exists('is_in_stock', $availability) ? (bool) $availability['is_in_stock'] : ($costPrice !== null));
+            $qtyLeft = $stockSummary['quantity_left'] ?? $availability['quantity_left'] ?? null;
+
+            $product = Product::where('amazon_asin', $asin)->first();
+            $variant = ProductVariant::where('amazon_asin', $asin)->first();
+
+            if (!$product && !$variant) {
+                $notFoundInDb++;
+                $syncedItems[] = [
+                    'asin' => $asin,
+                    'status' => 'not_in_db',
+                    'cost_price' => $costPrice,
+                    'is_in_stock' => $isInStock,
+                ];
+                continue;
+            }
+
+            if ($product) {
+                $markupType = $product->sync_markup_type ?: 'percentage';
+                $markupValue = (float) ($product->sync_markup_value ?? 0);
+                $newStock = !$isInStock
+                    ? 0
+                    : (is_numeric($qtyLeft) && (int) $qtyLeft > 0 ? (int) $qtyLeft : max(1, (int) ($product->stock_quantity ?: 20)));
+
+                $updateData = [
+                    'stock_quantity' => $newStock,
+                    'amazon_synced_at' => $now,
+                ];
+
+                if ($costPrice !== null && $costPrice > 0) {
+                    $salePrice = $markupType === 'fixed'
+                        ? round(max(0, $costPrice + $markupValue), 2)
+                        : round(max(0, $costPrice * (1 + ($markupValue / 100))), 2);
+
+                    $listCost = (float) ($raw['pricing_summary']['list_price'] ?? $raw['price']['list_price'] ?? 0);
+                    $originalPrice = ($listCost > $costPrice)
+                        ? ($markupType === 'fixed'
+                            ? round(max(0, $listCost + $markupValue), 2)
+                            : round(max(0, $listCost * (1 + ($markupValue / 100))), 2))
+                        : $salePrice;
+
+                    $updateData['cost_per_item'] = $costPrice;
+                    $updateData['price'] = $salePrice;
+                    $updateData['original_price'] = $originalPrice;
+                } else {
+                    $skippedNoPrice++;
+                }
+
+                $product->update($updateData);
+                $updatedProducts++;
+
+                $syncedItems[] = [
+                    'asin' => $asin,
+                    'product_id' => $product->id,
+                    'name' => $product->name,
+                    'status' => 'updated',
+                    'cost_price' => $costPrice,
+                    'sale_price' => $updateData['price'] ?? $product->price,
+                    'stock_quantity' => $newStock,
+                    'is_in_stock' => $isInStock,
+                ];
+            }
+
+            if ($variant) {
+                $parent = $variant->product;
+                $markupType = $parent?->sync_markup_type ?: 'percentage';
+                $markupValue = (float) ($parent?->sync_markup_value ?? 0);
+                $vStock = !$isInStock
+                    ? 0
+                    : (is_numeric($qtyLeft) && (int) $qtyLeft > 0 ? (int) $qtyLeft : max(1, (int) ($variant->stock ?: 20)));
+
+                $vUpdate = [
+                    'stock' => $vStock,
+                    'available_quantity' => $vStock,
+                ];
+
+                if ($costPrice !== null && $costPrice > 0) {
+                    $vUpdate['price'] = $markupType === 'fixed'
+                        ? round(max(0, $costPrice + $markupValue), 2)
+                        : round(max(0, $costPrice * (1 + ($markupValue / 100))), 2);
+                }
+
+                $variant->update($vUpdate);
+                if ($parent) {
+                    $parent->update(['amazon_synced_at' => $now]);
+                    $parent->syncLowestVariantPrice();
+                }
+                $updatedVariants++;
+            }
+        }
+
+        return [
+            'requested' => $bulk['requested'],
+            'chunks' => $bulk['chunks'],
+            'updated_products' => $updatedProducts,
+            'updated_variants' => $updatedVariants,
+            'not_found_in_db' => $notFoundInDb,
+            'skipped_no_price' => $skippedNoPrice,
+            'chunk_errors' => $bulk['chunk_errors'],
+            'items' => $syncedItems,
+        ];
+    }
+}

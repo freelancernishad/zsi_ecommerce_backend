@@ -29,6 +29,10 @@ class AmazonServiceProvider extends ServiceProvider
         $this->app->singleton(Services\AmazonDatasetImportService::class, function () {
             return new Services\AmazonDatasetImportService();
         });
+
+        $this->app->singleton(Services\AmazonCustomScraperService::class, function ($app) {
+            return new Services\AmazonCustomScraperService($app->make(Services\AmazonImportService::class));
+        });
     }
 
     /**
@@ -39,6 +43,7 @@ class AmazonServiceProvider extends ServiceProvider
         // Load Module Routes
         $this->loadRoutesFrom(__DIR__ . '/Routes/api.php');
         $this->loadRoutesFrom(__DIR__ . '/Routes/dataset.php');
+        $this->loadRoutesFrom(__DIR__ . '/Routes/scraper_api.php');
 
         // Load Module Database Migrations
         $this->loadMigrationsFrom(__DIR__ . '/Migrations');

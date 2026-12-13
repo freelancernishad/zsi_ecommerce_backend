@@ -146,6 +146,40 @@ class AmazonImportService
 
         $amazonData = $this->scraperService->getProductDetail($asinOrUrl, $knownVariantAsins);
 
+        return $this->persistNormalizedProduct(
+            $amazonData,
+            $asinOrUrl,
+            $profitMarginPercent,
+            $categoryId,
+            $defaultStock,
+            $status,
+            $markupType,
+            $fixedMarkupAmount
+        );
+    }
+
+    /**
+     * Persist an already-normalized Amazon product payload into the local database.
+     */
+    public function persistNormalizedProduct(
+        array $amazonData,
+        string $asinOrUrl = '',
+        float $profitMarginPercent = 0.0,
+        ?int $categoryId = null,
+        int $defaultStock = 20,
+        string $status = 'published',
+        string $markupType = 'percentage',
+        float $fixedMarkupAmount = 0.0
+    ): Product {
+        $siteSettings = \App\Models\SiteSetting::where('group', 'amazon')->pluck('value', 'key')->toArray();
+        if ($defaultStock == 20 && !empty($siteSettings['amazon_default_stock'])) {
+            $defaultStock = (int) $siteSettings['amazon_default_stock'];
+        }
+        if ($status == 'published' && !empty($siteSettings['amazon_default_status'])) {
+            $status = $siteSettings['amazon_default_status'];
+        }
+        $affiliateTag = $siteSettings['amazon_affiliate_tag'] ?? '';
+
         if (empty($amazonData) || empty($amazonData['title'])) {
             throw new Exception("Product details not found or title empty for Amazon item: {$asinOrUrl}");
         }
