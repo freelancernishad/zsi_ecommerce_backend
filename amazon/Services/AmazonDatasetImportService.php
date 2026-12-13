@@ -664,7 +664,9 @@ class AmazonDatasetImportService
         // Physical weight & dimensions
         $dims = $this->extractPhysicalDimensions($rec, $specifications);
 
-        // Variations from Dataset record
+        // Variations from Dataset record (supports full multi-dimensional / nested variants like Link/Catalog import)
+        $dimensionDefs = $this->extractDimensionDefinitions($rec);
+        $currentVariantAttrs = $this->extractCurrentVariantAttributes($rec);
         $variants = [];
         if (!empty($rec['variations']) && is_array($rec['variations'])) {
             foreach ($rec['variations'] as $idx => $v) {
@@ -672,38 +674,21 @@ class AmazonDatasetImportService
                     continue;
                 }
                 $vAsin = strtoupper(trim((string) ($v['asin'] ?? '')));
-                $vTitle = trim((string) ($v['name'] ?? $v['title'] ?? ''));
-                $vAttrs = [];
-                if (!empty($v['color'])) {
-                    $vAttrs['Color'] = trim((string) $v['color']);
+                $isCurrent = ($vAsin !== '' && $vAsin === $asin);
+                $rawName = trim((string) ($v['name'] ?? $v['title'] ?? ''));
+                $vInput = $v;
+                if ($isCurrent && !empty($currentVariantAttrs)) {
+                    $vInput['attributes'] = array_merge($currentVariantAttrs, is_array($v['attributes'] ?? null) ? $v['attributes'] : []);
                 }
-                if (!empty($v['size'])) {
-                    $vAttrs['Size'] = trim((string) $v['size']);
+                $vAttrs = $this->extractVariationAttributes($vInput, $dimensionDefs);
+
+                if (empty($vAttrs) && $rawName !== '') {
+                    $vAttrs['Option'] = $rawName;
                 }
-                if (!empty($v['style'])) {
-                    $vAttrs['Style'] = trim((string) $v['style']);
-                }
-                if (!empty($v['unit_count'])) {
-                    $vAttrs['Unit Count'] = trim((string) $v['unit_count']);
-                }
-                if (!empty($v['flavor'])) {
-                    $vAttrs['Flavor'] = trim((string) $v['flavor']);
-                }
-                if (!empty($v['scent'])) {
-                    $vAttrs['Scent'] = trim((string) $v['scent']);
-                }
-                if (!empty($v['pattern'])) {
-                    $vAttrs['Pattern'] = trim((string) $v['pattern']);
-                }
-                if (empty($vAttrs) && $vTitle !== '') {
-                    $vAttrs['Option'] = $vTitle;
-                }
-                if ($vTitle === '' && !empty($vAttrs)) {
-                    $vTitle = implode(' / ', array_values($vAttrs));
-                }
-                if ($vTitle === '') {
-                    $vTitle = 'Variant ' . ($idx + 1);
-                }
+
+                $vTitle = !empty($vAttrs)
+                    ? implode(' / ', array_values($vAttrs))
+                    : ($rawName !== '' ? $rawName : 'Variant ' . ($idx + 1));
 
                 $vPrice = $this->sanitizeVariationPrice(
                     $this->parseNumericPrice($v['price'] ?? $v['final_price'] ?? null),
@@ -718,7 +703,6 @@ class AmazonDatasetImportService
                     $vImg = $images[0];
                 }
 
-                $isCurrent = ($vAsin !== '' && $vAsin === $asin);
                 $vAvailable = $isCurrent ? $deliverableToZip : false;
                 $vDeliveryStatus = $isCurrent ? $deliveryStatus : 'unchecked';
 
@@ -806,6 +790,7 @@ class AmazonDatasetImportService
             'rating' => $rating,
             'review_count' => $reviewCount,
             'sku' => "AMZ-{$asin}",
+            'variant_options' => $this->buildVariantOptions(['variants' => $variants]),
             'variants' => $variants,
             'raw_record' => $rec,
         ];
@@ -862,6 +847,7 @@ class AmazonDatasetImportService
         }
 
         foreach ($items as &$item) {
+            $parentDimDefs = $this->extractDimensionDefinitions(is_array($item['raw_record'] ?? null) ? $item['raw_record'] : []);
             foreach ($item['variants'] as &$v) {
                 $vAsin = strtoupper(trim((string) ($v['asin'] ?? '')));
                 if (isset($normalizedChildren[$vAsin])) {
@@ -873,6 +859,26 @@ class AmazonDatasetImportService
                     if (!empty($child['images'][0])) {
                         $v['image'] = $child['images'][0];
                     }
+                    // Backfill authoritative nested attributes from child's variant_attributes if needed
+                    $childVariantAttrs = $this->extractCurrentVariantAttributes(
+                        is_array($child['raw_record'] ?? null) ? $child['raw_record'] : []
+                    );
+                    if (!empty($childVariantAttrs) && (
+                        empty($v['attributes']) ||
+                        (!empty($parentDimDefs) && count($v['attributes']) < count($parentDimDefs))
+                    )) {
+                        $mergedAttrs = $this->extractVariationAttributes(
+                            [
+                                'name' => $v['title'] ?? '',
+                                'attributes' => array_merge($childVariantAttrs, is_array($v['attributes'] ?? null) ? $v['attributes'] : []),
+                            ],
+                            $parentDimDefs
+                        );
+                        if (!empty($mergedAttrs)) {
+                            $v['attributes'] = $mergedAttrs;
+                            $v['title'] = implode(' / ', array_values($mergedAttrs));
+                        }
+                    }
                     $v['available'] = $child['deliverable_to_zip'];
                     $v['stock'] = $child['stock'];
                     $v['deliverable_to_zip'] = $child['deliverable_to_zip'];
@@ -883,6 +889,7 @@ class AmazonDatasetImportService
                 }
             }
             unset($v);
+            $item['variant_options'] = $this->buildVariantOptions($item);
         }
         unset($item);
 
@@ -1076,6 +1083,7 @@ class AmazonDatasetImportService
                 }
             }
 
+            $item = $this->ensureNestedVariantStructure($item);
             $variantOptions = $this->buildVariantOptions($item);
 
             $amazonUrl = $item['url'] ?? "https://www.amazon.com/dp/{$asin}";
@@ -1104,7 +1112,10 @@ class AmazonDatasetImportService
             $reviewCount = max(0, (int) ($item['review_count'] ?? 0));
 
             $sanitizer = app(\App\Services\AmazonContentSanitizer::class);
-            $cleanDescription = $sanitizer->sanitizeDescription($item['description'] ?? '');
+            $cleanDescription = $sanitizer->sanitizeDescriptionForProduct(
+                $item['description'] ?? '',
+                (string) ($item['title'] ?? '')
+            );
 
             $productPayload = [
                 'name' => $item['title'],
@@ -1186,9 +1197,12 @@ class AmazonDatasetImportService
             $product->recalculateRatingStats();
 
             if (!empty($item['images']) && is_array($item['images'])) {
-                $product->images()->delete();
-                foreach (array_values($item['images']) as $index => $imgUrl) {
-                    if (!empty($imgUrl)) {
+                $newImgPaths = array_values(array_filter($item['images'], fn($u) => !empty($u)));
+                $existingImgPaths = $product->images()->orderBy('id')->pluck('image_path')->all();
+
+                if ($existingImgPaths !== $newImgPaths) {
+                    $product->images()->delete();
+                    foreach ($newImgPaths as $index => $imgUrl) {
                         ProductImage::create([
                             'product_id' => $product->id,
                             'image_path' => $imgUrl,
@@ -1200,6 +1214,22 @@ class AmazonDatasetImportService
             }
 
             if (!empty($item['variants']) && is_array($item['variants'])) {
+                $existingVariants = $product->variants()->get();
+                $byAsin = [];
+                $bySku = [];
+                $byLabel = [];
+                foreach ($existingVariants as $ev) {
+                    if (!empty($ev->amazon_asin)) {
+                        $byAsin[strtoupper(trim((string) $ev->amazon_asin))][] = $ev;
+                    }
+                    if (!empty($ev->sku)) {
+                        $bySku[(string) $ev->sku] = $ev;
+                    }
+                    if (!empty($ev->combination_label)) {
+                        $byLabel[strtolower(trim((string) $ev->combination_label))] = $ev;
+                    }
+                }
+
                 $titleResolver = app(\App\Services\AmazonVariantTitleResolver::class);
                 $siblingDims = [];
                 if (is_array($variantOptions)) {
@@ -1211,27 +1241,33 @@ class AmazonDatasetImportService
                 }
                 $fallbackProductImage = !empty($item['images'][0]) ? trim((string) $item['images'][0]) : null;
 
-                $product->variants()->delete();
+                $keptIds = [];
                 foreach ($item['variants'] as $v) {
+                    $vStock = (isset($v['available']) && $v['available'] === false)
+                        ? 0
+                        : (isset($v['stock']) && is_numeric($v['stock']) ? max(0, (int) $v['stock']) : $defaultStock);
+
                     $vCost = (float) ($v['price'] ?? 0);
                     if ($vCost <= 0 && !empty($v['lowest_other_seller_price'])) {
                         $vCost = (float) $v['lowest_other_seller_price'];
                     }
-                    if ($vCost <= 0) {
+                    if ($vCost <= 0 && $vStock > 0) {
                         $vCost = $costPrice;
                     }
+
                     $vPrice = ($markupType === 'fixed')
                         ? round(max(0, $vCost + $fixedMarkupAmount), 2)
                         : round(max(0, $vCost * (1 + ($profitMarginPercent / 100))), 2);
-                    if ($vPrice <= 0) {
+
+                    // Match AmazonImportService: never copy parent price onto out-of-stock variants without a source price
+                    if ($vPrice <= 0 && $vStock > 0) {
                         $vPrice = $salePrice;
+                    } elseif ($vCost <= 0 && $vStock <= 0) {
+                        $vPrice = 0.0;
                     }
 
                     $vLabel = $v['title'] ?? 'Default Title';
                     $vSku = $v['sku'] ?? ($product->sku . '-' . ($v['id'] ?? Str::random(4)));
-                    $vStock = (isset($v['available']) && $v['available'] === false)
-                        ? 0
-                        : (isset($v['stock']) && is_numeric($v['stock']) ? max(0, (int) $v['stock']) : $defaultStock);
 
                     $isDefaultPlaceholder = in_array(strtolower(trim($vLabel)), ['default', 'default title', 'default variant', 'one size'], true);
                     $rawColorCandidate = $v['attributes']['Color'] ?? $v['attributes']['Colour'] ?? null;
@@ -1246,34 +1282,111 @@ class AmazonDatasetImportService
                     $vColor = ($rawColorCandidate !== null && $sanitizer->isGenuineColorValue((string) $rawColorCandidate))
                         ? trim((string) $rawColorCandidate)
                         : null;
+                    $vAsin = $v['asin'] ?? $asin;
+                    $vAsinKey = strtoupper(trim((string) $vAsin));
 
                     $vOptionVals = !empty($v['attributes']) && is_array($v['attributes'])
                         ? array_values(array_filter(array_map('strval', $v['attributes'])))
                         : ($isDefaultPlaceholder ? [] : array_map('trim', preg_split('/\s+\/\s+|\s*\|\s*/', (string) $vLabel)));
 
+                    $rawProductTitle = !empty($v['product_title']) ? trim((string) $v['product_title']) : null;
                     $resolvedTitle = $titleResolver->resolve(
-                        !empty($v['product_title']) ? trim((string) $v['product_title']) : null,
+                        $rawProductTitle,
                         (string) ($item['title'] ?? $product->name ?? ''),
                         $vOptionVals,
                         $siblingDims
                     );
+                    $vProductTitle = $resolvedTitle['title'] !== ''
+                        ? Str::limit($resolvedTitle['title'], 500, '')
+                        : null;
+
                     $vImage = !empty($v['image']) ? trim((string) $v['image']) : $fallbackProductImage;
 
-                    ProductVariant::create([
-                        'product_id' => $product->id,
+                    $vSize = $v['attributes']['Size'] ?? $v['attributes']['size'] ?? null;
+                    if (empty($vSize) && !empty($v['attributes']) && is_array($v['attributes'])) {
+                        foreach ($v['attributes'] as $attrK => $attrV) {
+                            $cleanAttrV = trim((string) $attrV);
+                            if ($cleanAttrV !== '' && (
+                                stripos((string) $attrK, 'size') !== false ||
+                                preg_match('/\b(?:fl\s*oz|oz|ounces?|ml|liters?|pound|pounds?|lb|lbs|size\s*\d+|newborn|preemie|small|medium|large|x-?large)\b|\d+\'\s*[x×]\s*\d+\'/i', $cleanAttrV)
+                            )) {
+                                $vSize = $cleanAttrV;
+                                break;
+                            }
+                        }
+                    }
+                    if (empty($vSize) && str_contains((string) $vLabel, ' / ')) {
+                        foreach (explode(' / ', (string) $vLabel) as $seg) {
+                            $seg = trim($seg);
+                            if ($seg !== '' && preg_match('/\b(?:fl\s*oz|oz|ounces?|ml|liters?|pound|pounds?|lb|lbs|size\s*\d+|newborn|preemie|small|medium|large|x-?large)\b|\d+\'\s*[x×]\s*\d+\'/i', $seg)) {
+                                $vSize = $seg;
+                                break;
+                            }
+                        }
+                    }
+
+                    $payload = [
                         'combination_label' => $vLabel,
-                        'title' => $resolvedTitle['title'] !== '' ? Str::limit($resolvedTitle['title'], 500, '') : null,
+                        'title' => $vProductTitle,
                         'price' => $vPrice,
                         'discount_price' => null,
                         'sku' => $vSku,
                         'stock' => $vStock,
                         'available_quantity' => $vStock,
                         'color' => $vColor,
-                        'size' => $v['attributes']['Size'] ?? null,
+                        'size' => $vSize,
                         'image' => $vImage,
-                        'amazon_asin' => $v['asin'] ?? $asin,
+                        'amazon_asin' => $vAsin,
                         'amazon_variant_sku' => $vSku,
-                    ]);
+                    ];
+
+                    $matched = null;
+                    if (!empty($byAsin[$vAsinKey])) {
+                        foreach ($byAsin[$vAsinKey] as $candidate) {
+                            if (!in_array($candidate->id, $keptIds, true)) {
+                                $matched = $candidate;
+                                break;
+                            }
+                        }
+                    }
+                    if (!$matched && isset($bySku[$vSku]) && !in_array($bySku[$vSku]->id, $keptIds, true)) {
+                        $matched = $bySku[$vSku];
+                    }
+                    $labelKey = strtolower(trim((string) $vLabel));
+                    if (!$matched && $labelKey !== '' && isset($byLabel[$labelKey]) && !in_array($byLabel[$labelKey]->id, $keptIds, true)) {
+                        $matched = $byLabel[$labelKey];
+                    }
+
+                    if ($matched) {
+                        if ($rawProductTitle === null && !empty($matched->title) && strcasecmp((string) $matched->title, (string) $product->name) !== 0) {
+                            $existingResolved = $titleResolver->resolve(
+                                (string) $matched->title,
+                                (string) ($item['title'] ?? $product->name ?? ''),
+                                $vOptionVals,
+                                $siblingDims
+                            );
+                            $payload['title'] = Str::limit($existingResolved['title'], 500, '');
+                        }
+                        if (empty($payload['image']) && !empty($matched->image)) {
+                            $payload['image'] = $matched->image;
+                        }
+                        $matched->update($payload);
+                        $keptIds[] = $matched->id;
+                    } else {
+                        $created = ProductVariant::create(array_merge(['product_id' => $product->id], $payload));
+                        $keptIds[] = $created->id;
+                    }
+                }
+
+                // Soft-disable variants omitted from this sync instead of deleting them
+                if (!empty($keptIds)) {
+                    $missingVariants = $product->variants()->whereNotIn('id', $keptIds)->get();
+                    foreach ($missingVariants as $mv) {
+                        $mv->update([
+                            'stock' => 0,
+                            'available_quantity' => 0,
+                        ]);
+                    }
                 }
             }
 
@@ -1284,7 +1397,7 @@ class AmazonDatasetImportService
     }
 
     /**
-     * Build variant_options JSON from normalized variants.
+     * Build variant_options JSON from normalized variants (matches AmazonImportService sorting & structure).
      */
     protected function buildVariantOptions(array $item): ?array
     {
@@ -1312,7 +1425,17 @@ class AmazonDatasetImportService
 
         $formatted = [];
         foreach ($optionsCollector as $optName => $valsMap) {
-            $vals = array_values(array_keys($valsMap));
+            $vals = array_map('strval', array_values(array_keys($valsMap)));
+            // Sort numeric counts (e.g. 32, 96, 164, 198) or "Size N" labels naturally
+            $allNumeric = count($vals) > 1 && collect($vals)->every(fn($v) => is_numeric(trim((string) $v)));
+            if ($allNumeric) {
+                usort($vals, fn($a, $b) => (float) $a <=> (float) $b);
+            } else {
+                $hasNumberedSizes = count($vals) > 1 && collect($vals)->contains(fn($v) => (bool) preg_match('/^size\s+\d+/i', (string) $v));
+                if ($hasNumberedSizes) {
+                    usort($vals, fn($a, $b) => strnatcasecmp((string) $a, (string) $b));
+                }
+            }
             $formatted[] = [
                 'name' => ucfirst($optName),
                 'values' => $vals,
@@ -1320,6 +1443,486 @@ class AmazonDatasetImportService
         }
 
         return $formatted;
+    }
+
+    /**
+     * Ensure prefetched Dataset API items also carry full nested variant attributes & " / " labels
+     * when raw_record contains variations_values (e.g., if previewed before or sent from UI).
+     */
+    protected function ensureNestedVariantStructure(array $item): array
+    {
+        if (empty($item['variants']) || !is_array($item['variants'])) {
+            return $item;
+        }
+
+        $rawRec = is_array($item['raw_record'] ?? null) ? $item['raw_record'] : [];
+        $dimensionDefs = $this->extractDimensionDefinitions($rawRec);
+        if (empty($dimensionDefs)) {
+            return $item;
+        }
+
+        $rawVariationsByAsin = [];
+        if (!empty($rawRec['variations']) && is_array($rawRec['variations'])) {
+            foreach ($rawRec['variations'] as $rv) {
+                if (is_array($rv) && !empty($rv['asin'])) {
+                    $rawVariationsByAsin[strtoupper(trim((string) $rv['asin']))] = $rv;
+                }
+            }
+        }
+
+        foreach ($item['variants'] as &$v) {
+            if (!is_array($v)) {
+                continue;
+            }
+            $vAsin = strtoupper(trim((string) ($v['asin'] ?? '')));
+            $existingAttrs = is_array($v['attributes'] ?? null) ? $v['attributes'] : [];
+            if (count($existingAttrs) >= count($dimensionDefs) && str_contains((string) ($v['title'] ?? ''), ' / ')) {
+                continue;
+            }
+
+            $sourceVar = $rawVariationsByAsin[$vAsin] ?? [
+                'name' => $v['title'] ?? '',
+                'attributes' => $existingAttrs,
+            ];
+            $rebuiltAttrs = $this->extractVariationAttributes($sourceVar, $dimensionDefs);
+            if (!empty($rebuiltAttrs)) {
+                $v['attributes'] = $rebuiltAttrs;
+                $v['title'] = implode(' / ', array_values($rebuiltAttrs));
+            }
+        }
+        unset($v);
+
+        return $item;
+    }
+
+    /**
+     * Extract ordered multi-dimensional option definitions from Bright Data Dataset record
+     * (`variations_values` / `variant_attributes`).
+     *
+     * @return array<int, array{name: string, key: string, values: array<int, string>, values_by_len_desc: array<int, string>}>
+     */
+    protected function extractDimensionDefinitions(array $rec): array
+    {
+        $defs = [];
+        $rawDims = $rec['variations_values'] ?? null;
+        if (!is_array($rawDims) || empty($rawDims)) {
+            return [];
+        }
+
+        if (array_is_list($rawDims)) {
+            foreach ($rawDims as $entry) {
+                if (!is_array($entry)) {
+                    continue;
+                }
+                $dimName = trim((string) ($entry['variant_name'] ?? $entry['name'] ?? $entry['label'] ?? ''));
+                $dimName = rtrim($dimName, ':');
+                $rawVals = $entry['values'] ?? [];
+                if ($dimName === '' || !is_array($rawVals)) {
+                    continue;
+                }
+                $vals = [];
+                foreach ($rawVals as $rv) {
+                    $cleanVal = is_array($rv)
+                        ? trim((string) ($rv['value'] ?? $rv['name'] ?? $rv['label'] ?? ''))
+                        : trim((string) $rv);
+                    if ($cleanVal !== '' && !in_array($cleanVal, $vals, true)) {
+                        $vals[] = $cleanVal;
+                    }
+                }
+                if (empty($vals)) {
+                    continue;
+                }
+                $byLenDesc = $vals;
+                usort($byLenDesc, fn($a, $b) => mb_strlen($b) <=> mb_strlen($a));
+                $defs[] = [
+                    'name' => ucfirst($dimName),
+                    'key' => $this->normalizeDimensionKey($dimName),
+                    'values' => $vals,
+                    'values_by_len_desc' => $byLenDesc,
+                ];
+            }
+        } else {
+            foreach ($rawDims as $dimName => $rawVals) {
+                $cleanName = rtrim(trim((string) $dimName), ':');
+                if ($cleanName === '' || !is_array($rawVals)) {
+                    continue;
+                }
+                $vals = [];
+                foreach ($rawVals as $rv) {
+                    $cleanVal = trim((string) $rv);
+                    if ($cleanVal !== '' && !in_array($cleanVal, $vals, true)) {
+                        $vals[] = $cleanVal;
+                    }
+                }
+                if (empty($vals)) {
+                    continue;
+                }
+                $byLenDesc = $vals;
+                usort($byLenDesc, fn($a, $b) => mb_strlen($b) <=> mb_strlen($a));
+                $defs[] = [
+                    'name' => ucfirst($cleanName),
+                    'key' => $this->normalizeDimensionKey($cleanName),
+                    'values' => $vals,
+                    'values_by_len_desc' => $byLenDesc,
+                ];
+            }
+        }
+
+        return $defs;
+    }
+
+    /**
+     * Extract full ordered multi-dimensional attributes for a single Bright Data variation entry.
+     *
+     * Bright Data typically concatenates all dimension values into `variation.name` (space-separated)
+     * while only exposing `color` / `size` as dedicated fields. Using `variations_values`, we decompose
+     * every dimension cleanly so nested variants match AmazonScraperService (Link/Catalog) output.
+     */
+    protected function extractVariationAttributes(array $v, array $dimensionDefs): array
+    {
+        $explicitFieldMap = [
+            'color' => 'Color',
+            'colour' => 'Color',
+            'size' => 'Size',
+            'style' => 'Style',
+            'unit_count' => 'Unit Count',
+            'flavor' => 'Flavor',
+            'scent' => 'Scent',
+            'pattern' => 'Pattern',
+            'material' => 'Material',
+            'capacity' => 'Capacity',
+            'edition' => 'Edition',
+            'configuration' => 'Configuration',
+            'format' => 'Format',
+            'model' => 'Model',
+            'pack' => 'Pack',
+            'count' => 'Count',
+            'length' => 'Length',
+            'width' => 'Width',
+            'weight' => 'Weight',
+            'finish' => 'Finish',
+            'design' => 'Design',
+        ];
+
+        $explicitAttrs = [];
+        if (!empty($v['attributes']) && is_array($v['attributes'])) {
+            foreach ($v['attributes'] as $ak => $av) {
+                $cleanK = rtrim(trim((string) $ak), ':');
+                $cleanV = is_scalar($av) ? trim((string) $av) : '';
+                if ($cleanK !== '' && $cleanV !== '') {
+                    $explicitAttrs[ucfirst($cleanK)] = $cleanV;
+                }
+            }
+        }
+        foreach ($explicitFieldMap as $fieldKey => $displayLabel) {
+            if (!empty($v[$fieldKey]) && is_scalar($v[$fieldKey])) {
+                $cleanV = trim((string) $v[$fieldKey]);
+                if ($cleanV !== '' && !isset($explicitAttrs[$displayLabel])) {
+                    $explicitAttrs[$displayLabel] = $cleanV;
+                }
+            }
+        }
+
+        $rawName = trim((string) ($v['name'] ?? $v['title'] ?? ''));
+
+        // If Bright Data provided variations_values, map every dimension in canonical order
+        if (!empty($dimensionDefs)) {
+            $matched = [];
+            $unmappedExplicit = [];
+
+            // 1. Bind explicit fields to matching dimensions
+            foreach ($explicitAttrs as $attrName => $attrVal) {
+                $boundDim = $this->findMatchingDimensionForAttribute($attrName, $attrVal, $dimensionDefs, $matched);
+                if ($boundDim !== null) {
+                    $matched[$boundDim['name']] = $boundDim['canonical_value'];
+                } else {
+                    $unmappedExplicit[$attrName] = $attrVal;
+                }
+            }
+
+            // 2. If not all dimensions are bound yet and we have a combined variation name, decompose it
+            if (count($matched) < count($dimensionDefs) && $rawName !== '') {
+                $ordered = $this->matchOrderedDimensionSequence($rawName, $dimensionDefs, $matched);
+                if ($ordered !== null) {
+                    $matched = $ordered;
+                } else {
+                    // Fallback: strip already-matched values, match remaining dimensions longest-first, then residual
+                    $residual = $this->normalizeSpaces($rawName);
+                    foreach ($matched as $mVal) {
+                        $residual = $this->stripValueFromText($residual, $mVal);
+                    }
+
+                    foreach ($dimensionDefs as $dim) {
+                        $dName = $dim['name'];
+                        if (isset($matched[$dName])) {
+                            continue;
+                        }
+                        foreach ($dim['values_by_len_desc'] as $candidate) {
+                            if ($this->textContainsValue($residual, $candidate)) {
+                                $matched[$dName] = $candidate;
+                                $residual = $this->stripValueFromText($residual, $candidate);
+                                break;
+                            }
+                        }
+                    }
+
+                    // If exactly one dimension is still missing and clean residual text remains, assign it
+                    $missingDims = array_values(array_filter(
+                        $dimensionDefs,
+                        fn($d) => !isset($matched[$d['name']])
+                    ));
+                    $cleanResidual = trim($residual, " \t\n\r\0\x0B/|-_,");
+                    if (count($missingDims) === 1 && $cleanResidual !== '') {
+                        $matched[$missingDims[0]['name']] = $cleanResidual;
+                    }
+                }
+            }
+
+            // Emit attributes strictly in canonical variations_values order
+            $orderedAttrs = [];
+            foreach ($dimensionDefs as $dim) {
+                if (isset($matched[$dim['name']]) && $matched[$dim['name']] !== '') {
+                    $orderedAttrs[$dim['name']] = $matched[$dim['name']];
+                }
+            }
+            foreach ($unmappedExplicit as $ek => $ev) {
+                if (!isset($orderedAttrs[$ek])) {
+                    $orderedAttrs[$ek] = $ev;
+                }
+            }
+
+            if (!empty($orderedAttrs)) {
+                return $orderedAttrs;
+            }
+        }
+
+        // Fallback when variations_values is absent
+        if (!empty($explicitAttrs)) {
+            if (count($explicitAttrs) === 1 && $rawName !== '') {
+                $onlyVal = reset($explicitAttrs);
+                $leftover = trim($this->stripValueFromText($this->normalizeSpaces($rawName), $onlyVal), " \t\n\r\0\x0B/|-_,");
+                if ($leftover !== '' && strcasecmp($leftover, $rawName) !== 0 && strcasecmp($leftover, $onlyVal) !== 0) {
+                    return array_merge(['Option' => $leftover], $explicitAttrs);
+                }
+            }
+            return $explicitAttrs;
+        }
+
+        if ($rawName !== '' && str_contains($rawName, ' / ')) {
+            $parts = array_values(array_filter(array_map('trim', explode(' / ', $rawName)), fn($p) => $p !== ''));
+            if (count($parts) > 1) {
+                $splitAttrs = [];
+                foreach ($parts as $pIdx => $part) {
+                    $splitAttrs['Option ' . ($pIdx + 1)] = $part;
+                }
+                return $splitAttrs;
+            }
+        }
+
+        return $rawName !== '' ? ['Option' => $rawName] : [];
+    }
+
+    /**
+     * Backtracking match of a concatenated variation name against ordered dimension definitions.
+     */
+    protected function matchOrderedDimensionSequence(
+        string $rawName,
+        array $dimensionDefs,
+        array $preMatched,
+        int $dimIndex = 0,
+        ?string $remaining = null,
+        array $current = []
+    ): ?array {
+        if ($remaining === null) {
+            $remaining = $this->normalizeSpaces($rawName);
+        }
+
+        if ($dimIndex >= count($dimensionDefs)) {
+            $leftover = trim($remaining, " \t\n\r\0\x0B/|-_,");
+            return $leftover === '' ? $current : null;
+        }
+
+        $dim = $dimensionDefs[$dimIndex];
+        $dimName = $dim['name'];
+        $candidates = isset($preMatched[$dimName])
+            ? [$preMatched[$dimName]]
+            : $dim['values_by_len_desc'];
+
+        foreach ($candidates as $cand) {
+            $after = $this->consumeLeadingValue($remaining, $cand);
+            if ($after !== null) {
+                $next = $current;
+                $next[$dimName] = $cand;
+                $solved = $this->matchOrderedDimensionSequence($rawName, $dimensionDefs, $preMatched, $dimIndex + 1, $after, $next);
+                if ($solved !== null) {
+                    return $solved;
+                }
+            }
+        }
+
+        return null;
+    }
+
+    /**
+     * Consume a candidate value from the start of a normalized string (case-insensitive, word/separator safe).
+     */
+    protected function consumeLeadingValue(string $text, string $candidate): ?string
+    {
+        $cleanText = ltrim($text, " \t/|-_,");
+        $cleanCand = $this->normalizeSpaces($candidate);
+        if ($cleanCand === '' || $cleanText === '') {
+            return null;
+        }
+
+        $pattern = '/^' . preg_quote($cleanCand, '/') . '(?:$|[\s\/,\|\-]+)/iu';
+        if (preg_match($pattern, $cleanText, $m)) {
+            return ltrim(substr($cleanText, strlen($m[0])), " \t/|-_,");
+        }
+
+        return null;
+    }
+
+    /**
+     * Check whether a candidate value appears in text on clean token boundaries.
+     */
+    protected function textContainsValue(string $text, string $candidate): bool
+    {
+        $cleanCand = $this->normalizeSpaces($candidate);
+        if ($cleanCand === '' || $text === '') {
+            return false;
+        }
+
+        $pattern = '/(?:^|[\s\/,\|\-])' . preg_quote($cleanCand, '/') . '(?:$|[\s\/,\|\-])/iu';
+        return (bool) preg_match($pattern, $text);
+    }
+
+    /**
+     * Remove one occurrence of a matched dimension value from text.
+     */
+    protected function stripValueFromText(string $text, string $value): string
+    {
+        $cleanVal = $this->normalizeSpaces($value);
+        if ($cleanVal === '' || $text === '') {
+            return $text;
+        }
+
+        $pattern = '/(?:^|[\s\/,\|\-])' . preg_quote($cleanVal, '/') . '(?:$|[\s\/,\|\-])/iu';
+        $replaced = preg_replace($pattern, ' ', $text, 1);
+        return $this->normalizeSpaces($replaced ?? $text);
+    }
+
+    /**
+     * Find which dimension definition corresponds to an explicit attribute name/value pair.
+     *
+     * @return array{name: string, canonical_value: string}|null
+     */
+    protected function findMatchingDimensionForAttribute(
+        string $attrName,
+        string $attrVal,
+        array $dimensionDefs,
+        array $alreadyMatched
+    ): ?array {
+        $attrKey = $this->normalizeDimensionKey($attrName);
+        $attrValNorm = strtolower($this->normalizeSpaces($attrVal));
+
+        // Pass 1: Match by dimension name AND/OR exact value membership
+        foreach ($dimensionDefs as $dim) {
+            if (isset($alreadyMatched[$dim['name']])) {
+                continue;
+            }
+            $nameMatches = ($dim['key'] === $attrKey)
+                || str_starts_with($dim['key'], $attrKey)
+                || str_starts_with($attrKey, $dim['key']);
+
+            $canonicalVal = null;
+            foreach ($dim['values'] as $dv) {
+                if (strtolower($this->normalizeSpaces($dv)) === $attrValNorm) {
+                    $canonicalVal = $dv;
+                    break;
+                }
+            }
+
+            if ($nameMatches && $canonicalVal !== null) {
+                return ['name' => $dim['name'], 'canonical_value' => $canonicalVal];
+            }
+        }
+
+        // Pass 2: Value membership alone (handles e.g. Bright Data putting flavor in `color` or count in `size`)
+        foreach ($dimensionDefs as $dim) {
+            if (isset($alreadyMatched[$dim['name']])) {
+                continue;
+            }
+            foreach ($dim['values'] as $dv) {
+                if (strtolower($this->normalizeSpaces($dv)) === $attrValNorm) {
+                    return ['name' => $dim['name'], 'canonical_value' => $dv];
+                }
+            }
+        }
+
+        // Pass 3: Dimension name match alone (new value not listed in variations_values)
+        foreach ($dimensionDefs as $dim) {
+            if (isset($alreadyMatched[$dim['name']])) {
+                continue;
+            }
+            if ($dim['key'] === $attrKey || str_starts_with($dim['key'], $attrKey)) {
+                return ['name' => $dim['name'], 'canonical_value' => $attrVal];
+            }
+        }
+
+        return null;
+    }
+
+    protected function normalizeDimensionKey(string $name): string
+    {
+        $clean = strtolower(trim($name));
+        $clean = preg_replace('/\bname\b/', '', $clean);
+        $clean = preg_replace('/[^a-z0-9]+/', '', (string) $clean);
+        if ($clean === 'colour') {
+            return 'color';
+        }
+        return $clean;
+    }
+
+    protected function normalizeSpaces(string $value): string
+    {
+        return trim((string) preg_replace('/\s+/', ' ', $value));
+    }
+
+    /**
+     * Extract authoritative attributes for the currently loaded ASIN from Bright Data's `variant_attributes`.
+     *
+     * Example: [{"name":"Flavor Name","value":"Variety Pack - 3 Flavors"},{"name":"Size","value":"16 Ounce (Pack of 3)"}]
+     */
+    protected function extractCurrentVariantAttributes(array $rec): array
+    {
+        $raw = $rec['variant_attributes'] ?? null;
+        if (!is_array($raw) || empty($raw)) {
+            return [];
+        }
+
+        $attrs = [];
+        if (array_is_list($raw)) {
+            foreach ($raw as $entry) {
+                if (!is_array($entry)) {
+                    continue;
+                }
+                $k = rtrim(trim((string) ($entry['name'] ?? $entry['variant_name'] ?? $entry['type'] ?? '')), ':');
+                $v = is_scalar($entry['value'] ?? null) ? trim((string) $entry['value']) : '';
+                if ($k !== '' && $v !== '') {
+                    $attrs[ucfirst($k)] = $v;
+                }
+            }
+        } else {
+            foreach ($raw as $k => $v) {
+                $cleanK = rtrim(trim((string) $k), ':');
+                $cleanV = is_scalar($v) ? trim((string) $v) : '';
+                if ($cleanK !== '' && $cleanV !== '') {
+                    $attrs[ucfirst($cleanK)] = $cleanV;
+                }
+            }
+        }
+
+        return $attrs;
     }
 
     /**
