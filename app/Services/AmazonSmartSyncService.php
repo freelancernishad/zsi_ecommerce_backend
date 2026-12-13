@@ -1891,16 +1891,61 @@ class AmazonSmartSyncService
 
             $syncStart = microtime(true);
             $importService = app(\Amazon\Services\AmazonImportService::class);
-            $importService->importAmazonProduct(
-                (string) $product->amazon_asin,
-                $pct,
-                $product->category_id ? (int) $product->category_id : null,
-                (int) $config['default_stock'],
-                (string) ($product->status ?: 'published'),
-                $markupType,
-                $fixed,
-                $knownVariantAsins
-            );
+            $providers = $this->resolveDetailViewProviders($config);
+            $providerChain = array_values(array_filter(array_unique([
+                $providers['primary'],
+                $providers['secondary'],
+            ])));
+            $usedProvider = $providers['primary'];
+            $fallbackUsed = false;
+            $lastErr = null;
+            $succeeded = false;
+
+            foreach ($providerChain as $idx => $tryProvider) {
+                try {
+                    if ($tryProvider === 'custom_scraper_api') {
+                        app(\Amazon\Services\AmazonCustomScraperService::class)->fullResyncProduct(
+                            (string) $product->amazon_asin,
+                            $pct,
+                            $product->category_id ? (int) $product->category_id : null,
+                            (int) $config['default_stock'],
+                            (string) ($product->status ?: 'published'),
+                            $markupType,
+                            $fixed,
+                            [
+                                'country' => 'US',
+                                'postal_code' => trim((string) ($config['us_zip_code'] ?? '11372')) ?: '11372',
+                                'mark_no_buybox_unavailable' => true,
+                            ]
+                        );
+                    } else {
+                        $importService->importAmazonProduct(
+                            (string) $product->amazon_asin,
+                            $pct,
+                            $product->category_id ? (int) $product->category_id : null,
+                            (int) $config['default_stock'],
+                            (string) ($product->status ?: 'published'),
+                            $markupType,
+                            $fixed,
+                            $knownVariantAsins
+                        );
+                    }
+                    $usedProvider = $tryProvider;
+                    $fallbackUsed = $idx > 0;
+                    $succeeded = true;
+                    break;
+                } catch (Exception $providerErr) {
+                    $lastErr = $providerErr;
+                    if ($idx === 0 && count($providerChain) > 1) {
+                        Log::warning("Full re-sync primary provider ({$tryProvider}) failed for ASIN {$product->amazon_asin}: {$providerErr->getMessage()}. Falling back to secondary ({$providerChain[1]}).");
+                    }
+                }
+            }
+
+            if (!$succeeded) {
+                throw ($lastErr ?: new Exception("Full re-sync failed for ASIN {$product->amazon_asin}."));
+            }
+
             $syncDurationMs = (int) round((microtime(true) - $syncStart) * 1000);
             $variantChanges = $importService->getLastSyncVariantChanges((int) $product->id);
             $this->recordApiRequests(1);
@@ -2138,7 +2183,9 @@ class AmazonSmartSyncService
         // so Sync Now NEVER hits a gateway timeout and ALWAYS survives page reload mid-sync!
         $isWebRequest = PHP_SAPI !== 'cli';
         $variantCount = $product->variants->count();
-        if ($isWebRequest && $variantCount >= 15 && !app()->runningUnitTests()) {
+        $providers = $this->resolveDetailViewProviders($config);
+        $asyncVariantThreshold = $providers['primary'] === 'custom_scraper_api' ? 60 : 15;
+        if ($isWebRequest && $variantCount >= $asyncVariantThreshold && !app()->runningUnitTests()) {
             $allVariantIds = $product->variants->pluck('id')->map(fn($id) => (int) $id)->values()->all();
             $snapshotDate = $product->amazon_synced_at
                 ? \Carbon\Carbon::parse($product->amazon_synced_at)->toIso8601String()

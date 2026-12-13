@@ -992,6 +992,117 @@ class AmazonCustomScraperService
     }
 
     /**
+     * Full product re-sync via Self-Hosted Amazon Scraper API:
+     * 1. Calls GET /products/full (include_variation_prices=false) to detect updated details,
+     *    images, specs, newly added variants, and removed/missing variants.
+     * 2. Enriches all variant ASINs in batches of 30 via GET /products/price-stock (~1.3s/batch)
+     *    for live prices, stock, max_quantity, Buy Box status, and variant-specific titles.
+     * 3. Persists via AmazonImportService::persistNormalizedProduct() so added/soft-disabled
+     *    variant telemetry, markup preservation, and amazon_synced_at = now are all updated.
+     */
+    public function fullResyncProduct(
+        string $asinOrUrl,
+        float $profitMarginPercent = 0.0,
+        ?int $categoryId = null,
+        int $defaultStock = 20,
+        string $status = 'published',
+        string $markupType = 'percentage',
+        float $fixedMarkupAmount = 0.0,
+        array $options = []
+    ): Product {
+        $country = $options['country'] ?? 'US';
+        $postalCode = trim((string) ($options['postal_code'] ?? '11372')) ?: '11372';
+        $markNoBuyboxUnavailable = array_key_exists('mark_no_buybox_unavailable', $options)
+            ? (bool) $options['mark_no_buybox_unavailable']
+            : true;
+
+        // Step 1: Fast full product details + complete variant list (added/removed detection)
+        $raw = $this->fetchFullProduct($asinOrUrl, $country, [
+            'postal_code' => $postalCode,
+            'include_offers' => true,
+            'include_variation_prices' => false,
+        ]);
+
+        $normalized = $this->normalizeFullProduct($raw, $defaultStock);
+
+        // Step 2: Enrich all variant ASINs in batches of 30 via ultra-fast GET /products/price-stock
+        $variantAsins = [];
+        if (!empty($normalized['variants']) && is_array($normalized['variants'])) {
+            foreach ($normalized['variants'] as $v) {
+                $vAsin = strtoupper(trim((string) ($v['asin'] ?? '')));
+                if ($vAsin !== '') {
+                    $variantAsins[] = $vAsin;
+                }
+            }
+        }
+        $variantAsins = array_values(array_unique($variantAsins));
+
+        if (!empty($variantAsins)) {
+            $psResult = $this->fetchPriceStock($variantAsins, $country, [
+                'postal_code' => $postalCode,
+            ]);
+
+            $psByAsin = [];
+            foreach (($psResult['results'] ?? []) as $psRow) {
+                if (!is_array($psRow)) {
+                    continue;
+                }
+                $rAsin = strtoupper(trim((string) ($psRow['asin'] ?? '')));
+                if ($rAsin !== '') {
+                    $psByAsin[$rAsin] = $psRow;
+                }
+            }
+
+            foreach ($normalized['variants'] as &$v) {
+                $vAsin = strtoupper(trim((string) ($v['asin'] ?? '')));
+                if ($vAsin !== '' && isset($psByAsin[$vAsin])) {
+                    $ps = $psByAsin[$vAsin];
+                    $vPrice = $this->extractCurrentPrice($ps) ?? 0.0;
+                    $vHasBuybox = $this->detectHasBuybox($ps, $vPrice > 0 ? $vPrice : null);
+                    $vIsInStock = array_key_exists('is_in_stock', $ps)
+                        ? (bool) $ps['is_in_stock']
+                        : ($vPrice > 0);
+                    $vQtyLeft = $ps['max_quantity'] ?? null;
+
+                    $v['price'] = $vPrice;
+                    $v['has_buybox'] = $vHasBuybox;
+                    $v['price_fetched'] = true;
+
+                    if (!empty($ps['title']) && is_string($ps['title'])) {
+                        $v['product_title'] = trim($ps['title']);
+                    }
+
+                    $vAvailable = $vIsInStock && $vPrice > 0 && (!$markNoBuyboxUnavailable || $vHasBuybox);
+                    $v['available'] = $vAvailable;
+                    $v['stock'] = $vAvailable
+                        ? (is_numeric($vQtyLeft) && (int) $vQtyLeft > 0 ? (int) $vQtyLeft : $defaultStock)
+                        : 0;
+                } elseif ($markNoBuyboxUnavailable && array_key_exists('has_buybox', $v) && $v['has_buybox'] === false) {
+                    $v['available'] = false;
+                    $v['stock'] = 0;
+                }
+            }
+            unset($v);
+        }
+
+        // Step 3: Persist into DB (updates details, adds new variants, soft-disables removed variants)
+        $product = $this->importService->persistNormalizedProduct(
+            $normalized,
+            $asinOrUrl,
+            $profitMarginPercent,
+            $categoryId,
+            $defaultStock,
+            $status,
+            $markupType,
+            $fixedMarkupAmount
+        );
+
+        $product->forceFill(['amazon_synced_at' => SyncClock::nowForDb()])->save();
+
+        return $product;
+    }
+
+    /**
      * Bulk sync prices & stock for existing Amazon products in chunks of up to 10 ASINs
      * via GET /products/bulk with retry on 502.
      */
