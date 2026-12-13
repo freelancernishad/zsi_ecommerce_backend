@@ -969,9 +969,9 @@ class AmazonDatasetImportService
         $progressUrl = "https://api.brightdata.com/datasets/v3/progress/" . urlencode($snapshotId);
         $snapshotUrl = "https://api.brightdata.com/datasets/v3/snapshot/" . urlencode($snapshotId) . "?format=json";
 
-        $maxAttempts = 60; // 60 * 3s = 180s
+        $maxAttempts = 42; // 42 * 2s = 84s (safely under Cloudflare 100s timeout)
         for ($attempt = 1; $attempt <= $maxAttempts; $attempt++) {
-            sleep(3);
+            sleep(2);
 
             $progRes = Http::withHeaders([
                 'Authorization' => 'Bearer ' . $apiKey,
