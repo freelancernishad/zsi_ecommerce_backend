@@ -78,7 +78,12 @@ class AmazonSmartSyncService
             'jit_on_checkout' => $bool('jit_on_checkout', true),
             'jit_stale_hours' => max(1, (int) $val('jit_stale_hours', 12)),
 
+            // Single Details Page Sync: Primary & Secondary (Fallback) Providers
+            'detail_view_primary_provider' => (string) $val('detail_view_primary_provider', ''),
+            'detail_view_secondary_provider' => (string) $val('detail_view_secondary_provider', ''),
+
             // Phase 3: Provider Credentials
+            'custom_scraper_api_url' => (string) $val('custom_scraper_api_url', config('amazon.custom_scraper_api_url', 'http://amazon-scraper-api.goldenmarkstore.com')),
             'paapi_access_key' => (string) $val('paapi_access_key', ''),
             'paapi_secret_key' => (string) $val('paapi_secret_key', ''),
             'paapi_partner_tag' => (string) $val('paapi_partner_tag', ''),
@@ -330,6 +335,7 @@ class AmazonSmartSyncService
             'usage' => $usage,
             'tiers' => $tiers,
             'provider_readiness' => [
+                'custom_scraper_api' => !empty(trim((string) ($config['custom_scraper_api_url'] ?? config('amazon.custom_scraper_api_url', '')))),
                 'brightdata_lightweight' => $hasBrightData,
                 'brightdata_dataset' => !empty($brightDataSettings['amazon_brightdata_api_key']) && !empty($config['brightdata_dataset_id']),
                 'paapi' => !empty($config['paapi_access_key']) && !empty($config['paapi_secret_key']) && !empty($config['paapi_partner_tag']),
@@ -578,9 +584,10 @@ class AmazonSmartSyncService
 
         $provider = $config['sync_provider'];
 
-        // Batch-capable providers (PA-API 5.0: 10/call, Keepa: 100/call, BrightData Dataset: 25/call)
-        if (in_array($provider, ['paapi', 'keepa', 'brightdata_dataset'], true)) {
+        // Batch-capable providers (Custom Scraper API: 30/call, PA-API 5.0: 10/call, Keepa: 100/call, BrightData Dataset: 25/call)
+        if (in_array($provider, ['custom_scraper_api', 'paapi', 'keepa', 'brightdata_dataset'], true)) {
             $chunkSize = match ($provider) {
+                'custom_scraper_api' => 30,
                 'paapi' => 10,
                 'keepa' => 100,
                 'brightdata_dataset' => 25,
@@ -611,6 +618,7 @@ class AmazonSmartSyncService
                     $batchData = [];
                     foreach (array_chunk($asins, $chunkSize) as $asinSubChunk) {
                         $subRes = match ($provider) {
+                            'custom_scraper_api' => $this->fetchBatchViaCustomScraperApi($asinSubChunk, $config),
                             'paapi' => $this->fetchBatchViaPaApi($asinSubChunk, $config),
                             'keepa' => $this->fetchBatchViaKeepa($asinSubChunk, $config),
                             'brightdata_dataset' => $this->fetchBatchViaBrightDataDataset($asinSubChunk, $config),
@@ -969,6 +977,142 @@ class AmazonSmartSyncService
     }
 
     /**
+     * Resolve Primary and Secondary (Fallback) providers for single product detail-view sync.
+     */
+    protected function resolveDetailViewProviders(array $config): array
+    {
+        $valid = ['custom_scraper_api', 'brightdata_lightweight', 'brightdata_dataset', 'paapi', 'keepa', 'direct_http'];
+        $globalProvider = (string) ($config['sync_provider'] ?? 'brightdata_lightweight');
+        $primary = trim((string) ($config['detail_view_primary_provider'] ?? ''));
+        $secondary = trim((string) ($config['detail_view_secondary_provider'] ?? ''));
+
+        if ($primary === '' || !in_array($primary, $valid, true)) {
+            $primary = in_array($globalProvider, $valid, true) ? $globalProvider : 'brightdata_lightweight';
+        }
+        if ($secondary === '' || !in_array($secondary, $valid, true) || $secondary === $primary) {
+            $secondary = null;
+        }
+
+        return [
+            'primary' => $primary,
+            'secondary' => $secondary,
+        ];
+    }
+
+    /**
+     * Fetch live price & stock for a single ASIN on detail-view using Primary provider
+     * with automatic fallback to Secondary provider when Primary fails or returns empty.
+     */
+    protected function fetchSingleAsinPriceStockWithFallback(string $asin, ?string $existingUrl, array $config): array
+    {
+        $providers = $this->resolveDetailViewProviders($config);
+        $primary = $providers['primary'];
+        $secondary = $providers['secondary'];
+
+        $totalApiCalls = 0;
+        $primaryError = null;
+
+        try {
+            $primaryRes = $this->fetchSingleAsinPriceStock($asin, $existingUrl, array_merge($config, [
+                'sync_provider' => $primary,
+            ]));
+            $totalApiCalls += (int) ($primaryRes['api_calls'] ?? 0);
+            if (!empty($primaryRes['data'])) {
+                return [
+                    'data' => $primaryRes['data'],
+                    'api_calls' => $totalApiCalls,
+                    'provider' => $primary,
+                    'fallback_used' => false,
+                    'primary_provider' => $primary,
+                ];
+            }
+            $primaryError = "Primary provider '{$primary}' returned no data for ASIN {$asin}.";
+        } catch (Exception $e) {
+            $primaryError = $e->getMessage();
+        }
+
+        if ($secondary !== null) {
+            Log::warning("Amazon detail-view sync primary provider ({$primary}) failed for {$asin}: {$primaryError}. Falling back to secondary ({$secondary}).");
+            try {
+                $secondaryRes = $this->fetchSingleAsinPriceStock($asin, $existingUrl, array_merge($config, [
+                    'sync_provider' => $secondary,
+                ]));
+                $totalApiCalls += (int) ($secondaryRes['api_calls'] ?? 0);
+                if (!empty($secondaryRes['data'])) {
+                    return [
+                        'data' => $secondaryRes['data'],
+                        'api_calls' => $totalApiCalls,
+                        'provider' => $secondary,
+                        'fallback_used' => true,
+                        'primary_provider' => $primary,
+                        'primary_error' => $primaryError,
+                    ];
+                }
+            } catch (Exception $e2) {
+                Log::warning("Amazon detail-view sync secondary provider ({$secondary}) also failed for {$asin}: " . $e2->getMessage());
+                throw new Exception("Primary ({$primary}) failed: {$primaryError}; Secondary ({$secondary}) failed: " . $e2->getMessage());
+            }
+        }
+
+        throw new Exception($primaryError ?: "Unable to fetch price/stock for ASIN {$asin} via {$primary}.");
+    }
+
+    /**
+     * Fetch batch of up to 30 ASINs via Self-Hosted Amazon Scraper API (GET /products/price-stock).
+     * Ultra-fast (~1.3s) lightweight endpoint returning price, stock, max_quantity, and has_buybox.
+     */
+    protected function fetchBatchViaCustomScraperApi(array $asins, array $config): array
+    {
+        $customScraper = app(\Amazon\Services\AmazonCustomScraperService::class);
+        $postalCode = trim((string) ($config['us_zip_code'] ?? '11372')) ?: '11372';
+        $defaultStock = max(1, (int) ($config['default_stock'] ?? 20));
+
+        $bulk = $customScraper->fetchPriceStock($asins, 'US', [
+            'postal_code' => $postalCode,
+        ]);
+
+        $map = [];
+        foreach (($bulk['results'] ?? []) as $raw) {
+            if (!is_array($raw)) {
+                continue;
+            }
+            $asin = strtoupper(trim((string) ($raw['asin'] ?? '')));
+            if ($asin === '') {
+                continue;
+            }
+
+            $price = $customScraper->extractCurrentPrice($raw) ?? 0.0;
+            $hasBuybox = $customScraper->detectHasBuybox($raw, $price > 0 ? $price : null);
+            $isInStock = array_key_exists('is_in_stock', $raw)
+                ? (bool) $raw['is_in_stock']
+                : ($price > 0);
+            $qtyLeft = $raw['max_quantity']
+                ?? $raw['stock_summary']['quantity_left']
+                ?? $raw['availability']['quantity_left']
+                ?? null;
+
+            // Treat "See All Buying Options" (no direct Buy Box) as unavailable when syncing stock
+            $available = $isInStock && $hasBuybox && $price > 0;
+            $stock = $available
+                ? (is_numeric($qtyLeft) && (int) $qtyLeft > 0 ? (int) $qtyLeft : $defaultStock)
+                : 0;
+
+            $map[$asin] = [
+                'asin' => $asin,
+                'price' => $price,
+                'list_price' => is_numeric($raw['price']['list_price'] ?? null) ? (float) $raw['price']['list_price'] : 0.0,
+                'available' => $available,
+                'stock' => $stock,
+                'has_buybox' => $hasBuybox,
+                'title' => !empty($raw['title']) ? trim((string) $raw['title']) : null,
+                'provider' => 'custom_scraper_api',
+            ];
+        }
+
+        return $map;
+    }
+
+    /**
      * Fetch live price & stock for a single ASIN using the configured sync provider.
      */
     protected function fetchSingleAsinPriceStock(string $asin, ?string $existingUrl, array $config): array
@@ -979,9 +1123,10 @@ class AmazonSmartSyncService
         $apiCalls = 0;
         $data = null;
 
-        if (in_array($provider, ['paapi', 'keepa', 'brightdata_dataset'], true)) {
+        if (in_array($provider, ['custom_scraper_api', 'paapi', 'keepa', 'brightdata_dataset'], true)) {
             $apiCalls = 1;
             $batch = match ($provider) {
+                'custom_scraper_api' => $this->fetchBatchViaCustomScraperApi([$asin], $config),
                 'paapi' => $this->fetchBatchViaPaApi([$asin], $config),
                 'keepa' => $this->fetchBatchViaKeepa([$asin], $config),
                 'brightdata_dataset' => $this->fetchBatchViaBrightDataDataset([$asin], $config),
@@ -1199,13 +1344,15 @@ class AmazonSmartSyncService
         $primaryVariant = $this->resolvePrimaryVariant($product);
         $parentAsin = strtoupper(trim((string) $product->amazon_asin));
         $primaryAsin = strtoupper(trim((string) ($primaryVariant?->amazon_asin ?: $parentAsin)));
-        $provider = (string) ($config['sync_provider'] ?? 'brightdata_lightweight');
+        $providers = $this->resolveDetailViewProviders($config);
+        $provider = $providers['primary'];
 
         try {
-            $fetchRes = $this->fetchSingleAsinPriceStock($primaryAsin, $product->amazon_url, $config);
+            $fetchRes = $this->fetchSingleAsinPriceStockWithFallback($primaryAsin, $product->amazon_url, $config);
             if (($fetchRes['api_calls'] ?? 0) > 0) {
                 $this->recordApiRequests((int) $fetchRes['api_calls']);
             }
+            $provider = (string) ($fetchRes['provider'] ?? $provider);
             $data = $fetchRes['data'] ?? null;
             if (!$data) {
                 throw new Exception("Unable to fetch primary price/stock for ASIN {$primaryAsin} via {$provider}.");
@@ -1335,7 +1482,9 @@ class AmazonSmartSyncService
             ];
         }
 
-        $provider = (string) ($config['sync_provider'] ?? 'brightdata_lightweight');
+        $providers = $this->resolveDetailViewProviders($config);
+        $provider = $providers['primary'];
+        $secondaryProvider = $providers['secondary'];
 
         try {
             $product->refresh();
@@ -1371,8 +1520,9 @@ class AmazonSmartSyncService
             $asinDataMap = [];
             $apiCalls = 0;
 
-            if (in_array($provider, ['paapi', 'keepa', 'brightdata_dataset'], true)) {
+            if (in_array($provider, ['custom_scraper_api', 'paapi', 'keepa', 'brightdata_dataset'], true)) {
                 $maxBatch = match ($provider) {
+                    'custom_scraper_api' => 30,
                     'paapi' => 10,
                     'keepa' => 100,
                     'brightdata_dataset' => 25,
@@ -1380,14 +1530,38 @@ class AmazonSmartSyncService
                 };
                 foreach (array_chunk($remainingAsins, $maxBatch) as $chunk) {
                     $apiCalls++;
-                    $batch = match ($provider) {
-                        'paapi' => $this->fetchBatchViaPaApi($chunk, $config),
-                        'keepa' => $this->fetchBatchViaKeepa($chunk, $config),
-                        'brightdata_dataset' => $this->fetchBatchViaBrightDataDataset($chunk, $config),
-                    };
+                    try {
+                        $batch = match ($provider) {
+                            'custom_scraper_api' => $this->fetchBatchViaCustomScraperApi($chunk, $config),
+                            'paapi' => $this->fetchBatchViaPaApi($chunk, $config),
+                            'keepa' => $this->fetchBatchViaKeepa($chunk, $config),
+                            'brightdata_dataset' => $this->fetchBatchViaBrightDataDataset($chunk, $config),
+                        };
+                    } catch (Exception $e) {
+                        $batch = [];
+                        Log::warning("Detail-view remaining batch via primary ({$provider}) failed: " . $e->getMessage());
+                    }
                     if (is_array($batch)) {
                         foreach ($batch as $bAsin => $bInfo) {
                             $asinDataMap[strtoupper((string) $bAsin)] = $bInfo;
+                        }
+                    }
+                }
+
+                // Fallback missing ASINs to secondary provider if configured
+                if ($secondaryProvider !== null) {
+                    $missingAsins = array_values(array_diff($remainingAsins, array_keys($asinDataMap)));
+                    foreach ($missingAsins as $mAsin) {
+                        try {
+                            $fbRes = $this->fetchSingleAsinPriceStock($mAsin, null, array_merge($config, [
+                                'sync_provider' => $secondaryProvider,
+                            ]));
+                            $apiCalls += (int) ($fbRes['api_calls'] ?? 0);
+                            if (!empty($fbRes['data'])) {
+                                $asinDataMap[$mAsin] = $fbRes['data'];
+                            }
+                        } catch (Exception $e) {
+                            Log::warning("Detail-view remaining fallback ({$secondaryProvider}) failed for {$mAsin}: " . $e->getMessage());
                         }
                     }
                 }
@@ -1601,13 +1775,15 @@ class AmazonSmartSyncService
             ];
         }
 
-        $provider = (string) ($config['sync_provider'] ?? 'brightdata_lightweight');
+        $providers = $this->resolveDetailViewProviders($config);
+        $provider = $providers['primary'];
 
         try {
-            $fetchRes = $this->fetchSingleAsinPriceStock($targetAsin, $product->amazon_url, $config);
+            $fetchRes = $this->fetchSingleAsinPriceStockWithFallback($targetAsin, $product->amazon_url, $config);
             if (($fetchRes['api_calls'] ?? 0) > 0) {
                 $this->recordApiRequests((int) $fetchRes['api_calls']);
             }
+            $provider = (string) ($fetchRes['provider'] ?? $provider);
             $data = $fetchRes['data'] ?? null;
             if (!$data) {
                 throw new Exception("Unable to fetch variant price/stock for ASIN {$targetAsin} via {$provider}.");
@@ -2659,6 +2835,7 @@ class AmazonSmartSyncService
         $start = microtime(true);
 
         $data = match ($provider) {
+            'custom_scraper_api' => ($this->fetchBatchViaCustomScraperApi([$asin], $config))[$asin] ?? null,
             'paapi' => ($this->fetchBatchViaPaApi([$asin], $config))[$asin] ?? null,
             'keepa' => ($this->fetchBatchViaKeepa([$asin], $config))[$asin] ?? null,
             'brightdata_dataset' => ($this->fetchBatchViaBrightDataDataset([$asin], $config))[$asin] ?? null,

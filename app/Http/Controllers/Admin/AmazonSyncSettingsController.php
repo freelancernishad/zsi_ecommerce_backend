@@ -42,7 +42,10 @@ class AmazonSyncSettingsController extends Controller
     {
         $validated = $request->validate([
             'enabled' => 'nullable|in:0,1,true,false',
-            'sync_provider' => 'nullable|string|in:brightdata_lightweight,paapi,keepa,brightdata_dataset,direct_http',
+            'sync_provider' => 'nullable|string|in:custom_scraper_api,brightdata_lightweight,paapi,keepa,brightdata_dataset,direct_http',
+            'detail_view_primary_provider' => 'nullable|string|in:,custom_scraper_api,brightdata_lightweight,paapi,keepa,brightdata_dataset,direct_http',
+            'detail_view_secondary_provider' => 'nullable|string|in:,custom_scraper_api,brightdata_lightweight,paapi,keepa,brightdata_dataset,direct_http',
+            'custom_scraper_api_url' => 'nullable|string|max:255',
             'sync_frequency_hours' => 'nullable|integer|min:1|max:720',
             'batch_limit' => 'nullable|integer|min:1|max:500',
             'rate_limit_delay_ms' => 'nullable|integer|min:0|max:10000',

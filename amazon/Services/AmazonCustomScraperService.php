@@ -22,6 +22,7 @@ class AmazonCustomScraperService
     ];
 
     public const BULK_CHUNK_SIZE = 10;
+    public const PRICE_STOCK_CHUNK_SIZE = 30;
     public const MAX_VARIATIONS_LIMIT = 30;
 
     protected AmazonImportService $importService;
@@ -33,6 +34,16 @@ class AmazonCustomScraperService
 
     public function getBaseUrl(): string
     {
+        try {
+            $saved = \App\Models\SiteSetting::where('group', 'amazon_sync')
+                ->where('key', 'custom_scraper_api_url')
+                ->value('value');
+            if (is_string($saved) && trim($saved) !== '') {
+                return rtrim(trim($saved), '/');
+            }
+        } catch (Throwable $e) {
+            // Fall back to config when DB is unavailable (e.g. unit tests)
+        }
         return rtrim((string) config('amazon.custom_scraper_api_url', 'http://amazon-scraper-api.goldenmarkstore.com'), '/');
     }
 
@@ -221,6 +232,74 @@ class AmazonCustomScraperService
         }
 
         return $raw;
+    }
+
+    /**
+     * Ultra-fast lightweight price, stock & Buy Box lookup via GET /products/price-stock
+     * (supports up to 30 comma-separated ASINs/URLs per call, ~1-2s latency).
+     */
+    public function fetchPriceStock(
+        array $products,
+        ?string $country = 'US',
+        array $options = []
+    ): array {
+        $cleaned = array_values(array_unique(array_filter(array_map(
+            fn ($item) => trim((string) $item),
+            $products
+        ))));
+
+        if (empty($cleaned)) {
+            throw new Exception('At least one Amazon ASIN or URL is required.', 400);
+        }
+
+        $countryCode = $this->sanitizeCountry($country);
+        $postalCode = isset($options['postal_code']) ? trim((string) $options['postal_code']) : '';
+        $language = isset($options['language']) ? trim((string) $options['language']) : '';
+        $chunks = array_chunk($cleaned, self::PRICE_STOCK_CHUNK_SIZE);
+
+        $allResults = [];
+        $chunkErrors = [];
+
+        foreach ($chunks as $chunkIndex => $chunk) {
+            if ($chunkIndex > 0) {
+                usleep(500000); // 0.5s polite delay between 30-ASIN chunks
+            }
+
+            $query = [
+                'products' => implode(',', $chunk),
+                'country' => $countryCode,
+            ];
+            if ($postalCode !== '') {
+                $query['postal_code'] = $postalCode;
+            }
+            if ($language !== '') {
+                $query['language'] = $language;
+            }
+
+            try {
+                $response = $this->requestGet('/products/price-stock', $query, 25, 2);
+                $items = $this->extractBulkItems($response);
+                foreach ($items as $item) {
+                    $allResults[] = $item;
+                }
+            } catch (Throwable $e) {
+                Log::warning("AmazonCustomScraperService price-stock chunk #{$chunkIndex} failed: {$e->getMessage()}", [
+                    'chunk' => $chunk,
+                ]);
+                $chunkErrors[] = [
+                    'chunk_index' => $chunkIndex,
+                    'products' => $chunk,
+                    'error' => $e->getMessage(),
+                ];
+            }
+        }
+
+        return [
+            'requested' => count($cleaned),
+            'chunks' => count($chunks),
+            'results' => $allResults,
+            'chunk_errors' => $chunkErrors,
+        ];
     }
 
     /**
@@ -456,6 +535,7 @@ class AmazonCustomScraperService
         $availText = strtolower(trim((string) (
             $raw['availability']['text']
             ?? $raw['stock_summary']['status_text']
+            ?? $raw['stock_status']
             ?? ''
         )));
         if (
@@ -466,6 +546,11 @@ class AmazonCustomScraperService
             )
         ) {
             return false;
+        }
+
+        // /products/price-stock returns top-level boolean has_buybox
+        if (array_key_exists('has_buybox', $raw) && is_bool($raw['has_buybox'])) {
+            return $raw['has_buybox'];
         }
 
         $pricingSummary = is_array($raw['pricing_summary'] ?? null) ? $raw['pricing_summary'] : [];
@@ -499,6 +584,7 @@ class AmazonCustomScraperService
         $candidates = [
             $raw['pricing_summary']['current_price'] ?? null,
             $raw['price']['amount'] ?? null,
+            $raw['lowest_new_price'] ?? null,
             $raw['pricing_summary']['lowest_new_price'] ?? null,
             $raw['pricing_summary']['lowest_offer_price'] ?? null,
         ];
