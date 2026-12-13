@@ -28,6 +28,4 @@ temp_interactive_push.bat
 api.js
 
 config.bat
-.env
-.env.*
 !.env.example

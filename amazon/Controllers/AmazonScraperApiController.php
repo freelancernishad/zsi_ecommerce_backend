@@ -114,10 +114,13 @@ class AmazonScraperApiController extends Controller
 
         foreach ($items as $idx => $item) {
             if ($idx > 0) {
-                sleep(2);
+                usleep(500000);
             }
             try {
-                $raw = $this->scraperApi->fetchFullProduct($item, $country, $options);
+                // Use fast GET /products/details when include_variation_prices=false (variants enrich via /products/price-stock)
+                $raw = !empty($options['include_variation_prices'])
+                    ? $this->scraperApi->fetchFullProduct($item, $country, $options)
+                    : $this->scraperApi->fetchProductDetails($item, $country, $options);
                 $previews[] = $this->scraperApi->normalizeFullProduct($raw);
             } catch (Throwable $e) {
                 $errors[] = [
@@ -152,6 +155,7 @@ class AmazonScraperApiController extends Controller
             'postal_code' => 'nullable|string|max:20',
             'language' => 'nullable|string|max:16',
             'default_stock' => 'nullable|integer|min:1',
+            'fresh' => 'nullable|boolean',
         ]);
 
         @set_time_limit(90);
@@ -164,6 +168,7 @@ class AmazonScraperApiController extends Controller
                     'postal_code' => $request->input('postal_code'),
                     'language' => $request->input('language'),
                     'default_stock' => (int) $request->input('default_stock', 20),
+                    'fresh' => $request->boolean('fresh', false),
                 ]
             );
 
