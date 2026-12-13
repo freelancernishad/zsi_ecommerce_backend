@@ -48,7 +48,7 @@ class AmazonDatasetImportController extends Controller
         }
 
         $zipcode = (string) ($request->input('zipcode') ?: AmazonDatasetImportService::DEFAULT_ZIPCODE);
-        $enrichVariants = true;
+        $enrichVariants = $request->has('enrich_variants') ? $request->boolean('enrich_variants') : false;
         $datasetId = $request->input('dataset_id');
 
         try {
@@ -113,7 +113,7 @@ class AmazonDatasetImportController extends Controller
         }
 
         $zipcode = (string) ($request->input('zipcode') ?: AmazonDatasetImportService::DEFAULT_ZIPCODE);
-        $enrichVariants = true;
+        $enrichVariants = $request->has('enrich_variants') ? $request->boolean('enrich_variants') : false;
         $datasetId = $request->input('dataset_id');
 
         try {
@@ -122,6 +122,43 @@ class AmazonDatasetImportController extends Controller
                 'success' => true,
                 'message' => "Checked {$result['summary']['total']} Amazon product(s) for ZIP {$result['zipcode']} via Bright Data Dataset API.",
                 'data' => $result,
+            ]);
+        } catch (Exception $e) {
+            $code = $e->getCode();
+            $status = ($code >= 400 && $code < 600) ? $code : 422;
+            return response()->json([
+                'success' => false,
+                'message' => $e->getMessage(),
+            ], $status);
+        }
+    }
+
+    /**
+     * Enrich a single child variant ASIN for ZIP deliverability & live pricing (progressive UI loading).
+     */
+    public function enrichVariant(Request $request)
+    {
+        @set_time_limit(180);
+
+        $request->validate([
+            'asin' => 'required|string|max:255',
+            'zipcode' => 'nullable|string|max:16',
+            'dataset_id' => 'nullable|string|max:120',
+            'existing_attributes' => 'nullable|array',
+        ]);
+
+        $asin = (string) $request->input('asin');
+        $zipcode = (string) ($request->input('zipcode') ?: AmazonDatasetImportService::DEFAULT_ZIPCODE);
+        $datasetId = $request->input('dataset_id');
+        $existingAttributes = is_array($request->input('existing_attributes'))
+            ? $request->input('existing_attributes')
+            : [];
+
+        try {
+            $data = $this->datasetService->enrichSingleVariant($asin, $zipcode, $datasetId, $existingAttributes);
+            return response()->json([
+                'success' => true,
+                'data' => $data,
             ]);
         } catch (Exception $e) {
             $code = $e->getCode();

@@ -139,6 +139,69 @@ class AmazonDatasetImportService
     }
 
     /**
+     * Enrich a single child variant ASIN via Bright Data Dataset API for a target ZIP code.
+     * Designed for fast progressive per-variant UI loading (one-by-one) without Cloudflare timeouts.
+     */
+    public function enrichSingleVariant(
+        string $asinInput,
+        string $zipcode = self::DEFAULT_ZIPCODE,
+        ?string $datasetId = null,
+        array $existingAttributes = []
+    ): array {
+        @set_time_limit(180);
+        $creds = $this->resolveCredentials($datasetId);
+        if ($creds['api_key'] === '') {
+            throw new Exception('Bright Data API Key is not configured in Amazon Scraper Settings.', 422);
+        }
+
+        $asin = $this->extractAsin($asinInput);
+        if ($asin === '') {
+            throw new Exception("Invalid Amazon variant ASIN: {$asinInput}", 422);
+        }
+
+        $zip = $this->sanitizeZipcode($zipcode);
+        $recordsByAsin = $this->fetchRecordsFromDataset([$asin], $zip, $creds['dataset_id'], $creds['api_key']);
+        $rec = $recordsByAsin[$asin] ?? [
+            'asin' => $asin,
+            'url' => "https://www.amazon.com/dp/{$asin}",
+            'error' => 'Bright Data Dataset API did not return a record for this variant ASIN.',
+        ];
+
+        $child = $this->normalizeRecord($rec, $asin, $zip, $creds['default_stock']);
+
+        // Preserve existing nested attributes, backfilling from child's authoritative variant_attributes if needed
+        $mergedAttributes = $existingAttributes;
+        $childVariantAttrs = $this->extractCurrentVariantAttributes($rec);
+        if (!empty($childVariantAttrs)) {
+            if (empty($mergedAttributes)) {
+                $mergedAttributes = $childVariantAttrs;
+            } else {
+                foreach ($childVariantAttrs as $ck => $cv) {
+                    if (!isset($mergedAttributes[$ck]) && $cv !== '') {
+                        $mergedAttributes[$ck] = $cv;
+                    }
+                }
+            }
+        }
+
+        return [
+            'asin' => $asin,
+            'price' => $child['price'],
+            'product_title' => !empty($child['title']) ? trim((string) $child['title']) : null,
+            'image' => $child['images'][0] ?? null,
+            'available' => $child['deliverable_to_zip'],
+            'stock' => $child['stock'],
+            'deliverable_to_zip' => $child['deliverable_to_zip'],
+            'delivery_status' => $child['delivery_status'],
+            'lowest_other_seller_price' => $child['lowest_other_seller_price'] ?? null,
+            'local_grocery_price' => $child['local_grocery_price'] ?? null,
+            'delivery_reason' => $child['delivery_reason'] ?? '',
+            'attributes' => !empty($mergedAttributes) ? $mergedAttributes : null,
+            'title' => !empty($mergedAttributes) ? implode(' / ', array_values($mergedAttributes)) : null,
+        ];
+    }
+
+    /**
      * Start an asynchronous Bright Data Dataset API preview job (returns immediately in ~1-2s,
      * preventing Cloudflare 524 origin timeouts on products with many variants).
      */
