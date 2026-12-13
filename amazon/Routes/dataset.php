@@ -7,5 +7,7 @@ use Illuminate\Support\Facades\Route;
 Route::prefix('api/admin/amazon/dataset')->middleware(AuthenticateAdmin::class)->group(function () {
     Route::get('/config', [AmazonDatasetImportController::class, 'config']);
     Route::post('/preview', [AmazonDatasetImportController::class, 'preview']);
+    Route::post('/preview/start', [AmazonDatasetImportController::class, 'startPreview']);
+    Route::get('/preview/status/{jobId}', [AmazonDatasetImportController::class, 'previewStatus']);
     Route::post('/import', [AmazonDatasetImportController::class, 'import']);
 });

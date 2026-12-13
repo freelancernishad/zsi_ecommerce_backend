@@ -28,6 +28,69 @@ class AmazonDatasetImportController extends Controller
     }
 
     /**
+     * Start an async Bright Data Dataset API preview job (returns immediately to avoid Cloudflare 524 timeouts).
+     */
+    public function startPreview(Request $request)
+    {
+        $request->validate([
+            'asins_or_urls' => 'required',
+            'zipcode' => 'nullable|string|max:16',
+            'enrich_variants' => 'nullable|boolean',
+            'dataset_id' => 'nullable|string|max:120',
+        ]);
+
+        $items = $this->normalizeInputs($request->input('asins_or_urls'));
+        if (empty($items)) {
+            return response()->json([
+                'success' => false,
+                'message' => 'Please provide at least one Amazon ASIN or product URL.',
+            ], 422);
+        }
+
+        $zipcode = (string) ($request->input('zipcode') ?: AmazonDatasetImportService::DEFAULT_ZIPCODE);
+        $enrichVariants = true;
+        $datasetId = $request->input('dataset_id');
+
+        try {
+            $job = $this->datasetService->startPreviewJob($items, $zipcode, $enrichVariants, $datasetId);
+            return response()->json([
+                'success' => true,
+                'message' => $job['message'],
+                'data' => $job,
+            ]);
+        } catch (Exception $e) {
+            $code = $e->getCode();
+            $status = ($code >= 400 && $code < 600) ? $code : 422;
+            return response()->json([
+                'success' => false,
+                'message' => $e->getMessage(),
+            ], $status);
+        }
+    }
+
+    /**
+     * Poll status of an async Bright Data Dataset API preview job.
+     */
+    public function previewStatus(string $jobId)
+    {
+        try {
+            $status = $this->datasetService->pollPreviewJob($jobId);
+            return response()->json([
+                'success' => true,
+                'message' => $status['message'] ?? '',
+                'data' => $status,
+            ])->header('Cache-Control', 'no-cache, no-store, max-age=0, must-revalidate');
+        } catch (Exception $e) {
+            $code = $e->getCode();
+            $httpStatus = ($code >= 400 && $code < 600) ? $code : 422;
+            return response()->json([
+                'success' => false,
+                'message' => $e->getMessage(),
+            ], $httpStatus);
+        }
+    }
+
+    /**
      * Fetch & preview Amazon products via Bright Data Dataset API for a target US ZIP code.
      */
     public function preview(Request $request)

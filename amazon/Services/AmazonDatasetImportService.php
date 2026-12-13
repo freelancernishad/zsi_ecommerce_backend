@@ -14,6 +14,7 @@ use Illuminate\Database\QueryException;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Log;
+use Illuminate\Support\Facades\Storage;
 use Illuminate\Support\Str;
 use Throwable;
 
@@ -135,6 +136,578 @@ class AmazonDatasetImportService
         }
 
         return '';
+    }
+
+    /**
+     * Start an asynchronous Bright Data Dataset API preview job (returns immediately in ~1-2s,
+     * preventing Cloudflare 524 origin timeouts on products with many variants).
+     */
+    public function startPreviewJob(
+        array $asinsOrUrls,
+        string $zipcode = self::DEFAULT_ZIPCODE,
+        bool $enrichVariants = true,
+        ?string $datasetId = null
+    ): array {
+        $creds = $this->resolveCredentials($datasetId);
+        if ($creds['api_key'] === '') {
+            throw new Exception('Bright Data API Key is not configured in Amazon Scraper Settings.', 422);
+        }
+
+        $zip = $this->sanitizeZipcode($zipcode);
+        [$asinInputs, $invalidInputs] = $this->parseAsinInputs($asinsOrUrls);
+
+        if (empty($asinInputs)) {
+            $detail = !empty($invalidInputs) ? ' Invalid entries: ' . implode(', ', array_slice($invalidInputs, 0, 5)) : '';
+            throw new Exception("No valid Amazon ASINs or URLs found.{$detail}", 422);
+        }
+
+        $targetAsins = array_slice(array_keys($asinInputs), 0, 25);
+        $parentSnapshotId = $this->triggerDatasetSnapshot($targetAsins, $zip, $creds['dataset_id'], $creds['api_key']);
+
+        $jobId = 'ds_' . Str::lower(Str::random(16)) . '_' . time();
+        $jobState = [
+            'job_id' => $jobId,
+            'status' => 'processing',
+            'stage' => 'fetching_parents',
+            'zipcode' => $zip,
+            'dataset_id' => $creds['dataset_id'],
+            'default_stock' => $creds['default_stock'],
+            'enrich_variants' => $enrichVariants,
+            'target_asins' => $targetAsins,
+            'invalid_inputs' => $invalidInputs,
+            'parent_snapshot_id' => $parentSnapshotId,
+            'items' => [],
+            'child_snapshots' => [],
+            'normalized_children' => [],
+            'created_at' => time(),
+            'updated_at' => time(),
+            'message' => "Fetching " . count($targetAsins) . " Amazon product(s) for ZIP {$zip} via Bright Data Dataset API...",
+        ];
+
+        $this->savePreviewJob($jobId, $jobState);
+        $this->cleanupStalePreviewJobs();
+
+        return [
+            'job_id' => $jobId,
+            'status' => 'processing',
+            'stage' => 'fetching_parents',
+            'zipcode' => $zip,
+            'dataset_id' => $creds['dataset_id'],
+            'parent_count' => count($targetAsins),
+            'variant_count' => 0,
+            'message' => $jobState['message'],
+        ];
+    }
+
+    /**
+     * Poll & advance an asynchronous Bright Data Dataset API preview job.
+     * Every call completes in ~0.5-3s so it never hits Cloudflare 524 timeouts.
+     */
+    public function pollPreviewJob(string $jobId): array
+    {
+        $job = $this->loadPreviewJob($jobId);
+        if ($job === null) {
+            throw new Exception('Dataset preview job not found or expired. Please try again.', 404);
+        }
+
+        if (($job['status'] ?? '') === 'completed' && isset($job['result'])) {
+            return [
+                'job_id' => $jobId,
+                'status' => 'completed',
+                'stage' => 'completed',
+                'zipcode' => $job['zipcode'],
+                'dataset_id' => $job['dataset_id'],
+                'message' => 'Preview ready.',
+                'result' => $job['result'],
+            ];
+        }
+
+        if (($job['status'] ?? '') === 'failed') {
+            return [
+                'job_id' => $jobId,
+                'status' => 'failed',
+                'stage' => 'failed',
+                'zipcode' => $job['zipcode'] ?? self::DEFAULT_ZIPCODE,
+                'dataset_id' => $job['dataset_id'] ?? self::DEFAULT_DATASET_ID,
+                'message' => $job['error'] ?? 'Dataset API preview failed.',
+                'error' => $job['error'] ?? 'Dataset API preview failed.',
+            ];
+        }
+
+        $creds = $this->resolveCredentials($job['dataset_id'] ?? null);
+        if ($creds['api_key'] === '') {
+            throw new Exception('Bright Data API Key is not configured in Amazon Scraper Settings.', 422);
+        }
+
+        // Guard against runaway jobs (> 6 minutes)
+        if (time() - (int) ($job['created_at'] ?? time()) > 360) {
+            $job['status'] = 'failed';
+            $job['stage'] = 'failed';
+            $job['error'] = 'Timed out waiting for Bright Data Dataset API snapshot.';
+            $job['updated_at'] = time();
+            $this->savePreviewJob($jobId, $job);
+
+            return [
+                'job_id' => $jobId,
+                'status' => 'failed',
+                'stage' => 'failed',
+                'zipcode' => $job['zipcode'],
+                'dataset_id' => $job['dataset_id'],
+                'message' => $job['error'],
+                'error' => $job['error'],
+            ];
+        }
+
+        $zip = (string) ($job['zipcode'] ?? self::DEFAULT_ZIPCODE);
+        $defaultStock = (int) ($job['default_stock'] ?? $creds['default_stock']);
+
+        if (($job['stage'] ?? '') === 'fetching_parents') {
+            $parentSnapshotId = (string) ($job['parent_snapshot_id'] ?? '');
+            $state = $this->checkSnapshotProgress($parentSnapshotId, $creds['api_key']);
+
+            if ($state === 'failed') {
+                $job['status'] = 'failed';
+                $job['stage'] = 'failed';
+                $job['error'] = "Bright Data snapshot {$parentSnapshotId} failed.";
+                $job['updated_at'] = time();
+                $this->savePreviewJob($jobId, $job);
+
+                return [
+                    'job_id' => $jobId,
+                    'status' => 'failed',
+                    'stage' => 'failed',
+                    'zipcode' => $zip,
+                    'dataset_id' => $job['dataset_id'],
+                    'message' => $job['error'],
+                    'error' => $job['error'],
+                ];
+            }
+
+            if ($state !== 'ready') {
+                return [
+                    'job_id' => $jobId,
+                    'status' => 'processing',
+                    'stage' => 'fetching_parents',
+                    'zipcode' => $zip,
+                    'dataset_id' => $job['dataset_id'],
+                    'parent_count' => count($job['target_asins'] ?? []),
+                    'variant_count' => 0,
+                    'message' => "Step 1/2: Fetching " . count($job['target_asins'] ?? []) . " Amazon product(s) for ZIP {$zip}...",
+                ];
+            }
+
+            // Parent snapshot is ready -> download & normalize
+            $recordsByAsin = $this->downloadSnapshotRecords($parentSnapshotId, $creds['api_key']);
+            $items = [];
+            foreach ($job['target_asins'] ?? [] as $asin) {
+                $rec = $recordsByAsin[$asin] ?? [
+                    'asin' => $asin,
+                    'url' => "https://www.amazon.com/dp/{$asin}",
+                    'error' => 'Bright Data Dataset API did not return a record for this ASIN.',
+                ];
+                $items[] = $this->normalizeRecord($rec, $asin, $zip, $defaultStock);
+            }
+
+            $job['items'] = $items;
+
+            // Collect child variant ASINs to enrich for ZIP deliverability & live pricing
+            $childAsins = [];
+            if (!empty($job['enrich_variants']) && !empty($items)) {
+                $parentAsinSet = [];
+                foreach ($items as $it) {
+                    $parentAsinSet[$it['asin']] = true;
+                }
+                foreach ($items as $it) {
+                    foreach ($it['variants'] ?? [] as $v) {
+                        $vAsin = strtoupper(trim((string) ($v['asin'] ?? '')));
+                        if (strlen($vAsin) === 10 && !isset($parentAsinSet[$vAsin]) && !isset($childAsins[$vAsin])) {
+                            $childAsins[$vAsin] = true;
+                        }
+                    }
+                }
+            }
+
+            if (!empty($childAsins)) {
+                $childSnapshots = [];
+                foreach (array_chunk(array_keys($childAsins), 50) as $chunk) {
+                    try {
+                        $cSnapId = $this->triggerDatasetSnapshot($chunk, $zip, $job['dataset_id'], $creds['api_key']);
+                        $childSnapshots[] = [
+                            'snapshot_id' => $cSnapId,
+                            'asins' => $chunk,
+                            'status' => 'running',
+                        ];
+                    } catch (Exception $e) {
+                        Log::warning("AmazonDatasetImportService async child snapshot trigger failed: " . $e->getMessage());
+                    }
+                }
+
+                if (!empty($childSnapshots)) {
+                    $job['stage'] = 'enriching_variants';
+                    $job['child_snapshots'] = $childSnapshots;
+                    $job['variant_count'] = count($childAsins);
+                    $job['updated_at'] = time();
+                    $job['message'] = "Step 2/2: Checking ZIP {$zip} delivery & prices for " . count($childAsins) . " variant(s)...";
+                    $this->savePreviewJob($jobId, $job);
+
+                    return [
+                        'job_id' => $jobId,
+                        'status' => 'processing',
+                        'stage' => 'enriching_variants',
+                        'zipcode' => $zip,
+                        'dataset_id' => $job['dataset_id'],
+                        'parent_count' => count($job['target_asins'] ?? []),
+                        'variant_count' => count($childAsins),
+                        'message' => $job['message'],
+                    ];
+                }
+            }
+
+            // No child variants to enrich -> finalize immediately
+            $result = $this->finalizePreviewResult($items, $job['invalid_inputs'] ?? [], $zip, $job['dataset_id']);
+            $job['status'] = 'completed';
+            $job['stage'] = 'completed';
+            $job['result'] = $result;
+            $job['updated_at'] = time();
+            $this->savePreviewJob($jobId, $job);
+
+            return [
+                'job_id' => $jobId,
+                'status' => 'completed',
+                'stage' => 'completed',
+                'zipcode' => $zip,
+                'dataset_id' => $job['dataset_id'],
+                'message' => "Checked {$result['summary']['total']} Amazon product(s) for ZIP {$zip} via Bright Data Dataset API.",
+                'result' => $result,
+            ];
+        }
+
+        if (($job['stage'] ?? '') === 'enriching_variants') {
+            $childSnapshots = $job['child_snapshots'] ?? [];
+            $normalizedChildren = $job['normalized_children'] ?? [];
+            $anyPending = false;
+            $readyCount = 0;
+
+            foreach ($childSnapshots as &$snap) {
+                $sStatus = $snap['status'] ?? 'running';
+                if ($sStatus === 'done' || $sStatus === 'failed') {
+                    $readyCount++;
+                    continue;
+                }
+
+                $state = $this->checkSnapshotProgress((string) $snap['snapshot_id'], $creds['api_key']);
+                if ($state === 'ready') {
+                    try {
+                        $cRecords = $this->downloadSnapshotRecords((string) $snap['snapshot_id'], $creds['api_key']);
+                        foreach ($cRecords as $cAsin => $cRec) {
+                            $normalizedChildren[$cAsin] = $this->normalizeRecord($cRec, $cAsin, $zip, $defaultStock);
+                        }
+                        $snap['status'] = 'done';
+                    } catch (Exception $e) {
+                        Log::warning("AmazonDatasetImportService async child snapshot download failed: " . $e->getMessage());
+                        $snap['status'] = 'failed';
+                    }
+                    $readyCount++;
+                } elseif ($state === 'failed') {
+                    $snap['status'] = 'failed';
+                    $readyCount++;
+                } else {
+                    $anyPending = true;
+                }
+            }
+            unset($snap);
+
+            $job['child_snapshots'] = $childSnapshots;
+            $job['normalized_children'] = $normalizedChildren;
+            $job['updated_at'] = time();
+
+            if ($anyPending) {
+                $this->savePreviewJob($jobId, $job);
+                return [
+                    'job_id' => $jobId,
+                    'status' => 'processing',
+                    'stage' => 'enriching_variants',
+                    'zipcode' => $zip,
+                    'dataset_id' => $job['dataset_id'],
+                    'parent_count' => count($job['target_asins'] ?? []),
+                    'variant_count' => (int) ($job['variant_count'] ?? 0),
+                    'chunks_ready' => $readyCount,
+                    'chunks_total' => count($childSnapshots),
+                    'message' => "Step 2/2: Checking ZIP {$zip} delivery & prices for " . (int) ($job['variant_count'] ?? 0) . " variant(s)...",
+                ];
+            }
+
+            // All child snapshots finished -> merge into parent items & finalize
+            $items = $this->mergeEnrichedChildrenIntoItems($job['items'] ?? [], $normalizedChildren);
+            $result = $this->finalizePreviewResult($items, $job['invalid_inputs'] ?? [], $zip, $job['dataset_id']);
+
+            $job['status'] = 'completed';
+            $job['stage'] = 'completed';
+            $job['result'] = $result;
+            $job['normalized_children'] = []; // Free disk space once merged
+            $job['items'] = [];
+            $this->savePreviewJob($jobId, $job);
+
+            return [
+                'job_id' => $jobId,
+                'status' => 'completed',
+                'stage' => 'completed',
+                'zipcode' => $zip,
+                'dataset_id' => $job['dataset_id'],
+                'message' => "Checked {$result['summary']['total']} Amazon product(s) for ZIP {$zip} via Bright Data Dataset API.",
+                'result' => $result,
+            ];
+        }
+
+        throw new Exception('Invalid Dataset preview job state.', 500);
+    }
+
+    /**
+     * Parse raw ASINs/URLs into deduplicated ASIN map + invalid entries list.
+     *
+     * @return array{0: array<string, string>, 1: array<int, string>}
+     */
+    protected function parseAsinInputs(array $asinsOrUrls): array
+    {
+        $asinInputs = [];
+        $invalidInputs = [];
+
+        foreach ($asinsOrUrls as $raw) {
+            $rawStr = trim((string) $raw);
+            if ($rawStr === '') {
+                continue;
+            }
+            $resolved = $this->resolveShortUrl($rawStr);
+            $asin = $this->extractAsin($resolved);
+            if ($asin === '') {
+                $invalidInputs[] = $rawStr;
+                continue;
+            }
+            if (!isset($asinInputs[$asin])) {
+                $asinInputs[$asin] = $resolved;
+            }
+        }
+
+        return [$asinInputs, $invalidInputs];
+    }
+
+    /**
+     * Append invalid input placeholders and compute summary counts for a preview payload.
+     */
+    protected function finalizePreviewResult(array $items, array $invalidInputs, string $zip, string $datasetId): array
+    {
+        foreach ($invalidInputs as $bad) {
+            $items[] = [
+                'asin' => $bad,
+                'parent_asin' => null,
+                'url' => $bad,
+                'title' => "Invalid ASIN / URL: {$bad}",
+                'brand' => '',
+                'price' => 0.0,
+                'list_price' => 0.0,
+                'currency' => 'USD',
+                'buybox_seller' => null,
+                'other_sellers_count' => 0,
+                'lowest_other_seller_price' => null,
+                'local_grocery_price' => null,
+                'availability' => '',
+                'is_available' => false,
+                'stock' => 0,
+                'available' => false,
+                'zipcode' => $zip,
+                'delivery_status' => 'error',
+                'deliverable_to_zip' => false,
+                'delivery_reason' => 'Could not extract a valid 10-character Amazon ASIN from this input.',
+                'delivery_messages' => [],
+                'images' => [],
+                'description' => '',
+                'features' => [],
+                'specifications' => [],
+                'weight' => null,
+                'weight_unit' => 'kg',
+                'width' => null,
+                'width_unit' => 'in',
+                'height' => null,
+                'height_unit' => 'in',
+                'rating' => 0.0,
+                'review_count' => 0,
+                'sku' => "AMZ-{$bad}",
+                'variants' => [],
+                'raw_record' => ['input' => $bad, 'error' => 'Invalid ASIN/URL'],
+            ];
+        }
+
+        $summary = [
+            'total' => count($items),
+            'deliverable' => 0,
+            'undeliverable' => 0,
+            'local_grocery_only' => 0,
+            'no_featured_offer' => 0,
+            'out_of_stock' => 0,
+            'errors' => 0,
+        ];
+
+        foreach ($items as $item) {
+            match ($item['delivery_status'] ?? 'error') {
+                'deliverable' => $summary['deliverable']++,
+                'undeliverable' => $summary['undeliverable']++,
+                'local_grocery_only' => $summary['local_grocery_only']++,
+                'no_featured_offer' => $summary['no_featured_offer']++,
+                'out_of_stock' => $summary['out_of_stock']++,
+                default => $summary['errors']++,
+            };
+        }
+
+        return [
+            'zipcode' => $zip,
+            'dataset_id' => $datasetId,
+            'summary' => $summary,
+            'items' => $items,
+        ];
+    }
+
+    /**
+     * Trigger a Bright Data Dataset API async snapshot immediately (~1s response).
+     */
+    protected function triggerDatasetSnapshot(array $asins, string $zipcode, string $datasetId, string $apiKey): string
+    {
+        $payload = array_map(fn($asin) => [
+            'url' => "https://www.amazon.com/dp/{$asin}",
+            'zipcode' => $zipcode,
+        ], array_values($asins));
+
+        $endpoint = "https://api.brightdata.com/datasets/v3/trigger?dataset_id=" . urlencode($datasetId) . "&include_errors=true";
+
+        $response = Http::withHeaders([
+            'Authorization' => 'Bearer ' . $apiKey,
+            'Content-Type' => 'application/json',
+        ])->timeout(30)->post($endpoint, $payload);
+
+        if (!$response->successful()) {
+            $status = $response->status();
+            throw new Exception(
+                "Bright Data Dataset API HTTP {$status}: " . substr($response->body(), 0, 300),
+                $status >= 400 ? $status : 502
+            );
+        }
+
+        $bodyJson = $response->json();
+        $snapshotId = trim((string) ($bodyJson['snapshot_id'] ?? ''));
+        if ($snapshotId === '') {
+            throw new Exception('Bright Data Dataset API trigger did not return a snapshot_id.', 502);
+        }
+
+        return $snapshotId;
+    }
+
+    /**
+     * Check Bright Data snapshot status in a single fast request ('running' | 'ready' | 'failed').
+     */
+    protected function checkSnapshotProgress(string $snapshotId, string $apiKey): string
+    {
+        $progressUrl = "https://api.brightdata.com/datasets/v3/progress/" . urlencode($snapshotId);
+
+        $progRes = Http::withHeaders([
+            'Authorization' => 'Bearer ' . $apiKey,
+        ])->timeout(20)->get($progressUrl);
+
+        if (!$progRes->successful()) {
+            return 'running';
+        }
+
+        $progData = $progRes->json();
+        $state = strtolower((string) ($progData['status'] ?? ''));
+
+        if ($state === 'ready') {
+            return 'ready';
+        }
+
+        if (in_array($state, ['failed', 'cancelled', 'error'], true)) {
+            return 'failed';
+        }
+
+        return 'running';
+    }
+
+    /**
+     * Download a ready Bright Data snapshot and index records by ASIN.
+     */
+    protected function downloadSnapshotRecords(string $snapshotId, string $apiKey): array
+    {
+        $snapshotUrl = "https://api.brightdata.com/datasets/v3/snapshot/" . urlencode($snapshotId) . "?format=json";
+
+        $dataRes = Http::withHeaders([
+            'Authorization' => 'Bearer ' . $apiKey,
+        ])->timeout(60)->get($snapshotUrl);
+
+        if (!$dataRes->successful()) {
+            throw new Exception(
+                "Failed downloading Bright Data snapshot {$snapshotId} (HTTP {$dataRes->status()}).",
+                502
+            );
+        }
+
+        $records = $this->decodeBrightDataBody($dataRes->body());
+        return $this->indexRecordsByAsin($records);
+    }
+
+    /**
+     * Index raw Bright Data records by uppercase ASIN.
+     */
+    protected function indexRecordsByAsin(array $records): array
+    {
+        $byAsin = [];
+        foreach ($records as $rec) {
+            if (!is_array($rec)) {
+                continue;
+            }
+            $recAsin = strtoupper(trim((string) ($rec['asin'] ?? '')));
+            if ($recAsin === '' && !empty($rec['input']['url'])) {
+                $recAsin = $this->extractAsin((string) $rec['input']['url']);
+            }
+            if ($recAsin === '' && !empty($rec['url'])) {
+                $recAsin = $this->extractAsin((string) $rec['url']);
+            }
+            if ($recAsin !== '') {
+                $byAsin[$recAsin] = $rec;
+            }
+        }
+        return $byAsin;
+    }
+
+    protected function previewJobPath(string $jobId): string
+    {
+        $safeId = preg_replace('/[^a-zA-Z0-9_-]/', '', $jobId);
+        return "amazon_dataset_jobs/{$safeId}.json";
+    }
+
+    protected function savePreviewJob(string $jobId, array $data): void
+    {
+        Storage::disk('local')->put($this->previewJobPath($jobId), json_encode($data));
+    }
+
+    protected function loadPreviewJob(string $jobId): ?array
+    {
+        $path = $this->previewJobPath($jobId);
+        if (!Storage::disk('local')->exists($path)) {
+            return null;
+        }
+        $decoded = json_decode((string) Storage::disk('local')->get($path), true);
+        return is_array($decoded) ? $decoded : null;
+    }
+
+    protected function cleanupStalePreviewJobs(): void
+    {
+        try {
+            $cutoff = time() - 7200; // 2 hours
+            foreach (Storage::disk('local')->files('amazon_dataset_jobs') as $file) {
+                if (Storage::disk('local')->lastModified($file) < $cutoff) {
+                    Storage::disk('local')->delete($file);
+                }
+            }
+        } catch (Throwable $e) {
+            // Non-critical housekeeping
+        }
     }
 
     /**
@@ -830,7 +1403,7 @@ class AmazonDatasetImportService
         }
 
         if (!empty($childAsins)) {
-            foreach (array_chunk(array_keys($childAsins), 25) as $chunk) {
+            foreach (array_chunk(array_keys($childAsins), 50) as $chunk) {
                 try {
                     $childRecords = $this->fetchRecordsFromDataset($chunk, $zipcode, $datasetId, $apiKey);
                     foreach ($childRecords as $cAsin => $cRec) {
@@ -839,6 +1412,24 @@ class AmazonDatasetImportService
                 } catch (Exception $e) {
                     Log::warning("AmazonDatasetImportService child variant chunk enrichment failed: " . $e->getMessage());
                 }
+            }
+        }
+
+        if (empty($normalizedChildren)) {
+            return $items;
+        }
+
+        return $this->mergeEnrichedChildrenIntoItems($items, $normalizedChildren);
+    }
+
+    /**
+     * Merge normalized child ASIN records into parent preview items' variants.
+     */
+    protected function mergeEnrichedChildrenIntoItems(array $items, array $normalizedChildren): array
+    {
+        foreach ($items as $item) {
+            if (!empty($item['asin']) && !isset($normalizedChildren[$item['asin']])) {
+                $normalizedChildren[$item['asin']] = $item;
             }
         }
 
