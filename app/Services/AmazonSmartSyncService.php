@@ -1069,11 +1069,12 @@ class AmazonSmartSyncService
 
         $bulk = $customScraper->fetchPriceStock($asins, 'US', [
             'postal_code' => $postalCode,
+            'fresh' => true,
         ]);
 
         $map = [];
         foreach (($bulk['results'] ?? []) as $raw) {
-            if (!is_array($raw)) {
+            if (!is_array($raw) || !empty($raw['error'])) {
                 continue;
             }
             $asin = strtoupper(trim((string) ($raw['asin'] ?? '')));

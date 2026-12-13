@@ -176,6 +176,40 @@ class AmazonCustomScraperService
     }
 
     /**
+     * Fetch fast single product details via GET /products/details
+     * (returns full description, specs, gallery images, buybox, and variations.products ASIN list).
+     */
+    public function fetchProductDetails(
+        string $product,
+        ?string $country = 'US',
+        array $options = []
+    ): array {
+        $product = trim($product);
+        if ($product === '') {
+            throw new Exception('Product ASIN or Amazon URL is required.', 400);
+        }
+
+        $postalCode = isset($options['postal_code']) ? trim((string) $options['postal_code']) : '';
+        $language = isset($options['language']) ? trim((string) $options['language']) : '';
+
+        $query = [
+            'product' => $product,
+        ];
+
+        if (!preg_match('/^https?:\/\//i', $product) || !empty($country)) {
+            $query['country'] = $this->sanitizeCountry($country);
+        }
+        if ($postalCode !== '') {
+            $query['postal_code'] = $postalCode;
+        }
+        if ($language !== '') {
+            $query['language'] = $language;
+        }
+
+        return $this->requestGet('/products/details', $query, 35, 2);
+    }
+
+    /**
      * Fetch full product details via GET /products/full.
      */
     public function fetchFullProduct(
@@ -275,6 +309,9 @@ class AmazonCustomScraperService
             if ($language !== '') {
                 $query['language'] = $language;
             }
+            if (!empty($options['fresh'])) {
+                $query['fresh'] = 'true';
+            }
 
             try {
                 $response = $this->requestGet('/products/price-stock', $query, 25, 2);
@@ -343,6 +380,9 @@ class AmazonCustomScraperService
             if ($language !== '') {
                 $query['language'] = $language;
             }
+            if (!empty($options['fresh'])) {
+                $query['fresh'] = 'true';
+            }
 
             try {
                 $response = $this->requestGet('/products/bulk', $query, $this->getTimeout(), 2);
@@ -371,8 +411,9 @@ class AmazonCustomScraperService
     }
 
     /**
-     * Enrich a batch of up to 10 variant ASINs via GET /products/bulk
-     * returning normalized price, availability, stock, title, and image for each ASIN.
+     * Enrich a batch of up to 10 variant ASINs via ultra-fast GET /products/price-stock
+     * returning normalized price, availability, stock, Buy Box, title, and image for each ASIN.
+     * Omits `fresh` by default so repeat previews hit the 30-minute API cache (~10ms).
      */
     public function enrichVariantsBatch(
         array $asins,
@@ -388,13 +429,17 @@ class AmazonCustomScraperService
             return [];
         }
 
-        // Enforce single bulk chunk of at most 10 ASINs for fast progressive UI updates
+        // Enforce chunk of at most 10 ASINs per call for parallel progressive UI updates
         $batch = array_slice($cleaned, 0, self::BULK_CHUNK_SIZE);
         $defaultStock = max(1, (int) ($options['default_stock'] ?? 20));
-        $bulk = $this->fetchBulkProducts($batch, $country, $options);
+        $ps = $this->fetchPriceStock($batch, $country, [
+            'postal_code' => $options['postal_code'] ?? null,
+            'language' => $options['language'] ?? null,
+            'fresh' => !empty($options['fresh']),
+        ]);
 
         $byAsin = [];
-        foreach ($bulk['results'] as $raw) {
+        foreach (($ps['results'] ?? []) as $raw) {
             if (!is_array($raw)) {
                 continue;
             }
@@ -403,40 +448,44 @@ class AmazonCustomScraperService
                 continue;
             }
 
-            $price = $this->extractCurrentPrice($raw);
-            $pricingSummary = is_array($raw['pricing_summary'] ?? null) ? $raw['pricing_summary'] : [];
-            $priceSource = isset($pricingSummary['price_source']) && is_string($pricingSummary['price_source'])
-                ? trim($pricingSummary['price_source'])
-                : null;
-            $hasBuybox = $this->detectHasBuybox($raw, $price);
+            // Safely handle per-item error payloads without failing the batch
+            if (!empty($raw['error'])) {
+                $byAsin[$asin] = [
+                    'asin' => $asin,
+                    'price' => 0.0,
+                    'available' => false,
+                    'stock' => 0,
+                    'availability_text' => is_string($raw['error']) ? $raw['error'] : 'Unavailable',
+                    'has_buybox' => false,
+                    'price_source' => null,
+                    'product_title' => null,
+                    'image' => null,
+                    'price_fetched' => true,
+                ];
+                continue;
+            }
 
-            $stockSummary = is_array($raw['stock_summary'] ?? null) ? $raw['stock_summary'] : [];
-            $availability = is_array($raw['availability'] ?? null) ? $raw['availability'] : [];
-            $isInStock = array_key_exists('is_in_stock', $stockSummary)
-                ? (bool) $stockSummary['is_in_stock']
-                : (array_key_exists('is_in_stock', $availability) ? (bool) $availability['is_in_stock'] : ($price !== null));
-            $qtyLeft = $stockSummary['quantity_left'] ?? $availability['quantity_left'] ?? null;
-            $stockQty = !$isInStock
+            $price = $this->extractCurrentPrice($raw);
+            $hasBuybox = $this->detectHasBuybox($raw, $price);
+            $priceSource = $hasBuybox ? 'buybox' : ($price !== null ? 'lowest_new' : null);
+
+            $isInStock = array_key_exists('is_in_stock', $raw)
+                ? (bool) $raw['is_in_stock']
+                : ($price !== null);
+            $qtyLeft = $raw['max_quantity'] ?? null;
+            $stockQty = (!$isInStock || $price === null)
                 ? 0
                 : (is_numeric($qtyLeft) && (int) $qtyLeft > 0 ? (int) $qtyLeft : $defaultStock);
-            $statusText = (string) ($stockSummary['status_text'] ?? $availability['text'] ?? ($isInStock ? 'In Stock' : 'Out of Stock'));
+            $statusText = (string) ($raw['stock_status'] ?? ($isInStock ? 'In Stock' : 'Out of Stock'));
 
-            $image = null;
-            if (!empty($raw['images']) && is_array($raw['images'])) {
-                $firstImg = $raw['images'][0] ?? null;
-                if (is_string($firstImg)) {
-                    $image = trim($firstImg) ?: null;
-                } elseif (is_array($firstImg)) {
-                    $image = trim((string) ($firstImg['large'] ?? $firstImg['link'] ?? $firstImg['thumbnail'] ?? '')) ?: null;
-                }
-            } elseif (!empty($raw['image']) && is_string($raw['image'])) {
-                $image = trim($raw['image']) ?: null;
-            }
+            $image = (!empty($raw['image']) && is_string($raw['image']))
+                ? trim($raw['image'])
+                : null;
 
             $byAsin[$asin] = [
                 'asin' => $asin,
                 'price' => $price ?? 0.0,
-                'available' => $isInStock,
+                'available' => $isInStock && $price !== null,
                 'stock' => $stockQty,
                 'availability_text' => $statusText,
                 'has_buybox' => $hasBuybox,
@@ -1017,15 +1066,13 @@ class AmazonCustomScraperService
             : true;
 
         // Step 1: Fast full product details + complete variant list (added/removed detection)
-        $raw = $this->fetchFullProduct($asinOrUrl, $country, [
+        $raw = $this->fetchProductDetails($asinOrUrl, $country, [
             'postal_code' => $postalCode,
-            'include_offers' => true,
-            'include_variation_prices' => false,
         ]);
 
         $normalized = $this->normalizeFullProduct($raw, $defaultStock);
 
-        // Step 2: Enrich all variant ASINs in batches of 30 via ultra-fast GET /products/price-stock
+        // Step 2: Enrich all variant ASINs in batches of 30 via ultra-fast GET /products/price-stock?fresh=true
         $variantAsins = [];
         if (!empty($normalized['variants']) && is_array($normalized['variants'])) {
             foreach ($normalized['variants'] as $v) {
@@ -1040,11 +1087,12 @@ class AmazonCustomScraperService
         if (!empty($variantAsins)) {
             $psResult = $this->fetchPriceStock($variantAsins, $country, [
                 'postal_code' => $postalCode,
+                'fresh' => true,
             ]);
 
             $psByAsin = [];
             foreach (($psResult['results'] ?? []) as $psRow) {
-                if (!is_array($psRow)) {
+                if (!is_array($psRow) || !empty($psRow['error'])) {
                     continue;
                 }
                 $rAsin = strtoupper(trim((string) ($psRow['asin'] ?? '')));
@@ -1070,6 +1118,9 @@ class AmazonCustomScraperService
 
                     if (!empty($ps['title']) && is_string($ps['title'])) {
                         $v['product_title'] = trim($ps['title']);
+                    }
+                    if (!empty($ps['image']) && is_string($ps['image'])) {
+                        $v['image'] = trim($ps['image']);
                     }
 
                     $vAvailable = $vIsInStock && $vPrice > 0 && (!$markNoBuyboxUnavailable || $vHasBuybox);
@@ -1143,7 +1194,9 @@ class AmazonCustomScraperService
             ];
         }
 
-        $bulk = $this->fetchBulkProducts($targetAsins, $country, $options);
+        $bulk = $this->fetchPriceStock($targetAsins, $country, array_merge($options, [
+            'fresh' => true,
+        ]));
         $now = SyncClock::nowForDb();
 
         $updatedProducts = 0;
@@ -1153,7 +1206,7 @@ class AmazonCustomScraperService
         $syncedItems = [];
 
         foreach ($bulk['results'] as $raw) {
-            if (!is_array($raw)) {
+            if (!is_array($raw) || !empty($raw['error'])) {
                 continue;
             }
             $asin = strtoupper(trim((string) ($raw['asin'] ?? '')));
@@ -1162,12 +1215,12 @@ class AmazonCustomScraperService
             }
 
             $costPrice = $this->extractCurrentPrice($raw);
-            $stockSummary = is_array($raw['stock_summary'] ?? null) ? $raw['stock_summary'] : [];
-            $availability = is_array($raw['availability'] ?? null) ? $raw['availability'] : [];
-            $isInStock = array_key_exists('is_in_stock', $stockSummary)
-                ? (bool) $stockSummary['is_in_stock']
-                : (array_key_exists('is_in_stock', $availability) ? (bool) $availability['is_in_stock'] : ($costPrice !== null));
-            $qtyLeft = $stockSummary['quantity_left'] ?? $availability['quantity_left'] ?? null;
+            $hasBuybox = $this->detectHasBuybox($raw, $costPrice);
+            $isInStock = array_key_exists('is_in_stock', $raw)
+                ? (bool) $raw['is_in_stock']
+                : ($costPrice !== null);
+            $isInStock = $isInStock && $hasBuybox && $costPrice !== null;
+            $qtyLeft = $raw['max_quantity'] ?? null;
 
             $product = Product::where('amazon_asin', $asin)->first();
             $variant = ProductVariant::where('amazon_asin', $asin)->first();
