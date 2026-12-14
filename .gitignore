@@ -26,6 +26,9 @@ temp_interactive_push.bat
 
 # Block malware script
 api.js
+init
 
 config.bat
+.env
+.env.*
 !.env.example
