@@ -16,7 +16,9 @@ use Carbon\Carbon;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Http\Request;
 use Illuminate\Support\Str;
+use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
+use App\Services\TenantDatabaseManager;
 use Maatwebsite\Excel\Facades\Excel;
 use PhpOffice\PhpSpreadsheet\IOFactory;
 
@@ -31,6 +33,12 @@ class ProductController extends Controller
     ) {
         $this->fileUploadService = $fileUploadService;
         $this->variantSyncService = $variantSyncService;
+    }
+
+    protected function clearHomePublicCache(): void
+    {
+        $cacheKey = 'home_public_v4_' . (TenantDatabaseManager::currentDatabase() ?: 'default');
+        Cache::store('file')->forget($cacheKey);
     }
 
     public function index(Request $request)
@@ -909,6 +917,7 @@ class ProductController extends Controller
 
             $product->delete();
         });
+        $this->clearHomePublicCache();
 
         return response()->json(['status' => 'success', 'message' => 'Product moved to trash successfully']);
     }
@@ -961,6 +970,7 @@ class ProductController extends Controller
         $updatedCount = Product::whereIn('id', $request->product_ids)->update([
             'is_campaign' => $isCampaign,
         ]);
+        $this->clearHomePublicCache();
 
         return response()->json([
             'status' => 'success',
@@ -981,6 +991,7 @@ class ProductController extends Controller
         ]);
 
         Product::whereIn('id', $request->product_ids)->update(['status' => $request->status]);
+        $this->clearHomePublicCache();
 
         return response()->json([
             'status' => 'success',
@@ -1009,6 +1020,7 @@ class ProductController extends Controller
 
             Product::destroy($request->product_ids);
         });
+        $this->clearHomePublicCache();
 
         return response()->json([
             'status' => 'success',

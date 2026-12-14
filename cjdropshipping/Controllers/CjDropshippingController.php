@@ -97,7 +97,7 @@ class CjDropshippingController extends Controller
             'cj_product_id' => 'required|string',
             'profit_margin_percent' => 'nullable|numeric|min:-99',
             'markup_type' => 'nullable|string|in:percentage,fixed',
-            'category_id' => 'nullable|exists:categories,id',
+            'category_id' => 'required|exists:categories,id',
         ]);
 
         $cjProductId = $request->input('cj_product_id');
@@ -136,7 +136,7 @@ class CjDropshippingController extends Controller
             'cj_product_ids.*' => 'required|string',
             'profit_margin_percent' => 'nullable|numeric|min:-99',
             'markup_type' => 'nullable|string|in:percentage,fixed',
-            'category_id' => 'nullable|exists:categories,id',
+            'category_id' => 'required|exists:categories,id',
             'sync' => 'nullable|boolean',
         ]);
 

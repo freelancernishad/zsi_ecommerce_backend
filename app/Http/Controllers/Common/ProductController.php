@@ -599,6 +599,7 @@ class ProductController extends Controller
             ->first();
 
         $productStub = Product::where('slug', $lastSegment)
+            ->where('status', 'published')
             ->select('id', 'slug', 'category_id')
             ->with([
                 'category:id,name,slug,parent_id',
@@ -674,6 +675,7 @@ class ProductController extends Controller
         }
 
         $product = Product::with(['images', 'category.parent.parent.parent', 'brand', 'variants', 'reviews.user'])
+            ->where('status', 'published')
             ->findOrFail($productStub->id);
 
         $product->makeHidden([
@@ -699,7 +701,8 @@ class ProductController extends Controller
 
     public function show($idOrSlug)
     {
-        $query = Product::with(['images', 'category.parent.parent.parent', 'brand', 'variants', 'reviews.user']);
+        $query = Product::with(['images', 'category.parent.parent.parent', 'brand', 'variants', 'reviews.user'])
+            ->where('status', 'published');
 
         if (is_numeric($idOrSlug)) {
             $product = $query->findOrFail($idOrSlug);
@@ -732,7 +735,8 @@ class ProductController extends Controller
      */
     public function options(Request $request, $idOrSlug)
     {
-        $query = Product::with(['images:id,product_id,image_path', 'variants']);
+        $query = Product::with(['images:id,product_id,image_path', 'variants'])
+            ->where('status', 'published');
 
         if (is_numeric($idOrSlug)) {
             $product = $query->findOrFail($idOrSlug);
@@ -777,8 +781,8 @@ class ProductController extends Controller
     public function recommendations(Request $request, $idOrSlug, RecommendationService $recommender)
     {
         $product = is_numeric($idOrSlug)
-            ? Product::findOrFail($idOrSlug)
-            : Product::where('slug', $idOrSlug)->firstOrFail();
+            ? Product::where('status', 'published')->findOrFail($idOrSlug)
+            : Product::where('status', 'published')->where('slug', $idOrSlug)->firstOrFail();
 
         $userId = auth('user')->id();
         $sessionId = $request->get('session_id') ?: $request->header('X-Session-Id');
@@ -836,7 +840,8 @@ class ProductController extends Controller
      */
     public function syncOnDetailView(Request $request, $idOrSlug)
     {
-        $query = Product::with(['variants', 'images']);
+        $query = Product::with(['variants', 'images'])
+            ->where('status', 'published');
 
         if (is_numeric($idOrSlug)) {
             $product = $query->findOrFail($idOrSlug);
@@ -897,11 +902,14 @@ class ProductController extends Controller
         $brands = \App\Models\Brand::where('status', 'active')->get();
         
         // 1. Get legacy variants from product_variants columns (fallback)
-        $legacyColors = \App\Models\ProductVariant::whereNotNull('color')->distinct()->pluck('color')->filter()->toArray();
-        $legacySizes = \App\Models\ProductVariant::whereNotNull('size')->distinct()->pluck('size')->filter()->toArray();
+        $legacyColors = \App\Models\ProductVariant::whereHas('product', fn($q) => $q->where('status', 'published'))
+            ->whereNotNull('color')->distinct()->pluck('color')->filter()->toArray();
+        $legacySizes = \App\Models\ProductVariant::whereHas('product', fn($q) => $q->where('status', 'published'))
+            ->whereNotNull('size')->distinct()->pluck('size')->filter()->toArray();
         
         // 2. Get dynamic variants from product-level JSON 'variant_options'
-        $allVariantOptions = \App\Models\Product::whereNotNull('variant_options')->pluck('variant_options');
+        $allVariantOptions = \App\Models\Product::where('status', 'published')
+            ->whereNotNull('variant_options')->pluck('variant_options');
         
         $variantFilters = [];
         
@@ -939,8 +947,8 @@ class ProductController extends Controller
         }
 
         // 3. Get Price Bounds (Min/Max) for Slider
-        $minPrice = (float) \App\Models\Product::where('status', 'active')->min('price') ?: 0;
-        $maxPrice = (float) \App\Models\Product::where('status', 'active')->max('price') ?: 1000;
+        $minPrice = (float) \App\Models\Product::where('status', 'published')->min('price') ?: 0;
+        $maxPrice = (float) \App\Models\Product::where('status', 'published')->max('price') ?: 1000;
 
         return response()->json([
             'status' => 'success',

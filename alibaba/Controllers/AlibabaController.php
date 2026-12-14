@@ -250,7 +250,7 @@ class AlibabaController extends Controller
             'product_id_or_url' => 'required|string',
             'profit_margin_percent' => 'nullable|numeric',
             'markup_type' => 'nullable|string|in:percentage,fixed',
-            'category_id' => 'nullable|integer|exists:categories,id',
+            'category_id' => 'required|integer|exists:categories,id',
             'default_stock' => 'nullable|integer|min:0',
             'status' => 'nullable|string|in:published,draft',
         ]);
@@ -285,7 +285,7 @@ class AlibabaController extends Controller
             'product_ids_or_urls.*' => 'required|string',
             'profit_margin_percent' => 'nullable|numeric',
             'markup_type' => 'nullable|string|in:percentage,fixed',
-            'category_id' => 'nullable|integer|exists:categories,id',
+            'category_id' => 'required|integer|exists:categories,id',
             'default_stock' => 'nullable|integer|min:0',
             'status' => 'nullable|string|in:published,draft',
             'sync' => 'nullable|boolean',

@@ -126,7 +126,7 @@ class AmazonController extends Controller
             'markup_type' => 'nullable|string|in:percentage,fixed',
             'markup_value' => 'nullable|numeric',
             'fixed_markup_amount' => 'nullable|numeric',
-            'category_id' => 'nullable|exists:categories,id',
+            'category_id' => 'required|exists:categories,id',
             'default_stock' => 'nullable|integer|min:1',
             'status' => 'nullable|string|in:published,draft',
         ]);
@@ -177,7 +177,7 @@ class AmazonController extends Controller
             'markup_type' => 'nullable|string|in:percentage,fixed',
             'markup_value' => 'nullable|numeric',
             'fixed_markup_amount' => 'nullable|numeric',
-            'category_id' => 'nullable|exists:categories,id',
+            'category_id' => 'required|exists:categories,id',
             'default_stock' => 'nullable|integer|min:1',
             'status' => 'nullable|string|in:published,draft',
             'sync' => 'nullable|boolean',

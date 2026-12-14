@@ -183,7 +183,7 @@ class AliExpressController extends Controller
             'product_id_or_url' => 'required|string',
             'profit_margin_percent' => 'nullable|numeric|min:-99',
             'markup_type' => 'nullable|string|in:percentage,fixed',
-            'category_id' => 'nullable|exists:categories,id',
+            'category_id' => 'required|exists:categories,id',
             'default_stock' => 'nullable|integer|min:1',
             'status' => 'nullable|string|in:published,draft',
         ]);
@@ -230,7 +230,7 @@ class AliExpressController extends Controller
             'product_ids_or_urls.*' => 'required|string',
             'profit_margin_percent' => 'nullable|numeric|min:-99',
             'markup_type' => 'nullable|string|in:percentage,fixed',
-            'category_id' => 'nullable|exists:categories,id',
+            'category_id' => 'required|exists:categories,id',
             'default_stock' => 'nullable|integer|min:1',
             'status' => 'nullable|string|in:published,draft',
             'sync' => 'nullable|boolean',
