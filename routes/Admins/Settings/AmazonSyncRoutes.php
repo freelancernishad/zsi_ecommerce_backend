@@ -9,6 +9,7 @@ Route::prefix('admin/settings/amazon-sync')->middleware(AuthenticateAdmin::class
     Route::get('/status', [AmazonSyncSettingsController::class, 'status']);
     Route::post('/settings', [AmazonSyncSettingsController::class, 'updateSettings']);
     Route::post('/trigger', [AmazonSyncSettingsController::class, 'triggerSync']);
+    Route::get('/manual-job', [AmazonSyncSettingsController::class, 'manualJobStatus']);
     Route::post('/test-provider', [AmazonSyncSettingsController::class, 'testProvider']);
     Route::post('/reset-usage', [AmazonSyncSettingsController::class, 'resetUsage']);
     Route::post('/unpause-asins', [AmazonSyncSettingsController::class, 'unpauseAsins']);

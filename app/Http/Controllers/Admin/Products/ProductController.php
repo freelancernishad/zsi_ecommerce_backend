@@ -527,8 +527,22 @@ class ProductController extends Controller
             $query->orderBy($sortColumn, $sortDir);
         }
 
-        if ($status && $status !== 'all') {
+        $isTrashedQuery = in_array((string) $status, ['trashed', 'deleted'], true)
+            || $request->boolean('only_trashed');
+
+        if ($isTrashedQuery) {
+            $query->onlyTrashed();
+        } elseif ($status && $status !== 'all') {
             $query->where('status', $status);
+        }
+
+        if ($request->has('is_campaign') && $request->get('is_campaign') !== '' && $request->get('is_campaign') !== null) {
+            $rawCampaign = strtolower((string) $request->get('is_campaign'));
+            if (in_array($rawCampaign, ['1', 'true', 'yes'], true)) {
+                $query->where('is_campaign', true);
+            } elseif (in_array($rawCampaign, ['0', 'false', 'no'], true)) {
+                $query->where('is_campaign', false);
+            }
         }
 
         $importSource = $request->get('import_source') ?: $request->get('source');
@@ -884,15 +898,78 @@ class ProductController extends Controller
     public function destroy($id)
     {
         $product = Product::findOrFail($id);
-        
+
         DB::transaction(function () use ($product) {
-            // Delete related cart items
-            \App\Models\Cart::where('product_id', $product->id)->delete();
-            
+            $variantIds = $product->variants()->withTrashed()->pluck('id')->all();
+            \App\Models\Cart::where('product_id', $product->id)
+                ->when(!empty($variantIds), function ($q) use ($variantIds) {
+                    $q->orWhereIn('variant_id', $variantIds);
+                })
+                ->delete();
+
             $product->delete();
         });
 
-        return response()->json(['status' => 'success', 'message' => 'Product deleted successfully']);
+        return response()->json(['status' => 'success', 'message' => 'Product moved to trash successfully']);
+    }
+
+    public function restore($id)
+    {
+        $product = Product::onlyTrashed()->findOrFail($id);
+
+        DB::transaction(function () use ($product) {
+            $product->restore();
+        });
+
+        return response()->json([
+            'status' => 'success',
+            'message' => 'Product restored successfully',
+            'data' => $product->fresh(),
+        ]);
+    }
+
+    public function forceDestroy($id)
+    {
+        $product = Product::withTrashed()->findOrFail($id);
+
+        DB::transaction(function () use ($product) {
+            $variantIds = $product->variants()->withTrashed()->pluck('id')->all();
+            \App\Models\Cart::where('product_id', $product->id)
+                ->when(!empty($variantIds), function ($q) use ($variantIds) {
+                    $q->orWhereIn('variant_id', $variantIds);
+                })
+                ->delete();
+
+            $product->forceDelete();
+        });
+
+        return response()->json([
+            'status' => 'success',
+            'message' => 'Product permanently deleted successfully',
+        ]);
+    }
+
+    public function bulkUpdateCampaign(Request $request)
+    {
+        $request->validate([
+            'product_ids' => 'required|array|min:1',
+            'product_ids.*' => 'integer|exists:products,id',
+            'is_campaign' => 'required|boolean',
+        ]);
+
+        $isCampaign = $request->boolean('is_campaign');
+        $updatedCount = Product::whereIn('id', $request->product_ids)->update([
+            'is_campaign' => $isCampaign,
+        ]);
+
+        return response()->json([
+            'status' => 'success',
+            'updated_count' => $updatedCount,
+            'is_campaign' => $isCampaign,
+            'message' => $isCampaign
+                ? "{$updatedCount} product(s) added to campaign successfully."
+                : "{$updatedCount} product(s) removed from campaign successfully.",
+        ]);
     }
 
     public function bulkUpdateStatus(Request $request)
@@ -914,20 +991,91 @@ class ProductController extends Controller
     public function bulkDestroy(Request $request)
     {
         $request->validate([
-            'product_ids' => 'required|array',
+            'product_ids' => 'required|array|min:1',
             'product_ids.*' => 'integer|exists:products,id',
         ]);
 
         DB::transaction(function () use ($request) {
-            // Delete related cart items
-            \App\Models\Cart::whereIn('product_id', $request->product_ids)->delete();
-            
+            $variantIds = ProductVariant::withTrashed()
+                ->whereIn('product_id', $request->product_ids)
+                ->pluck('id')
+                ->all();
+
+            \App\Models\Cart::whereIn('product_id', $request->product_ids)
+                ->when(!empty($variantIds), function ($q) use ($variantIds) {
+                    $q->orWhereIn('variant_id', $variantIds);
+                })
+                ->delete();
+
             Product::destroy($request->product_ids);
         });
 
         return response()->json([
             'status' => 'success',
-            'message' => count($request->product_ids) . ' products deleted successfully'
+            'message' => count($request->product_ids) . ' product(s) moved to trash successfully'
+        ]);
+    }
+
+    public function bulkRestore(Request $request)
+    {
+        $request->validate([
+            'product_ids' => 'required|array|min:1',
+            'product_ids.*' => 'integer',
+        ]);
+
+        $restoredCount = 0;
+
+        DB::transaction(function () use ($request, &$restoredCount) {
+            $products = Product::onlyTrashed()->whereIn('id', $request->product_ids)->get();
+            foreach ($products as $product) {
+                $product->restore();
+                $restoredCount++;
+            }
+        });
+
+        return response()->json([
+            'status' => 'success',
+            'restored_count' => $restoredCount,
+            'message' => "{$restoredCount} product(s) restored successfully.",
+        ]);
+    }
+
+    public function bulkForceDestroy(Request $request)
+    {
+        $request->validate([
+            'product_ids' => 'required|array|min:1',
+            'product_ids.*' => 'integer',
+        ]);
+
+        $deletedCount = 0;
+
+        DB::transaction(function () use ($request, &$deletedCount) {
+            $products = Product::withTrashed()->whereIn('id', $request->product_ids)->get();
+            $productIds = $products->pluck('id')->all();
+
+            if (!empty($productIds)) {
+                $variantIds = ProductVariant::withTrashed()
+                    ->whereIn('product_id', $productIds)
+                    ->pluck('id')
+                    ->all();
+
+                \App\Models\Cart::whereIn('product_id', $productIds)
+                    ->when(!empty($variantIds), function ($q) use ($variantIds) {
+                        $q->orWhereIn('variant_id', $variantIds);
+                    })
+                    ->delete();
+
+                foreach ($products as $product) {
+                    $product->forceDelete();
+                    $deletedCount++;
+                }
+            }
+        });
+
+        return response()->json([
+            'status' => 'success',
+            'deleted_count' => $deletedCount,
+            'message' => "{$deletedCount} product(s) permanently deleted.",
         ]);
     }
 

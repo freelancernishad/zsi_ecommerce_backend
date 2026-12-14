@@ -13,6 +13,7 @@ class Product extends Model
     protected $casts = [
         'tags' => 'json',
         'variant_options' => 'json',
+        'is_campaign' => 'boolean',
     ];
 
     protected $fillable = [
@@ -34,6 +35,7 @@ class Product extends Model
         'sub_sub_category_id',
         'brand_id',
         'status',
+        'is_campaign',
         'weight',
         'weight_unit',
         'height',
@@ -231,11 +233,25 @@ class Product extends Model
 
     protected static function booted()
     {
-        static::deleted(function ($product) {
-            $product->variants()->delete();
+        static::deleting(function ($product) {
+            $variantIds = $product->variants()->withTrashed()->pluck('id')->all();
+            Cart::where('product_id', $product->id)
+                ->when(!empty($variantIds), function ($q) use ($variantIds) {
+                    $q->orWhereIn('variant_id', $variantIds);
+                })
+                ->delete();
         });
+
+        static::deleted(function ($product) {
+            if ($product->isForceDeleting()) {
+                $product->variants()->withTrashed()->forceDelete();
+            } else {
+                $product->variants()->delete();
+            }
+        });
+
         static::restored(function ($product) {
-            $product->variants()->restore();
+            $product->variants()->withTrashed()->restore();
         });
     }
 }

@@ -546,7 +546,7 @@ class AmazonSmartSyncService
     /**
      * Run Smart Sync batch using configured provider and switches.
      */
-    public function runSmartSync(?int $limit = null, string $tier = 'all', bool $ignoreStaleness = false): array
+    public function runSmartSync(?int $limit = null, string $tier = 'all', bool $ignoreStaleness = false, ?callable $onProgress = null): array
     {
         @set_time_limit(900);
         $config = $this->getConfig();
@@ -555,6 +555,7 @@ class AmazonSmartSyncService
         $summary = [
             'provider' => $config['sync_provider'],
             'tier' => $tier,
+            'total_target' => 0,
             'total_checked' => 0,
             'successful' => 0,
             'failed' => 0,
@@ -576,10 +577,15 @@ class AmazonSmartSyncService
         }
 
         $products = $this->selectEligibleProducts($config, $batchLimit, $tier, $ignoreStaleness);
+        $summary['total_target'] = $products->count();
         if ($products->isEmpty()) {
             $summary['finished_at'] = now()->toDateTimeString();
             $summary['message'] = 'No eligible Amazon products need syncing right now.';
             return $summary;
+        }
+
+        if ($onProgress) {
+            $onProgress($summary);
         }
 
         $provider = $config['sync_provider'];
@@ -657,6 +663,9 @@ class AmazonSmartSyncService
                         $this->clearAsinFailure($asin);
                         $this->accumulate($summary, $res);
                     }
+                    if ($onProgress) {
+                        $onProgress($summary);
+                    }
                 } catch (Exception $e) {
                     $this->recordApiRequests(1);
                     $summary['api_requests_made'] += 1;
@@ -670,6 +679,9 @@ class AmazonSmartSyncService
                             'status' => 'failed',
                             'error' => $e->getMessage(),
                         ];
+                    }
+                    if ($onProgress) {
+                        $onProgress($summary);
                     }
                 }
 
@@ -692,6 +704,9 @@ class AmazonSmartSyncService
                 $res = $this->syncSingleProductWithProvider($product, $config);
                 $summary['api_requests_made'] += (int) ($res['api_requests_made'] ?? 0);
                 $this->accumulate($summary, $res);
+                if ($onProgress) {
+                    $onProgress($summary);
+                }
             }
         }
 
@@ -2864,6 +2879,9 @@ class AmazonSmartSyncService
                 $res = $this->syncSingleProductWithProvider($product, $config);
                 $summary['api_requests_made'] += (int) ($res['api_requests_made'] ?? 0);
                 $this->accumulate($summary, $res);
+                if ($onProgress) {
+                    $onProgress($summary);
+                }
             }
         }
 

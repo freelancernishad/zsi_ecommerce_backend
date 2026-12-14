@@ -4,6 +4,7 @@ namespace App\Http\Controllers\Admin;
 
 use App\Http\Controllers\Controller;
 use App\Models\SiteSetting;
+use App\Services\AmazonManualSmartSyncJobService;
 use App\Services\AmazonSmartSyncService;
 use Exception;
 use Illuminate\Http\Request;
@@ -11,10 +12,14 @@ use Illuminate\Http\Request;
 class AmazonSyncSettingsController extends Controller
 {
     protected AmazonSmartSyncService $smartSyncService;
+    protected AmazonManualSmartSyncJobService $manualJobService;
 
-    public function __construct(AmazonSmartSyncService $smartSyncService)
-    {
+    public function __construct(
+        AmazonSmartSyncService $smartSyncService,
+        AmazonManualSmartSyncJobService $manualJobService
+    ) {
         $this->smartSyncService = $smartSyncService;
+        $this->manualJobService = $manualJobService;
     }
 
     /**
@@ -133,25 +138,51 @@ class AmazonSyncSettingsController extends Controller
     }
 
     /**
-     * Trigger a manual Amazon Smart Sync batch.
+     * Trigger a manual Amazon Smart Sync batch in the background queue.
      */
     public function triggerSync(Request $request)
     {
-        $limit = $request->input('limit') ? (int) $request->input('limit') : null;
+        $config = $this->smartSyncService->getConfig();
+        $limit = $request->input('limit') ? (int) $request->input('limit') : (int) ($config['batch_limit'] ?? 20);
         $tier = (string) $request->input('tier', 'all');
         $force = (bool) $request->input('force', true);
 
         try {
-            $summary = $this->smartSyncService->runSmartSync($limit, $tier, $force);
+            $result = $this->manualJobService->enqueue($limit, $tier, $force);
+            $job = $result['job'];
+            $alreadyRunning = (bool) ($result['already_running'] ?? false);
+
             return response()->json([
                 'success' => true,
-                'message' => $summary['message'] ?? "Amazon Smart Sync completed ({$summary['successful']}/{$summary['total_checked']} synced).",
-                'data' => $summary,
+                'queued' => true,
+                'already_running' => $alreadyRunning,
+                'message' => $alreadyRunning
+                    ? 'A manual Amazon Smart Sync batch is already running in the background.'
+                    : "Amazon Smart Sync queued in background (limit: {$job['limit']}, tier: {$job['tier']}).",
+                'data' => $job,
+            ], 202);
+        } catch (Exception $e) {
+            return response()->json([
+                'success' => false,
+                'message' => 'Failed to queue manual sync: ' . $e->getMessage(),
+            ], 500);
+        }
+    }
+
+    /**
+     * Get the latest Manual Amazon Smart Sync background job status & progress.
+     */
+    public function manualJobStatus()
+    {
+        try {
+            return response()->json([
+                'success' => true,
+                'data' => $this->manualJobService->getLatestJobState(),
             ]);
         } catch (Exception $e) {
             return response()->json([
                 'success' => false,
-                'message' => 'Manual sync failed: ' . $e->getMessage(),
+                'message' => 'Failed to load manual sync job status: ' . $e->getMessage(),
             ], 500);
         }
     }

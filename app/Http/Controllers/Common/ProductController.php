@@ -118,6 +118,10 @@ class ProductController extends Controller
             $query->where('stock_quantity', '>', 0);
         }
 
+        if ($request->boolean('is_campaign') || $request->boolean('campaign')) {
+            $query->where('is_campaign', true);
+        }
+
         if ($request->has('color') && !empty($request->color)) {
             $colors = array_filter(explode(',', $request->color));
             $query->where(function($q) use ($colors) {
@@ -152,7 +156,7 @@ class ProductController extends Controller
 
         // Support for other attributes like 'material'
         $allParams = $request->all();
-        $reserved = ['category', 'brand', 'brand_id', 'color', 'size', 'sort', 'page', 'limit', 'per_page', 'price_min', 'price_max', 'q', 'rating', 'in_stock', 'ids', 'deals', 'tenant', 'session_id', 'seed'];
+        $reserved = ['category', 'brand', 'brand_id', 'color', 'size', 'sort', 'page', 'limit', 'per_page', 'price_min', 'price_max', 'q', 'rating', 'in_stock', 'is_campaign', 'campaign', 'ids', 'deals', 'tenant', 'session_id', 'seed'];
         foreach ($allParams as $key => $val) {
             if (in_array($key, $reserved) || empty($val)) continue;
             

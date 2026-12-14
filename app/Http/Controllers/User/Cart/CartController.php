@@ -8,6 +8,7 @@ use App\Models\Product;
 use App\Models\ProductVariant;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Auth;
+use Illuminate\Validation\Rule;
 
 class CartController extends Controller
 {
@@ -130,9 +131,15 @@ class CartController extends Controller
      */
     private function getUserFormattedCart(int $userId)
     {
-        // Automatically remove cart items where the corresponding product has been deleted
+        // Automatically remove cart items where the corresponding product or selected variant has been soft-deleted or permanently deleted
         Cart::where('user_id', $userId)
-            ->whereDoesntHave('product')
+            ->where(function ($query) {
+                $query->whereDoesntHave('product')
+                    ->orWhere(function ($variantQuery) {
+                        $variantQuery->whereNotNull('variant_id')
+                            ->whereDoesntHave('variant');
+                    });
+            })
             ->delete();
 
         return Cart::where('user_id', $userId)
@@ -153,9 +160,9 @@ class CartController extends Controller
     public function addToCart(Request $request)
     {
         $request->validate([
-            'product_id' => 'required|exists:products,id',
+            'product_id' => ['required', Rule::exists('products', 'id')->whereNull('deleted_at')],
             'quantity' => 'required|integer|min:1',
-            'variant_id' => 'nullable|exists:product_variants,id',
+            'variant_id' => ['nullable', Rule::exists('product_variants', 'id')->whereNull('deleted_at')],
             'selected_options' => 'nullable|array',
         ]);
 
@@ -257,6 +264,14 @@ class CartController extends Controller
             $rawVariantId = isset($item['variant_id']) && $item['variant_id'] !== null
                 ? (int) $item['variant_id']
                 : null;
+            if ($rawVariantId !== null) {
+                $variantExists = ProductVariant::where('id', $rawVariantId)
+                    ->where('product_id', $productId)
+                    ->exists();
+                if (!$variantExists) {
+                    continue;
+                }
+            }
             $variantId = $this->resolveVariantId($productId, $rawVariantId, $normalizedOptions);
             $quantity = max(1, (int) $item['quantity']);
 

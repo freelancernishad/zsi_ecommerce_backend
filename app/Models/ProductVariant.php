@@ -46,4 +46,11 @@ class ProductVariant extends Model
     {
         return $this->hasMany(OrderItem::class, 'variant_id');
     }
+
+    protected static function booted()
+    {
+        static::deleting(function ($variant) {
+            Cart::where('variant_id', $variant->id)->delete();
+        });
+    }
 }
