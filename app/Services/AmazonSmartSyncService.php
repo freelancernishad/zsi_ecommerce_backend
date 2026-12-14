@@ -83,7 +83,7 @@ class AmazonSmartSyncService
             'detail_view_secondary_provider' => (string) $val('detail_view_secondary_provider', ''),
 
             // Phase 3: Provider Credentials
-            'custom_scraper_api_url' => (string) $val('custom_scraper_api_url', config('amazon.custom_scraper_api_url', 'http://amazon-scraper-api.goldenmarkstore.com')),
+            'custom_scraper_api_url' => (string) $val('custom_scraper_api_url', config('amazon.custom_scraper_api_url', 'https://amazon-scraper-api.goldenmarkstore.com')),
             'paapi_access_key' => (string) $val('paapi_access_key', ''),
             'paapi_secret_key' => (string) $val('paapi_secret_key', ''),
             'paapi_partner_tag' => (string) $val('paapi_partner_tag', ''),

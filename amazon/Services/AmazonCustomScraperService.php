@@ -39,12 +39,20 @@ class AmazonCustomScraperService
                 ->where('key', 'custom_scraper_api_url')
                 ->value('value');
             if (is_string($saved) && trim($saved) !== '') {
-                return rtrim(trim($saved), '/');
+                $url = rtrim(trim($saved), '/');
+                if (str_starts_with(strtolower($url), 'http://amazon-scraper-api.goldenmarkstore.com')) {
+                    $url = 'https://' . substr($url, 7);
+                }
+                return $url;
             }
         } catch (Throwable $e) {
             // Fall back to config when DB is unavailable (e.g. unit tests)
         }
-        return rtrim((string) config('amazon.custom_scraper_api_url', 'http://amazon-scraper-api.goldenmarkstore.com'), '/');
+        $fallback = rtrim((string) config('amazon.custom_scraper_api_url', 'https://amazon-scraper-api.goldenmarkstore.com'), '/');
+        if (str_starts_with(strtolower($fallback), 'http://amazon-scraper-api.goldenmarkstore.com')) {
+            $fallback = 'https://' . substr($fallback, 7);
+        }
+        return $fallback;
     }
 
     public function getTimeout(): int
