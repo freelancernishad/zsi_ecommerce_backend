@@ -32,11 +32,55 @@ class AmazonVariantTitleResolver
      * Measurement unit families for in-place replacement of conflicting size/count/length/volume tokens.
      */
     private const UNIT_FAMILIES = [
-        'length' => 'ft|feet|foot|in|inch|inches|cm|mm|m',
-        'volume' => 'fl\.?\s*oz|ounces?|oz|ml|milliliters?|liters?|l',
-        'weight' => 'lbs?|pounds?|kg|kilograms?|grams?|g',
-        'count'  => 'count|ct|packs?|pcs?|pieces?|pairs?|rolls?|sheets?|wipes?|tabs?|capsules?',
+        'length' => 'ft\.?|feet|foot|in\.?|inch|inches|cm|mm|m',
+        'volume' => 'fl\.?\s*oz\.?|fluid\s*ounces?|ounces?|oz\.?|ml|milliliters?|liters?|l',
+        'weight' => 'lbs?\.?|pounds?|kgs?\.?|kilograms?|grams?|g',
+        'count'  => 'count|ct\.?|packs?|pcs?\.?|pieces?|pairs?|rolls?|sheets?|wipes?|tabs?|capsules?',
     ];
+
+    /**
+     * Canonical unit equivalence groups so e.g. "5 lb" / "5 lb." satisfies "5 Pound (Pack of 1)"
+     * without falsely equating different units like "5 kg" and "5 Pound".
+     */
+    private const CANONICAL_UNIT_PATTERNS = [
+        'lb'    => 'lbs?\.?|pounds?',
+        'fl_oz' => 'fl\.?\s*oz\.?|fluid\s*ounces?',
+        'oz'    => 'ounces?|oz\.?',
+        'kg'    => 'kgs?\.?|kilograms?',
+        'g'     => 'grams?|g',
+        'ft'    => 'ft\.?|feet|foot',
+        'in'    => 'in\.?|inch|inches',
+        'cm'    => 'cm',
+        'mm'    => 'mm',
+        'ml'    => 'ml|milliliters?',
+        'l'     => 'liters?|l',
+        'count' => 'count|ct\.?',
+        'pack'  => 'packs?',
+        'pcs'   => 'pcs?\.?|pieces?',
+    ];
+
+    /**
+     * Strip Amazon's marketing subtitle tail appended after " | " (e.g.
+     * "IAMS Proactive Health ..., 5 lb | Real Beef #1 Ingredient, no fillers...")
+     * while preserving short "Brand Model | Product Type" titles.
+     */
+    public function sanitizeAmazonTitle(string $title): string
+    {
+        $clean = $this->normalizeWhitespace($title);
+        if ($clean === '' || !str_contains($clean, '|')) {
+            return $clean;
+        }
+
+        $parts = explode('|', $clean, 2);
+        $prefix = trim($parts[0]);
+        $wordCount = count(array_filter(preg_split('/\s+/', $prefix) ?: []));
+
+        if (mb_strlen($prefix) >= 25 && $wordCount >= 4) {
+            return $this->cleanPunctuation($prefix);
+        }
+
+        return $clean;
+    }
 
     /**
      * Resolve a clean, variant-specific title.
@@ -60,8 +104,8 @@ class AmazonVariantTitleResolver
         array $selectedOptions = [],
         array $siblingOptionsByDim = []
     ): array {
-        $cleanFetched = $this->normalizeWhitespace((string) ($fetchedTitle ?? ''));
-        $cleanParent = $this->normalizeWhitespace($parentTitle);
+        $cleanFetched = $this->sanitizeAmazonTitle((string) ($fetchedTitle ?? ''));
+        $cleanParent = $this->sanitizeAmazonTitle($parentTitle);
 
         // Preserve dimension indices while filtering placeholders
         $indexedSelected = [];
@@ -82,6 +126,7 @@ class AmazonVariantTitleResolver
         $cleanSelected = array_column($indexedSelected, 'value');
 
         if ($cleanFetched !== '') {
+            $cleanFetched = $this->stripRedundantTrailingOptionSuffix($cleanFetched, $cleanSelected);
             $validation = $this->validateVariantTitle($cleanFetched, $selectedOptions, $siblingOptionsByDim, $cleanParent);
             $sameAsParent = strcasecmp($cleanFetched, $cleanParent) === 0;
 
@@ -97,7 +142,7 @@ class AmazonVariantTitleResolver
             $base = $cleanFetched;
             $source = $sameAsParent ? 'fallback' : 'asin_refined';
         } else {
-            $base = $cleanParent;
+            $base = $this->stripRedundantTrailingOptionSuffix($cleanParent, $cleanSelected);
             $source = 'fallback';
         }
 
@@ -136,7 +181,7 @@ class AmazonVariantTitleResolver
                 }
             }
 
-            if ($this->titleContainsToken($base, $opt)) {
+            if ($this->titleSatisfiesOption($base, $opt)) {
                 // Even if opt is already in base, ensure no conflicting sibling from the SAME dimension remains
                 $cleaned = $this->stripRemainingDimensionConflicts($base, $opt, $dimSiblings);
                 if ($cleaned !== $base) {
@@ -482,11 +527,122 @@ class AmazonVariantTitleResolver
     protected function containsAllOptions(string $title, array $selectedOptions): bool
     {
         foreach ($selectedOptions as $opt) {
-            if (mb_strlen($opt) >= 2 && !$this->titleContainsToken($title, $opt)) {
+            if (mb_strlen($opt) >= 2 && !$this->titleSatisfiesOption($title, $opt)) {
                 return false;
             }
         }
         return true;
+    }
+
+    /**
+     * Check whether $title already represents $opt either verbatim or via an equivalent
+     * measurement unit (e.g. "5 lb" / "7 lb." satisfies "5 Pound (Pack of 1)" / "7 Pound (Pack of 1)").
+     */
+    protected function titleSatisfiesOption(string $title, string $opt): bool
+    {
+        if ($this->titleContainsToken($title, $opt)) {
+            return true;
+        }
+
+        return $this->titleContainsEquivalentMeasurement($title, $opt);
+    }
+
+    protected function titleContainsEquivalentMeasurement(string $title, string $opt): bool
+    {
+        $working = $this->normalizeWhitespace($opt);
+        if ($working === '') {
+            return false;
+        }
+
+        // Check for "(Pack of N)" or "Pack of N" qualifier
+        $requiredPack = null;
+        if (preg_match('/\(?\s*Pack\s+of\s+(\d+)\s*\)?/i', $working, $packM)) {
+            $packNum = (int) $packM[1];
+            if ($packNum > 1) {
+                $requiredPack = $packNum;
+            }
+            $working = $this->normalizeWhitespace((string) preg_replace('/\(?\s*Pack\s+of\s+\d+\s*\)?/i', '', $working));
+        }
+
+        if ($working === '') {
+            return false;
+        }
+
+        if ($requiredPack !== null) {
+            $packPattern = '/(?<![a-zA-Z0-9])(?:Pack\s+of\s+' . $requiredPack . '|' . $requiredPack . '[\s-]*Packs?)(?![a-zA-Z0-9])/i';
+            if (!preg_match($packPattern, $title)) {
+                return false;
+            }
+        }
+
+        foreach (self::CANONICAL_UNIT_PATTERNS as $unitKey => $unitRegex) {
+            // Option core must be purely "<number> <unit>" (so compound options like "5 Pound Chicken" are not skipped)
+            if (preg_match('/^(\d+(?:\.\d+)?)[\s-]*(?:' . $unitRegex . ')$/i', $working, $optM)) {
+                $optNum = (float) $optM[1];
+                $titlePattern = $unitKey === 'oz'
+                    ? '/(?<!fl\s)(?<!fl\.\s)(?<!fluid\s)(?<![a-zA-Z0-9])(\d+(?:\.\d+)?)[\s-]*(?:' . $unitRegex . ')(?![a-zA-Z0-9])/i'
+                    : '/(?<![a-zA-Z0-9])(\d+(?:\.\d+)?)[\s-]*(?:' . $unitRegex . ')(?![a-zA-Z0-9])/i';
+
+                if (preg_match_all($titlePattern, $title, $matches, PREG_SET_ORDER)) {
+                    foreach ($matches as $m) {
+                        if (abs((float) $m[1] - $optNum) <= 0.0001) {
+                            return true;
+                        }
+                    }
+                }
+                return false;
+            }
+        }
+
+        return false;
+    }
+
+    /**
+     * Strip redundant trailing " - <opt1>, <opt2>" suffixes previously appended by older imports
+     * when the title prefix already represents those options (e.g. "... 5 lb - 5 Pound (Pack of 1)").
+     */
+    protected function stripRedundantTrailingOptionSuffix(string $title, array $selectedOptions): string
+    {
+        if (empty($selectedOptions) || !str_contains($title, ' - ')) {
+            return $title;
+        }
+
+        $lastDashPos = strrpos($title, ' - ');
+        if ($lastDashPos === false) {
+            return $title;
+        }
+
+        $prefix = trim(substr($title, 0, $lastDashPos));
+        $suffix = trim(substr($title, $lastDashPos + 3));
+        if ($prefix === '' || $suffix === '') {
+            return $title;
+        }
+
+        $suffixParts = array_values(array_filter(array_map('trim', explode(',', $suffix)), fn($p) => $p !== ''));
+        if (empty($suffixParts)) {
+            return $title;
+        }
+
+        // Only prune if every part of the trailing suffix looks like one of our selected options
+        $selectedLower = array_map('strtolower', $selectedOptions);
+        foreach ($suffixParts as $part) {
+            if (!in_array(strtolower($part), $selectedLower, true)) {
+                return $title;
+            }
+        }
+
+        $kept = [];
+        foreach ($suffixParts as $part) {
+            if (!$this->titleSatisfiesOption($prefix, $part)) {
+                $kept[] = $part;
+            }
+        }
+
+        if (empty($kept)) {
+            return $prefix;
+        }
+
+        return $prefix . ' - ' . implode(', ', $kept);
     }
 
     protected function collectSiblingValues(array $selectedOptions, array $siblingOptionsByDim): array

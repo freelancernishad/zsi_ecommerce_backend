@@ -1327,6 +1327,11 @@ class AmazonSmartSyncService
                 $newStatus = 'published';
             }
 
+            $sanitizedParentName = app(AmazonVariantTitleResolver::class)->sanitizeAmazonTitle((string) ($product->name ?? ''));
+            if ($sanitizedParentName !== '' && $sanitizedParentName !== (string) ($product->name ?? '')) {
+                $product->name = $sanitizedParentName;
+            }
+
             $product->stock_quantity = $newStock;
             $product->price = $newPrice;
             if ($product->original_price !== null && (float) $product->original_price > 0 && (float) $product->original_price < $newPrice) {
@@ -1979,18 +1984,24 @@ class AmazonSmartSyncService
             }
 
             $titleResolver = app(AmazonVariantTitleResolver::class);
+            $sanitizedParentName = $titleResolver->sanitizeAmazonTitle((string) ($product->name ?? ''));
+            if ($sanitizedParentName !== '' && $sanitizedParentName !== (string) ($product->name ?? '')) {
+                $product->name = $sanitizedParentName;
+                $product->save();
+            }
             $siblingDims = $titleResolver->extractSiblingOptionsByDimension($product);
 
             $variantResults = [];
             $failedVariants = [];
             foreach ($product->variants as $v) {
                 $vTitle = trim((string) ($v->title ?? ''));
-                // Systemically fill missing_title via fallback resolver (e.g. eos Cozy Comfort omitted from live scrape)
-                if ($vTitle === '' && trim((string) ($product->name ?? '')) !== '') {
+                // Systemically fill missing_title AND sanitize/clean existing titles (pipe subtitles, duplicate weight suffixes)
+                if (trim((string) ($product->name ?? '')) !== '') {
                     $optVals = $titleResolver->extractVariantOptionValues($v);
-                    $resolved = $titleResolver->resolve(null, (string) $product->name, $optVals, $siblingDims);
-                    if ($resolved['title'] !== '') {
-                        $v->title = Str::limit($resolved['title'], 500, '');
+                    $resolved = $titleResolver->resolve($vTitle !== '' ? $vTitle : null, (string) $product->name, $optVals, $siblingDims);
+                    $cleanedVTitle = Str::limit($resolved['title'], 500, '');
+                    if ($cleanedVTitle !== '' && $cleanedVTitle !== $vTitle) {
+                        $v->title = $cleanedVTitle;
                         $v->save();
                         $vTitle = trim((string) $v->title);
                     }
@@ -4037,6 +4048,11 @@ class AmazonSmartSyncService
                 $newStatus = ($config['stock_out_action'] === 'unpublish_product') ? 'draft' : 'published';
             } elseif ($oldStatus === 'draft' && $config['auto_restock_enabled']) {
                 $newStatus = 'published';
+            }
+
+            $sanitizedParentName = app(AmazonVariantTitleResolver::class)->sanitizeAmazonTitle((string) ($product->name ?? ''));
+            if ($sanitizedParentName !== '' && $sanitizedParentName !== (string) ($product->name ?? '')) {
+                $product->name = $sanitizedParentName;
             }
 
             $product->stock_quantity = $newStock;

@@ -423,4 +423,63 @@ class AmazonVariantTitleAndValidationTest extends TestCase
         $this->assertCount(1, $flagged);
         $this->assertSame(2, $flagged[0]['variant_id']);
     }
+
+    public function test_iams_strips_amazon_pipe_subtitle_and_does_not_duplicate_equivalent_weight_suffix(): void
+    {
+        $dims = [
+            ['Beef & Rice', 'Chicken'],
+            ['5 Pound (Pack of 1)', '7 Pound (Pack of 1)', '15 Pound (Pack of 1)', '30 Pound (Pack of 1)', '38.5 Pound (Pack of 1)'],
+        ];
+
+        // 1. Raw Amazon title with pipe marketing subtitle + equivalent "5 lb" vs "5 Pound (Pack of 1)"
+        $res5lb = $this->resolver->resolve(
+            'IAMS Proactive Health Adult Minichunks Dry Dog Food, Beef & Rice, 5 lb | Real Beef #1 Ingredient, no fillers or Artificial Flavors, glucosamine & chondroitin, Supports Bones, Joints & Muscles',
+            'IAMS Proactive Health Adult Minichunks Dry Dog Food, Beef & Rice, 5 lb',
+            ['Beef & Rice', '5 Pound (Pack of 1)'],
+            $dims
+        );
+        $this->assertSame(
+            'IAMS Proactive Health Adult Minichunks Dry Dog Food, Beef & Rice, 5 lb',
+            $res5lb['title']
+        );
+
+        // 2. Previously saved dirty title with both pipe subtitle AND redundant trailing " - 30 Pound (Pack of 1)"
+        $res30lb = $this->resolver->resolve(
+            'IAMS Proactive Health Adult Minichunks Dry Dog Food, Beef & Rice, 30 lb | Real Beef #1 Ingredient, no fillers or Artificial Flavors, glucosamine & chondroitin, Supports Bones, Joints & Muscles - 30 Pound (Pack of 1)',
+            'IAMS Proactive Health Adult Minichunks Dry Dog Food, Beef & Rice, 5 lb',
+            ['Beef & Rice', '30 Pound (Pack of 1)'],
+            $dims
+        );
+        $this->assertSame(
+            'IAMS Proactive Health Adult Minichunks Dry Dog Food, Beef & Rice, 30 lb',
+            $res30lb['title']
+        );
+
+        // 3. Variant title with "7 lb. Bag" missing flavor "Chicken" keeps Chicken but drops redundant "7 Pound (Pack of 1)"
+        $res7lb = $this->resolver->resolve(
+            'IAMS Proactive Health Minichunks Premium Dry Dog Food, Adult Dog Food Dry Recipe, 7 lb. Bag - Chicken, 7 Pound (Pack of 1)',
+            'IAMS Proactive Health Adult Minichunks Dry Dog Food, Beef & Rice, 5 lb',
+            ['Chicken', '7 Pound (Pack of 1)'],
+            $dims
+        );
+        $this->assertSame(
+            'IAMS Proactive Health Minichunks Premium Dry Dog Food, Adult Dog Food Dry Recipe, 7 lb. Bag - Chicken',
+            $res7lb['title']
+        );
+
+        // 4. Short "Brand Model | Product Type" title must NOT be truncated
+        $this->assertSame(
+            'Sony WH-1000XM5 | Wireless Noise Canceling Headphones',
+            $this->resolver->sanitizeAmazonTitle('Sony WH-1000XM5 | Wireless Noise Canceling Headphones')
+        );
+
+        // 5. Multi-pack "(Pack of 2)" is NOT considered satisfied by bare "5 lb"
+        $resPack2 = $this->resolver->resolve(
+            'IAMS Proactive Health Adult Minichunks Dry Dog Food, Beef & Rice, 5 lb',
+            'IAMS Proactive Health Adult Minichunks Dry Dog Food, Beef & Rice, 5 lb',
+            ['Beef & Rice', '5 Pound (Pack of 2)'],
+            [['Beef & Rice'], ['5 Pound (Pack of 1)', '5 Pound (Pack of 2)']]
+        );
+        $this->assertStringContainsString('Pack of 2', $resPack2['title']);
+    }
 }

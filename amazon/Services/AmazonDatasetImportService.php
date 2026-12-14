@@ -1703,6 +1703,12 @@ class AmazonDatasetImportService
             $status,
             $creds
         ) {
+            $sanitizedMainTitle = app(\App\Services\AmazonVariantTitleResolver::class)
+                ->sanitizeAmazonTitle((string) ($item['title'] ?? ''));
+            if ($sanitizedMainTitle !== '') {
+                $item['title'] = $sanitizedMainTitle;
+            }
+
             $existingAmazonProduct = Product::where('amazon_asin', $asin)->first();
 
             if ($existingAmazonProduct && !empty($existingAmazonProduct->slug)) {

@@ -184,6 +184,12 @@ class AmazonImportService
             throw new Exception("Product details not found or title empty for Amazon item: {$asinOrUrl}");
         }
 
+        $sanitizedMainTitle = app(\App\Services\AmazonVariantTitleResolver::class)
+            ->sanitizeAmazonTitle((string) $amazonData['title']);
+        if ($sanitizedMainTitle !== '') {
+            $amazonData['title'] = $sanitizedMainTitle;
+        }
+
         return DB::transaction(function () use ($asinOrUrl, $amazonData, $profitMarginPercent, $categoryId, $defaultStock, $status, $affiliateTag, $markupType, $fixedMarkupAmount) {
             $asin = $amazonData['asin'] ?? $this->scraperService->extractAsin($asinOrUrl);
             $costPrice = (float) ($amazonData['price'] ?? 0.0);
