@@ -6,11 +6,12 @@ use App\Models\Product;
 use App\Models\ProductVariant;
 use App\Support\SyncClock;
 use Exception;
-use Illuminate\Http\Client\ConnectionException;
-use Illuminate\Http\Client\Response;
+use GuzzleHttp\Client;
+use GuzzleHttp\Exception\ConnectException;
+use GuzzleHttp\Promise\Utils;
 use Illuminate\Support\Facades\Cache;
-use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Log;
+use Psr\Http\Message\ResponseInterface;
 use Throwable;
 
 class AmazonCustomScraperService
@@ -22,14 +23,75 @@ class AmazonCustomScraperService
     ];
 
     public const BULK_CHUNK_SIZE = 10;
-    public const PRICE_STOCK_CHUNK_SIZE = 30;
+    public const PRICE_STOCK_CHUNK_SIZE = 10;
+    public const PRICE_STOCK_TIMEOUT_SECONDS = 45;
     public const MAX_VARIATIONS_LIMIT = 30;
 
     protected AmazonImportService $importService;
+    protected ?Client $httpClient = null;
+    protected ?string $httpClientBaseUrl = null;
 
     public function __construct(AmazonImportService $importService)
     {
         $this->importService = $importService;
+    }
+
+    /**
+     * Reuse a single persistent Keep-Alive Guzzle client across all outbound requests
+     * so DNS, TCP, and TLS connections are shared via persistent cURL handles.
+     */
+    protected function getHttpClient(): Client
+    {
+        $baseUrl = $this->getBaseUrl();
+        if ($this->httpClient !== null && $this->httpClientBaseUrl === $baseUrl) {
+            return $this->httpClient;
+        }
+
+        $curlOptions = [
+            CURLOPT_FORBID_REUSE => false,
+            CURLOPT_FRESH_CONNECT => false,
+        ];
+        if (defined('CURLOPT_TCP_KEEPALIVE')) {
+            $curlOptions[CURLOPT_TCP_KEEPALIVE] = 1;
+        }
+        if (defined('CURLOPT_TCP_KEEPIDLE')) {
+            $curlOptions[CURLOPT_TCP_KEEPIDLE] = 30;
+        }
+        if (defined('CURLOPT_TCP_KEEPINTVL')) {
+            $curlOptions[CURLOPT_TCP_KEEPINTVL] = 15;
+        }
+
+        $this->httpClient = new Client([
+            'base_uri' => $baseUrl . '/',
+            'http_errors' => false,
+            'headers' => [
+                'Accept' => 'application/json',
+                'Connection' => 'keep-alive',
+            ],
+            'curl' => $curlOptions,
+        ]);
+        $this->httpClientBaseUrl = $baseUrl;
+
+        return $this->httpClient;
+    }
+
+    /**
+     * Log X-Cache and X-Served-By response headers in debug logs when present.
+     */
+    protected function logScraperResponseHeaders(string $path, ResponseInterface $response, float $startedAt): void
+    {
+        $xCache = trim($response->getHeaderLine('X-Cache'));
+        $xServedBy = trim($response->getHeaderLine('X-Served-By'));
+        if ($xCache === '' && $xServedBy === '') {
+            return;
+        }
+
+        Log::debug("AmazonCustomScraperService {$path}", [
+            'status' => $response->getStatusCode(),
+            'x_cache' => $xCache !== '' ? $xCache : null,
+            'x_served_by' => $xServedBy !== '' ? $xServedBy : null,
+            'duration_ms' => round((microtime(true) - $startedAt) * 1000, 1),
+        ]);
     }
 
     public function getBaseUrl(): string
@@ -76,13 +138,17 @@ class AmazonCustomScraperService
     {
         $baseUrl = $this->getBaseUrl();
         try {
-            $response = Http::timeout(10)->acceptJson()->get("{$baseUrl}/health");
+            $startedAt = microtime(true);
+            $response = $this->getHttpClient()->get('health', ['timeout' => 10]);
+            $this->logScraperResponseHeaders('/health', $response, $startedAt);
+            $status = $response->getStatusCode();
+            $payload = json_decode((string) $response->getBody(), true);
             return [
-                'healthy' => $response->successful(),
-                'status_code' => $response->status(),
+                'healthy' => $status >= 200 && $status < 300,
+                'status_code' => $status,
                 'base_url' => $baseUrl,
                 'supported_countries' => self::SUPPORTED_COUNTRIES,
-                'payload' => $response->json(),
+                'payload' => is_array($payload) ? $payload : null,
             ];
         } catch (Throwable $e) {
             return [
@@ -96,12 +162,13 @@ class AmazonCustomScraperService
     }
 
     /**
-     * Execute a GET request against the self-hosted Amazon Scraper API with 502 retry & backoff.
+     * Execute a GET request against the self-hosted Amazon Scraper API with Keep-Alive reuse & 502 retry/backoff.
      */
     protected function requestGet(string $path, array $query = [], int $timeoutSeconds = 60, int $maxRetries = 2): array
     {
-        $url = $this->getBaseUrl() . '/' . ltrim($path, '/');
+        $relativePath = ltrim($path, '/');
         $filteredQuery = array_filter($query, fn ($v) => $v !== null && $v !== '');
+        $client = $this->getHttpClient();
 
         $attempt = 0;
         $lastException = null;
@@ -115,22 +182,25 @@ class AmazonCustomScraperService
             }
 
             try {
-                /** @var Response $response */
-                $response = Http::timeout($timeoutSeconds)
-                    ->acceptJson()
-                    ->get($url, $filteredQuery);
+                $startedAt = microtime(true);
+                $response = $client->get($relativePath, [
+                    'query' => $filteredQuery,
+                    'timeout' => $timeoutSeconds,
+                ]);
+                $this->logScraperResponseHeaders($path, $response, $startedAt);
 
-                $status = $response->status();
+                $status = $response->getStatusCode();
+                $bodyStr = (string) $response->getBody();
 
                 if ($status === 200) {
-                    $json = $response->json();
+                    $json = json_decode($bodyStr, true);
                     if (!is_array($json)) {
                         throw new Exception("Invalid JSON response received from Amazon Scraper API ({$path}).", 502);
                     }
                     return $json;
                 }
 
-                $errorMsg = $this->extractApiError($response);
+                $errorMsg = $this->extractApiError($status, $bodyStr);
 
                 // Retry on 502 (Amazon temporary block / CAPTCHA / upstream error)
                 if ($status === 502 && $attempt < $maxRetries) {
@@ -149,7 +219,7 @@ class AmazonCustomScraperService
                 }
 
                 throw new Exception("Amazon Scraper API error (HTTP {$status}): {$errorMsg}", $status >= 400 ? $status : 500);
-            } catch (ConnectionException $e) {
+            } catch (ConnectException $e) {
                 $lastException = $e;
                 if ($attempt < $maxRetries) {
                     $attempt++;
@@ -165,9 +235,9 @@ class AmazonCustomScraperService
         );
     }
 
-    protected function extractApiError(Response $response): string
+    protected function extractApiError(int $status, string $bodyStr): string
     {
-        $json = $response->json();
+        $json = json_decode($bodyStr, true);
         if (is_array($json)) {
             if (!empty($json['error']) && is_string($json['error'])) {
                 return $json['error'];
@@ -179,8 +249,8 @@ class AmazonCustomScraperService
                 return $json['detail'];
             }
         }
-        $body = trim($response->body());
-        return $body !== '' ? substr($body, 0, 250) : "HTTP {$response->status()}";
+        $body = trim($bodyStr);
+        return $body !== '' ? substr($body, 0, 250) : "HTTP {$status}";
     }
 
     /**
@@ -278,7 +348,7 @@ class AmazonCustomScraperService
 
     /**
      * Ultra-fast lightweight price, stock & Buy Box lookup via GET /products/price-stock
-     * (supports up to 30 comma-separated ASINs/URLs per call, ~1-2s latency).
+     * in parallel chunks of up to 10 ASINs over the shared Keep-Alive HTTP client (45s timeout).
      */
     public function fetchPriceStock(
         array $products,
@@ -298,15 +368,9 @@ class AmazonCustomScraperService
         $postalCode = isset($options['postal_code']) ? trim((string) $options['postal_code']) : '';
         $language = isset($options['language']) ? trim((string) $options['language']) : '';
         $chunks = array_chunk($cleaned, self::PRICE_STOCK_CHUNK_SIZE);
+        $timeoutSeconds = self::PRICE_STOCK_TIMEOUT_SECONDS;
 
-        $allResults = [];
-        $chunkErrors = [];
-
-        foreach ($chunks as $chunkIndex => $chunk) {
-            if ($chunkIndex > 0) {
-                usleep(500000); // 0.5s polite delay between 30-ASIN chunks
-            }
-
+        $buildQuery = function (array $chunk) use ($countryCode, $postalCode, $language, $options): array {
             $query = [
                 'products' => implode(',', $chunk),
                 'country' => $countryCode,
@@ -320,23 +384,109 @@ class AmazonCustomScraperService
             if (!empty($options['fresh'])) {
                 $query['fresh'] = 'true';
             }
+            return $query;
+        };
 
+        $allResults = [];
+        $chunkErrors = [];
+
+        // Fast path: single chunk (<= 10 ASINs)
+        if (count($chunks) === 1) {
             try {
-                $response = $this->requestGet('/products/price-stock', $query, 25, 2);
-                $items = $this->extractBulkItems($response);
-                foreach ($items as $item) {
+                $response = $this->requestGet('/products/price-stock', $buildQuery($chunks[0]), $timeoutSeconds, 2);
+                foreach ($this->extractBulkItems($response) as $item) {
                     $allResults[] = $item;
                 }
             } catch (Throwable $e) {
-                Log::warning("AmazonCustomScraperService price-stock chunk #{$chunkIndex} failed: {$e->getMessage()}", [
-                    'chunk' => $chunk,
+                Log::warning("AmazonCustomScraperService price-stock chunk #0 failed: {$e->getMessage()}", [
+                    'chunk' => $chunks[0],
                 ]);
                 $chunkErrors[] = [
-                    'chunk_index' => $chunkIndex,
-                    'products' => $chunk,
+                    'chunk_index' => 0,
+                    'products' => $chunks[0],
                     'error' => $e->getMessage(),
                 ];
             }
+
+            return [
+                'requested' => count($cleaned),
+                'chunks' => 1,
+                'results' => $allResults,
+                'chunk_errors' => $chunkErrors,
+            ];
+        }
+
+        // Parallel 10-ASIN chunks over the shared Keep-Alive Guzzle client
+        $client = $this->getHttpClient();
+        $promises = [];
+        $chunkQueries = [];
+        $startedAt = microtime(true);
+
+        foreach ($chunks as $chunkIndex => $chunk) {
+            $query = $buildQuery($chunk);
+            $chunkQueries[$chunkIndex] = $query;
+            $promises[$chunkIndex] = $client->getAsync('products/price-stock', [
+                'query' => $query,
+                'timeout' => $timeoutSeconds,
+            ]);
+        }
+
+        $settled = Utils::settle($promises)->wait();
+
+        foreach ($settled as $chunkIndex => $outcome) {
+            $chunk = $chunks[$chunkIndex];
+            $needsRetry = false;
+            $errMessage = null;
+
+            if (($outcome['state'] ?? '') === 'fulfilled' && ($outcome['value'] ?? null) instanceof ResponseInterface) {
+                /** @var ResponseInterface $resp */
+                $resp = $outcome['value'];
+                $this->logScraperResponseHeaders('/products/price-stock', $resp, $startedAt);
+                $status = $resp->getStatusCode();
+                $bodyStr = (string) $resp->getBody();
+
+                if ($status === 200) {
+                    $json = json_decode($bodyStr, true);
+                    if (is_array($json)) {
+                        foreach ($this->extractBulkItems($json) as $item) {
+                            $allResults[] = $item;
+                        }
+                        continue;
+                    }
+                    $needsRetry = true;
+                    $errMessage = 'Invalid JSON response received from Amazon Scraper API (/products/price-stock).';
+                } elseif ($status === 502) {
+                    $needsRetry = true;
+                    $errMessage = $this->extractApiError($status, $bodyStr);
+                } else {
+                    $errMessage = "HTTP {$status}: " . $this->extractApiError($status, $bodyStr);
+                }
+            } else {
+                $reason = $outcome['reason'] ?? null;
+                $errMessage = $reason instanceof Throwable ? $reason->getMessage() : 'Request failed';
+                $needsRetry = true;
+            }
+
+            if ($needsRetry) {
+                try {
+                    $retryJson = $this->requestGet('/products/price-stock', $chunkQueries[$chunkIndex], $timeoutSeconds, 1);
+                    foreach ($this->extractBulkItems($retryJson) as $item) {
+                        $allResults[] = $item;
+                    }
+                    continue;
+                } catch (Throwable $retryErr) {
+                    $errMessage = $retryErr->getMessage();
+                }
+            }
+
+            Log::warning("AmazonCustomScraperService price-stock chunk #{$chunkIndex} failed: {$errMessage}", [
+                'chunk' => $chunk,
+            ]);
+            $chunkErrors[] = [
+                'chunk_index' => $chunkIndex,
+                'products' => $chunk,
+                'error' => $errMessage ?? 'Unknown error',
+            ];
         }
 
         return [
@@ -345,6 +495,124 @@ class AmazonCustomScraperService
             'results' => $allResults,
             'chunk_errors' => $chunkErrors,
         ];
+    }
+
+    /**
+     * Extract up to $limit unique valid HTTP(S) image URLs from a raw scraper payload.
+     *
+     * @return array<int, string>
+     */
+    public function extractImageUrls(array $raw, int $limit = 8): array
+    {
+        $urls = [];
+        if (!empty($raw['images']) && is_array($raw['images'])) {
+            foreach ($raw['images'] as $img) {
+                $url = '';
+                if (is_string($img)) {
+                    $url = trim($img);
+                } elseif (is_array($img)) {
+                    $url = trim((string) ($img['large'] ?? $img['hiRes'] ?? $img['link'] ?? $img['thumbnail'] ?? ''));
+                }
+                if ($url !== '' && str_starts_with($url, 'http')) {
+                    $urls[] = $url;
+                }
+            }
+        }
+        $mainImage = is_string($raw['image'] ?? null) ? trim($raw['image']) : '';
+        if ($mainImage !== '' && str_starts_with($mainImage, 'http')) {
+            array_unshift($urls, $mainImage);
+        }
+
+        return array_slice(array_values(array_unique($urls)), 0, max(1, $limit));
+    }
+
+    /**
+     * Fetch gallery image URLs for a single child variant ASIN via cached GET /products/details
+     * over the shared Keep-Alive HTTP client.
+     *
+     * @return array<int, string>
+     */
+    public function fetchVariantGalleryImages(string $asin, ?string $country = 'US', array $options = []): array
+    {
+        $cleanAsin = strtoupper(trim($asin));
+        if ($cleanAsin === '') {
+            return [];
+        }
+
+        try {
+            $raw = $this->fetchProductDetails($cleanAsin, $country, array_merge($options, [
+                'timeout' => (int) ($options['timeout'] ?? 20),
+            ]));
+            return $this->extractImageUrls($raw, (int) ($options['limit'] ?? 8));
+        } catch (Throwable $e) {
+            Log::debug("AmazonCustomScraperService gallery fetch skipped for {$cleanAsin}: {$e->getMessage()}");
+            return [];
+        }
+    }
+
+    /**
+     * Fetch gallery image URLs for multiple child variant ASINs concurrently (10-ASIN batches)
+     * via cached GET /products/details over the shared Keep-Alive HTTP client.
+     *
+     * @param  array<int, string>  $asins
+     * @return array<string, array<int, string>>
+     */
+    public function fetchVariantGalleryImagesBatch(array $asins, ?string $country = 'US', array $options = []): array
+    {
+        $cleaned = array_values(array_unique(array_filter(array_map(
+            fn ($a) => strtoupper(trim((string) $a)),
+            $asins
+        ))));
+        if (empty($cleaned)) {
+            return [];
+        }
+
+        $countryCode = $this->sanitizeCountry($country);
+        $postalCode = isset($options['postal_code']) ? trim((string) $options['postal_code']) : '';
+        $limit = max(1, (int) ($options['limit'] ?? 8));
+        $timeout = (int) ($options['timeout'] ?? 25);
+        $client = $this->getHttpClient();
+
+        $result = [];
+        foreach (array_chunk($cleaned, self::BULK_CHUNK_SIZE) as $chunk) {
+            $promises = [];
+            $startedAt = microtime(true);
+            foreach ($chunk as $asin) {
+                $query = [
+                    'product' => $asin,
+                    'country' => $countryCode,
+                ];
+                if ($postalCode !== '') {
+                    $query['postal_code'] = $postalCode;
+                }
+                $promises[$asin] = $client->getAsync('products/details', [
+                    'query' => $query,
+                    'timeout' => $timeout,
+                ]);
+            }
+
+            $settled = Utils::settle($promises)->wait();
+            foreach ($settled as $asin => $outcome) {
+                if (($outcome['state'] ?? '') !== 'fulfilled' || !($outcome['value'] ?? null) instanceof ResponseInterface) {
+                    continue;
+                }
+                /** @var ResponseInterface $resp */
+                $resp = $outcome['value'];
+                $this->logScraperResponseHeaders('/products/details', $resp, $startedAt);
+                if ($resp->getStatusCode() !== 200) {
+                    continue;
+                }
+                $json = json_decode((string) $resp->getBody(), true);
+                if (is_array($json)) {
+                    $imgs = $this->extractImageUrls($json, $limit);
+                    if (!empty($imgs)) {
+                        $result[$asin] = $imgs;
+                    }
+                }
+            }
+        }
+
+        return $result;
     }
 
     /**
@@ -822,6 +1090,14 @@ class AmazonCustomScraperService
                 ? $priceSource
                 : (isset($vp['price_source']) && is_string($vp['price_source']) ? trim($vp['price_source']) : null);
 
+            $vImages = $this->extractImageUrls(is_array($vp) ? $vp : [], 8);
+            if (empty($vImages) && $isCurrent && !empty($images)) {
+                $vImages = array_slice($images, 0, 8);
+            } elseif ($vImage !== '' && !in_array($vImage, $vImages, true)) {
+                array_unshift($vImages, $vImage);
+                $vImages = array_slice($vImages, 0, 8);
+            }
+
             $variants[] = [
                 'id' => $vAsin,
                 'asin' => $vAsin,
@@ -836,6 +1112,7 @@ class AmazonCustomScraperService
                 'has_buybox' => $vHasBuybox,
                 'price_source' => $vPriceSource,
                 'image' => $vImage !== '' ? $vImage : null,
+                'images' => !empty($vImages) ? $vImages : null,
                 'link' => $vp['link'] ?? null,
                 'is_current' => $isCurrent,
                 'price_fetched' => $vPriceFetched,
@@ -858,6 +1135,7 @@ class AmazonCustomScraperService
                 'has_buybox' => $hasBuybox,
                 'price_source' => $priceSource,
                 'image' => $images[0] ?? null,
+                'images' => !empty($images) ? array_slice($images, 0, 8) : null,
                 'link' => (string) ($raw['link'] ?? "https://www.amazon.com/dp/{$asin}"),
                 'is_current' => true,
                 'price_fetched' => true,
@@ -1031,6 +1309,36 @@ class AmazonCustomScraperService
             $normalized['stock'] = 0;
         }
 
+        // Populate per-variant gallery images for child variants missing a full gallery (up to 20 ASINs, cached)
+        if (!empty($normalized['variants']) && is_array($normalized['variants'])) {
+            $needGalleryAsins = [];
+            foreach ($normalized['variants'] as $v) {
+                $vAsin = strtoupper(trim((string) ($v['asin'] ?? '')));
+                $existingGallery = is_array($v['images'] ?? null) ? $v['images'] : [];
+                if ($vAsin !== '' && count($existingGallery) < 2) {
+                    $needGalleryAsins[] = $vAsin;
+                }
+            }
+            $needGalleryAsins = array_slice(array_values(array_unique($needGalleryAsins)), 0, 20);
+            if (!empty($needGalleryAsins)) {
+                $galleryMap = $this->fetchVariantGalleryImagesBatch($needGalleryAsins, $options['country'] ?? 'US', [
+                    'postal_code' => $options['postal_code'] ?? null,
+                    'limit' => 8,
+                    'timeout' => 20,
+                ]);
+                foreach ($normalized['variants'] as &$v) {
+                    $vAsin = strtoupper(trim((string) ($v['asin'] ?? '')));
+                    if ($vAsin !== '' && !empty($galleryMap[$vAsin])) {
+                        $v['images'] = $galleryMap[$vAsin];
+                        if (empty($v['image'])) {
+                            $v['image'] = $galleryMap[$vAsin][0];
+                        }
+                    }
+                }
+                unset($v);
+            }
+        }
+
         $product = $this->importService->persistNormalizedProduct(
             $normalized,
             $productOrAsin,
@@ -1142,6 +1450,36 @@ class AmazonCustomScraperService
                 }
             }
             unset($v);
+        }
+
+        // Step 2b: Populate per-variant gallery images for child variants missing a full gallery (up to 20 ASINs, cached)
+        if (!empty($normalized['variants']) && is_array($normalized['variants'])) {
+            $needGalleryAsins = [];
+            foreach ($normalized['variants'] as $v) {
+                $vAsin = strtoupper(trim((string) ($v['asin'] ?? '')));
+                $existingGallery = is_array($v['images'] ?? null) ? $v['images'] : [];
+                if ($vAsin !== '' && count($existingGallery) < 2) {
+                    $needGalleryAsins[] = $vAsin;
+                }
+            }
+            $needGalleryAsins = array_slice(array_values(array_unique($needGalleryAsins)), 0, 20);
+            if (!empty($needGalleryAsins)) {
+                $galleryMap = $this->fetchVariantGalleryImagesBatch($needGalleryAsins, $country, [
+                    'postal_code' => $postalCode,
+                    'limit' => 8,
+                    'timeout' => 20,
+                ]);
+                foreach ($normalized['variants'] as &$v) {
+                    $vAsin = strtoupper(trim((string) ($v['asin'] ?? '')));
+                    if ($vAsin !== '' && !empty($galleryMap[$vAsin])) {
+                        $v['images'] = $galleryMap[$vAsin];
+                        if (empty($v['image'])) {
+                            $v['image'] = $galleryMap[$vAsin][0];
+                        }
+                    }
+                }
+                unset($v);
+            }
         }
 
         // Step 3: Persist into DB (updates details, adds new variants, soft-disables removed variants)

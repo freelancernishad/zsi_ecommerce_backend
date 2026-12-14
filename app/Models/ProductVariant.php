@@ -22,6 +22,7 @@ class ProductVariant extends Model
         'color', 
         'size', 
         'image',
+        'images',
         'price_adjustment',
         'cj_vid',
         'cj_variant_sku',
@@ -35,6 +36,10 @@ class ProductVariant extends Model
         'alibaba_sku_id',
         'alibaba_variant_sku',
         'supplier_shipping_cost',
+    ];
+
+    protected $casts = [
+        'images' => 'array',
     ];
 
     public function product()

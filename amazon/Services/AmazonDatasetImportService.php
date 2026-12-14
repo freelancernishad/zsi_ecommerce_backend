@@ -1985,6 +1985,20 @@ class AmazonDatasetImportService
                         }
                     }
 
+                    $vImages = [];
+                    if (!empty($v['images']) && is_array($v['images'])) {
+                        foreach ($v['images'] as $gImg) {
+                            $gUrl = is_string($gImg) ? trim($gImg) : '';
+                            if ($gUrl !== '' && str_starts_with($gUrl, 'http')) {
+                                $vImages[] = $gUrl;
+                            }
+                        }
+                    }
+                    if (!empty($vImage) && str_starts_with((string) $vImage, 'http') && !in_array($vImage, $vImages, true)) {
+                        array_unshift($vImages, (string) $vImage);
+                    }
+                    $vImages = array_slice(array_values(array_unique($vImages)), 0, 8);
+
                     $payload = [
                         'combination_label' => $vLabel,
                         'title' => $vProductTitle,
@@ -1996,6 +2010,7 @@ class AmazonDatasetImportService
                         'color' => $vColor,
                         'size' => $vSize,
                         'image' => $vImage,
+                        'images' => count($vImages) > 1 ? $vImages : null,
                         'amazon_asin' => $vAsin,
                         'amazon_variant_sku' => $vSku,
                     ];
@@ -2029,6 +2044,9 @@ class AmazonDatasetImportService
                         }
                         if (empty($payload['image']) && !empty($matched->image)) {
                             $payload['image'] = $matched->image;
+                        }
+                        if (empty($payload['images']) && !empty($matched->images)) {
+                            $payload['images'] = $matched->images;
                         }
                         $matched->update($payload);
                         $keptIds[] = $matched->id;

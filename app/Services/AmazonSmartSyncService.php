@@ -624,7 +624,7 @@ class AmazonSmartSyncService
                     $batchData = [];
                     foreach (array_chunk($asins, $chunkSize) as $asinSubChunk) {
                         $subRes = match ($provider) {
-                            'custom_scraper_api' => $this->fetchBatchViaCustomScraperApi($asinSubChunk, $config),
+                            'custom_scraper_api' => $this->fetchBatchViaCustomScraperApi($asinSubChunk, $config, true),
                             'paapi' => $this->fetchBatchViaPaApi($asinSubChunk, $config),
                             'keepa' => $this->fetchBatchViaKeepa($asinSubChunk, $config),
                             'brightdata_dataset' => $this->fetchBatchViaBrightDataDataset($asinSubChunk, $config),
@@ -1073,19 +1073,25 @@ class AmazonSmartSyncService
     }
 
     /**
-     * Fetch batch of up to 30 ASINs via Self-Hosted Amazon Scraper API (GET /products/price-stock).
-     * Ultra-fast (~1.3s) lightweight endpoint returning price, stock, max_quantity, and has_buybox.
+     * Fetch batch of ASINs via Self-Hosted Amazon Scraper API (GET /products/price-stock)
+     * in parallel 10-ASIN chunks over a persistent Keep-Alive HTTP client.
+     * Omits `fresh=true` on normal detail-view syncs so cached hits return in ~0.3s;
+     * passes `fresh=true` only for scheduled jobs or explicit manual refreshes.
      */
-    protected function fetchBatchViaCustomScraperApi(array $asins, array $config): array
+    protected function fetchBatchViaCustomScraperApi(array $asins, array $config, bool $fresh = false): array
     {
         $customScraper = app(\Amazon\Services\AmazonCustomScraperService::class);
         $postalCode = trim((string) ($config['us_zip_code'] ?? '11372')) ?: '11372';
         $defaultStock = max(1, (int) ($config['default_stock'] ?? 20));
 
-        $bulk = $customScraper->fetchPriceStock($asins, 'US', [
+        $options = [
             'postal_code' => $postalCode,
-            'fresh' => true,
-        ]);
+        ];
+        if ($fresh) {
+            $options['fresh'] = true;
+        }
+
+        $bulk = $customScraper->fetchPriceStock($asins, 'US', $options);
 
         $map = [];
         foreach (($bulk['results'] ?? []) as $raw) {
@@ -1740,27 +1746,55 @@ class AmazonSmartSyncService
     }
 
     /**
+     * Lazily fetch and persist per-variant gallery images (once per variant) for non-base child ASINs
+     * so selecting a child variant displays all of its Amazon gallery photos instead of just 1 thumbnail.
+     */
+    protected function ensureVariantGalleryImages(Product $product, \App\Models\ProductVariant $variant, array $config): bool
+    {
+        $existing = is_array($variant->images) ? $variant->images : [];
+        if (count($existing) >= 2) {
+            return false;
+        }
+
+        $parentAsin = strtoupper(trim((string) $product->amazon_asin));
+        $vAsin = strtoupper(trim((string) ($variant->amazon_asin ?? '')));
+        if ($vAsin === '' || $vAsin === $parentAsin) {
+            return false;
+        }
+
+        $tenant = $this->tenantCachePrefix();
+        $attemptKey = "{$tenant}_variant_gallery_checked_{$variant->id}";
+        if (Cache::has($attemptKey)) {
+            return false;
+        }
+        Cache::put($attemptKey, true, now()->addHours(6));
+
+        $postalCode = trim((string) ($config['us_zip_code'] ?? '11372')) ?: '11372';
+        $gallery = app(\Amazon\Services\AmazonCustomScraperService::class)->fetchVariantGalleryImages($vAsin, 'US', [
+            'postal_code' => $postalCode,
+            'limit' => 8,
+            'timeout' => 15,
+        ]);
+
+        if (count($gallery) >= 2) {
+            $variant->images = $gallery;
+            if (empty($variant->image)) {
+                $variant->image = $gallery[0];
+            }
+            $variant->save();
+            return true;
+        }
+
+        return false;
+    }
+
+    /**
      * On-demand fast sync for a single clicked Amazon variant if Stage 2 hasn't finished yet.
      */
     protected function syncSingleVariantOnDetailView(Product $product, array $config, int $variantId): array
     {
         $tenant = $this->tenantCachePrefix();
         $cooldownHours = $this->resolveDetailViewCooldownHours($config);
-        if (
-            Cache::has("{$tenant}_detail_view_sync_recent_{$product->id}")
-            || SyncClock::isFresh($product->amazon_synced_at, $cooldownHours)
-        ) {
-            return [
-                'synced' => false,
-                'fresh' => true,
-                'reason' => 'recently_synced',
-                'stage' => 'variant',
-                'has_remaining' => false,
-                'cooldown_hours' => $cooldownHours,
-                'synced_variant_ids' => [$variantId],
-            ];
-        }
-
         $variant = $product->variants()->find($variantId);
         if (!$variant) {
             return [
@@ -1771,16 +1805,35 @@ class AmazonSmartSyncService
             ];
         }
 
+        if (
+            Cache::has("{$tenant}_detail_view_sync_recent_{$product->id}")
+            || SyncClock::isFresh($product->amazon_synced_at, $cooldownHours)
+        ) {
+            $galleryAdded = $this->ensureVariantGalleryImages($product, $variant, $config);
+            return [
+                'synced' => $galleryAdded,
+                'fresh' => true,
+                'reason' => $galleryAdded ? 'variant_gallery_populated' : 'recently_synced',
+                'stage' => 'variant',
+                'has_remaining' => false,
+                'changes_detected' => $galleryAdded,
+                'cooldown_hours' => $cooldownHours,
+                'synced_variant_ids' => [$variantId],
+            ];
+        }
+
         $parentAsin = strtoupper(trim((string) $product->amazon_asin));
         $targetAsin = strtoupper(trim((string) ($variant->amazon_asin ?: $parentAsin)));
 
         if (Cache::has("{$tenant}_detail_view_asin_recent_{$product->id}_{$targetAsin}")) {
+            $galleryAdded = $this->ensureVariantGalleryImages($product, $variant, $config);
             return [
-                'synced' => false,
+                'synced' => $galleryAdded,
                 'fresh' => true,
-                'reason' => 'variant_recently_synced',
+                'reason' => $galleryAdded ? 'variant_gallery_populated' : 'variant_recently_synced',
                 'stage' => 'variant',
                 'has_remaining' => false,
+                'changes_detected' => $galleryAdded,
                 'synced_asins' => [$targetAsin],
                 'synced_variant_ids' => $this->resolveSyncedVariantIds($product, [$targetAsin]),
             ];
@@ -1830,6 +1883,7 @@ class AmazonSmartSyncService
             }
 
             $updateRes = $this->applyVariantPriceStockMap($product, $asinDataMap, $config, false);
+            $this->ensureVariantGalleryImages($product, $variant->fresh() ?? $variant, $config);
             $product->syncLowestVariantPrice();
             $syncedAsins = array_keys($asinDataMap);
             $syncedVariantIds = $this->resolveSyncedVariantIds($product, $syncedAsins);
@@ -2912,7 +2966,7 @@ class AmazonSmartSyncService
         $start = microtime(true);
 
         $data = match ($provider) {
-            'custom_scraper_api' => ($this->fetchBatchViaCustomScraperApi([$asin], $config))[$asin] ?? null,
+            'custom_scraper_api' => ($this->fetchBatchViaCustomScraperApi([$asin], $config, true))[$asin] ?? null,
             'paapi' => ($this->fetchBatchViaPaApi([$asin], $config))[$asin] ?? null,
             'keepa' => ($this->fetchBatchViaKeepa([$asin], $config))[$asin] ?? null,
             'brightdata_dataset' => ($this->fetchBatchViaBrightDataDataset([$asin], $config))[$asin] ?? null,
