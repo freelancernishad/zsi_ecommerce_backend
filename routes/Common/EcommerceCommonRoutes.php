@@ -30,6 +30,12 @@ Route::prefix('ecommerce')->group(function () {
     Route::get('pages/{slug}', [\App\Http\Controllers\Admin\Pages\PageController::class, 'getBySlug']);
     Route::get('page-meta', [\App\Http\Controllers\Ecommerce\EcommercePageSeoController::class, 'showByPath']);
     Route::post('page-meta/discover', [\App\Http\Controllers\Ecommerce\EcommercePageSeoController::class, 'autoDiscover']);
+
+    // Multi-Tenant Dynamic Sitemap & Robots.txt Routes
+    Route::get('sitemap-index', [\App\Http\Controllers\Ecommerce\EcommerceSeoFilesController::class, 'sitemapIndex']);
+    Route::get('sitemap-section/{section}', [\App\Http\Controllers\Ecommerce\EcommerceSeoFilesController::class, 'sitemapSection']);
+    Route::get('html-sitemap', [\App\Http\Controllers\Ecommerce\EcommerceSeoFilesController::class, 'htmlSitemap']);
+    Route::get('robots-txt', [\App\Http\Controllers\Ecommerce\EcommerceSeoFilesController::class, 'robotsTxt']);
     Route::post('account-deletion-request', [\App\Http\Controllers\Common\SupportAndConnect\ContactMessageController::class, 'send'])
         ->middleware('throttle:5,1');
 });

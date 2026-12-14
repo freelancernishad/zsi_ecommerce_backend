@@ -134,6 +134,10 @@ class AdminSiteSettingController extends Controller
             }
         }
 
+        if (in_array($group, ['sitemap', 'robots'], true)) {
+            app(\App\Services\TenantSitemapService::class)->clearCache();
+        }
+
         return response()->json([
             'success' => true,
             'message' => 'Settings updated successfully.',

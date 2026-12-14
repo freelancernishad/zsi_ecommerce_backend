@@ -41,6 +41,13 @@ Route::prefix('admin/settings')->middleware(AuthenticateAdmin::class)->group(fun
     Route::delete('/page-meta/{id}', [\App\Http\Controllers\Admin\Settings\AdminPageSeoMetaController::class, 'destroy']);
     Route::post('/page-meta/sync', [\App\Http\Controllers\Admin\Settings\AdminPageSeoMetaController::class, 'sync']);
 
+    // Multi-Tenant Dynamic Sitemap & Robots.txt Admin Routes
+    Route::get('/sitemap', [\App\Http\Controllers\Admin\Settings\AdminSeoFilesController::class, 'getSitemap']);
+    Route::post('/sitemap', [\App\Http\Controllers\Admin\Settings\AdminSeoFilesController::class, 'saveSitemap']);
+    Route::post('/sitemap/regenerate', [\App\Http\Controllers\Admin\Settings\AdminSeoFilesController::class, 'regenerateSitemap']);
+    Route::get('/robots', [\App\Http\Controllers\Admin\Settings\AdminSeoFilesController::class, 'getRobots']);
+    Route::post('/robots', [\App\Http\Controllers\Admin\Settings\AdminSeoFilesController::class, 'saveRobots']);
+
     // Inventory Auto-Sync & Stock Monitoring Routes
     Route::prefix('inventory-sync')->group(function () {
         Route::get('/status', [\App\Http\Controllers\Admin\InventorySyncController::class, 'status']);

@@ -30,6 +30,8 @@ class EcommerceSettingController extends Controller
             'payments',
             'shipping',
             'tax_sources',
+            'sitemap',
+            'robots',
         ];
 
         if (!in_array((string) $group, $allowedPublicGroups, true)) {
