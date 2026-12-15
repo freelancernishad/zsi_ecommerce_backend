@@ -144,6 +144,7 @@ class AmazonManualSmartSyncJobService
         $saved = $this->saveJobState($state, $tenant);
 
         RunAmazonSmartSyncJob::dispatch($jobId, $limit, $tier, $force, $tenant, $mode);
+        $this->spawnImmediateBackgroundRunner($jobId, $tenant);
 
         return [
             'already_running' => false,
@@ -202,6 +203,7 @@ class AmazonManualSmartSyncJobService
             $tenant,
             (string) ($saved['mode'] ?? 'full')
         );
+        $this->spawnImmediateBackgroundRunner((string) $saved['job_id'], $tenant);
 
         return $saved;
     }
@@ -488,8 +490,8 @@ class AmazonManualSmartSyncJobService
             }
 
             $queuedTs = !empty($data['queued_at']) ? strtotime((string) $data['queued_at']) : 0;
-            // Give queue:work 15 seconds to pick it up first
-            if ($queuedTs && (time() - $queuedTs) < 15) {
+            // Give queue:work or immediate background runner 5 seconds to pick it up first
+            if ($queuedTs && (time() - $queuedTs) < 5) {
                 continue;
             }
 
@@ -521,5 +523,89 @@ class AmazonManualSmartSyncJobService
                 }
             }
         }
+    }
+
+    /**
+     * Immediately launch a detached CLI background process so manual sync starts
+     * within ~1 second on cPanel and localhost without waiting for cron or queue:work.
+     * Protected by exclusive per-tenant Cache::lock in processJob().
+     */
+    protected function spawnImmediateBackgroundRunner(string $jobId, string $tenantDb): bool
+    {
+        $phpBinary = $this->getPhpCliBinary();
+        $artisanPath = base_path('artisan');
+        $safeJobId = preg_replace('/[^a-zA-Z0-9_-]/', '', $jobId);
+        $safeTenant = preg_replace('/[^a-zA-Z0-9_-]/', '', $tenantDb);
+        if ($safeJobId === '' || $safeTenant === '') {
+            return false;
+        }
+
+        $cmd = sprintf(
+            '%s %s amazon:run-manual-sync %s %s',
+            escapeshellarg($phpBinary),
+            escapeshellarg($artisanPath),
+            escapeshellarg($safeJobId),
+            escapeshellarg($safeTenant)
+        );
+
+        $disabled = array_map('trim', explode(',', (string) (ini_get('disable_functions') ?: '')));
+
+        try {
+            if (str_starts_with(strtoupper(PHP_OS), 'WIN')) {
+                if (!in_array('popen', $disabled, true) && function_exists('popen')) {
+                    $winCmd = "\"{$phpBinary}\" \"{$artisanPath}\" amazon:run-manual-sync {$safeJobId} {$safeTenant}";
+                    @pclose(@popen("start \"\" /B {$winCmd}", 'r'));
+                    return true;
+                }
+            } else {
+                if (!in_array('exec', $disabled, true) && function_exists('exec')) {
+                    @exec("{$cmd} > /dev/null 2>&1 &");
+                    return true;
+                } elseif (!in_array('shell_exec', $disabled, true) && function_exists('shell_exec')) {
+                    @shell_exec("{$cmd} > /dev/null 2>&1 &");
+                    return true;
+                } elseif (!in_array('popen', $disabled, true) && function_exists('popen')) {
+                    @pclose(@popen("{$cmd} > /dev/null 2>&1 &", 'r'));
+                    return true;
+                }
+            }
+        } catch (\Throwable $e) {
+            Log::warning("spawnImmediateBackgroundRunner ({$safeJobId}) failed: " . $e->getMessage());
+        }
+
+        return false;
+    }
+
+    /**
+     * Resolve the proper PHP CLI binary executable (avoids php-fpm / lsphp on cPanel).
+     */
+    protected function getPhpCliBinary(): string
+    {
+        $phpBinary = PHP_BINARY;
+
+        if (preg_match('/fpm|cgi|lsphp/i', $phpBinary)) {
+            if (defined('PHP_BINDIR') && file_exists(PHP_BINDIR . '/php') && is_executable(PHP_BINDIR . '/php')) {
+                return PHP_BINDIR . '/php';
+            }
+
+            $candidates = [
+                '/usr/local/bin/php',
+                '/usr/bin/php',
+                '/usr/local/bin/ea-php83',
+                '/usr/local/bin/ea-php82',
+                '/usr/local/bin/ea-php81',
+                '/usr/local/bin/ea-php80',
+            ];
+
+            foreach ($candidates as $candidate) {
+                if (file_exists($candidate) && is_executable($candidate)) {
+                    return $candidate;
+                }
+            }
+
+            return 'php';
+        }
+
+        return $phpBinary;
     }
 }
