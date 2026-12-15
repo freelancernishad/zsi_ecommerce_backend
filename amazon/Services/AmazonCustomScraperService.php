@@ -597,6 +597,9 @@ class AmazonCustomScraperService
             if ($postalCode !== '') {
                 $query['postal_code'] = $postalCode;
             }
+            if (!empty($options['fresh'])) {
+                $query['fresh'] = 'true';
+            }
 
             try {
                 $json = $this->requestGet('/products/details', $query, $timeout, 1);
@@ -1414,13 +1417,18 @@ class AmazonCustomScraperService
     protected function buildDescriptionHtml(array $raw): string
     {
         $parts = [];
+        $escapeText = static function (string $text): string {
+            $decoded = html_entity_decode(html_entity_decode($text, ENT_QUOTES | ENT_HTML5, 'UTF-8'), ENT_QUOTES | ENT_HTML5, 'UTF-8');
+            // Escape <, >, & safely without turning apostrophes/quotes into &#039; / &quot;
+            return htmlspecialchars($decoded, ENT_NOQUOTES | ENT_SUBSTITUTE, 'UTF-8');
+        };
 
         if (!empty($raw['bullets']) && is_array($raw['bullets'])) {
             $liItems = [];
             foreach ($raw['bullets'] as $bullet) {
                 $b = trim((string) $bullet);
                 if ($b !== '' && !preg_match('/^the\s+information\s+below\s+is\s+per-?pack\s+only$/i', $b)) {
-                    $liItems[] = '<li>' . e($b) . '</li>';
+                    $liItems[] = '<li>' . $escapeText($b) . '</li>';
                 }
             }
             if (!empty($liItems)) {
@@ -1429,8 +1437,9 @@ class AmazonCustomScraperService
         }
 
         $desc = trim((string) ($raw['description'] ?? ''));
+        $desc = trim((string) preg_replace('/^(?:Product\s+)?Description\s*:?\s*/i', '', $desc));
         if ($desc !== '') {
-            $parts[] = '<p>' . nl2br(e($desc)) . '</p>';
+            $parts[] = '<p>' . nl2br($escapeText($desc)) . '</p>';
         }
 
         return implode("\n", $parts);
@@ -1646,7 +1655,8 @@ class AmazonCustomScraperService
                 $detailsMap = $this->fetchVariantDetailsBatch($detailTargetAsins, $country, [
                     'postal_code' => $postalCode,
                     'limit' => 8,
-                    'timeout' => 25,
+                    'timeout' => 30,
+                    'fresh' => true,
                 ]);
                 foreach ($normalized['variants'] as &$v) {
                     $vAsin = strtoupper(trim((string) ($v['asin'] ?? '')));
@@ -1663,11 +1673,9 @@ class AmazonCustomScraperService
                         $v['stock'] = 0;
                         continue;
                     }
-                    if (!empty($det['images']) && count($det['images']) > count(is_array($v['images'] ?? null) ? $v['images'] : [])) {
+                    if (!empty($det['images'])) {
                         $v['images'] = $det['images'];
-                        if (empty($v['image'])) {
-                            $v['image'] = $det['images'][0];
-                        }
+                        $v['image'] = $det['images'][0];
                     }
                     if (!empty($det['description'])) {
                         $v['description'] = $det['description'];
@@ -1675,22 +1683,22 @@ class AmazonCustomScraperService
                     if (!empty($det['aplus_description'])) {
                         $v['aplus_description'] = $det['aplus_description'];
                     }
-                    if (!empty($det['title']) && empty($v['product_title'])) {
+                    if (!empty($det['title'])) {
                         $v['product_title'] = $det['title'];
                     }
-                    if (!empty($det['rating']) && empty($v['rating'])) {
+                    if (!empty($det['rating'])) {
                         $v['rating'] = $det['rating'];
                     }
-                    if (isset($det['review_count']) && $det['review_count'] !== null && ($v['review_count'] ?? null) === null) {
+                    if (isset($det['review_count']) && $det['review_count'] !== null) {
                         $v['review_count'] = $det['review_count'];
                     }
-                    if (!empty($det['rating_scope']) && empty($v['rating_scope'])) {
+                    if (!empty($det['rating_scope'])) {
                         $v['rating_scope'] = $det['rating_scope'];
                     }
-                    if (!empty($det['weight']) && empty($v['weight'])) {
+                    if (!empty($det['weight'])) {
                         $v['weight'] = $det['weight'];
                     }
-                    if (!empty($det['dimensions']) && empty($v['dimensions'])) {
+                    if (!empty($det['dimensions'])) {
                         $v['dimensions'] = $det['dimensions'];
                     }
                     if (!empty($det['availability_text'])) {
