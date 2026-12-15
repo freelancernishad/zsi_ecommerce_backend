@@ -346,12 +346,30 @@ class AmazonSyncSettingsController extends Controller
      */
     public function syncProducts(Request $request)
     {
+        $isBackground = $request->boolean('background', false);
         $validated = $request->validate([
-            'product_ids' => 'required|array|min:1|max:50',
+            'product_ids' => $isBackground ? 'required|array|min:1|max:500' : 'required|array|min:1|max:50',
             'product_ids.*' => 'integer',
         ]);
 
         try {
+            if ($isBackground) {
+                $ids = array_values(array_unique(array_map('intval', $validated['product_ids'])));
+                $result = $this->manualJobService->enqueue(count($ids), 'all', true, null, 'full', $ids);
+                $job = $result['job'];
+                $alreadyRunning = (bool) ($result['already_running'] ?? false);
+
+                return response()->json([
+                    'success' => true,
+                    'queued' => true,
+                    'already_running' => $alreadyRunning,
+                    'message' => $alreadyRunning
+                        ? 'A background Amazon sync batch is already running. Pause or cancel it first.'
+                        : "Queued " . count($ids) . " Amazon product(s) for background full resync (safe to reload or close tab).",
+                    'data' => $job,
+                ], 202);
+            }
+
             $summary = $this->smartSyncService->syncSpecificProducts($validated['product_ids']);
             return response()->json([
                 'success' => true,

@@ -897,7 +897,8 @@ class AmazonSmartSyncService
         bool $ignoreStaleness = false,
         ?callable $onProgress = null,
         ?callable $controlCheck = null,
-        array $excludeProductIds = []
+        array $excludeProductIds = [],
+        array $targetProductIds = []
     ): array {
         @set_time_limit(900);
         $config = $this->getConfig();
@@ -932,13 +933,29 @@ class AmazonSmartSyncService
             return $summary;
         }
 
-        $fetchCount = $batchLimit + count($excludeProductIds);
-        $products = $this->selectEligibleProducts($config, $fetchCount, $tier, $ignoreStaleness);
-        if (!empty($excludeProductIds)) {
-            $excludeSet = array_flip(array_map('intval', $excludeProductIds));
-            $products = $products->reject(fn($p) => isset($excludeSet[(int) $p->id]))->take($batchLimit)->values();
+        if (!empty($targetProductIds)) {
+            $cleanTargetIds = array_values(array_unique(array_filter(array_map('intval', $targetProductIds))));
+            if (!empty($excludeProductIds)) {
+                $excludeSet = array_flip(array_map('intval', $excludeProductIds));
+                $cleanTargetIds = array_values(array_filter($cleanTargetIds, fn($id) => !isset($excludeSet[$id])));
+            }
+            $products = Product::whereIn('id', $cleanTargetIds)
+                ->where('is_amazon_product', true)
+                ->whereNotNull('amazon_asin')
+                ->where('amazon_asin', '!=', '')
+                ->with('variants')
+                ->get()
+                ->sortBy(fn($p) => array_search((int) $p->id, $cleanTargetIds, true))
+                ->values();
         } else {
-            $products = $products->take($batchLimit)->values();
+            $fetchCount = $batchLimit + count($excludeProductIds);
+            $products = $this->selectEligibleProducts($config, $fetchCount, $tier, $ignoreStaleness);
+            if (!empty($excludeProductIds)) {
+                $excludeSet = array_flip(array_map('intval', $excludeProductIds));
+                $products = $products->reject(fn($p) => isset($excludeSet[(int) $p->id]))->take($batchLimit)->values();
+            } else {
+                $products = $products->take($batchLimit)->values();
+            }
         }
 
         $summary['total_target'] = $products->count();
@@ -3558,8 +3575,12 @@ class AmazonSmartSyncService
      */
     public function syncSpecificProducts(array $productIds): array
     {
-        @set_time_limit(300);
+        @set_time_limit(600);
         $config = $this->getConfig();
+        $providers = $this->resolveDetailViewProviders($config);
+        $primaryProvider = $this->hasCustomScraperApi($config)
+            ? 'custom_scraper_api'
+            : $providers['primary'];
         $ids = array_values(array_unique(array_map('intval', $productIds)));
 
         $products = Product::whereIn('id', $ids)
@@ -3569,7 +3590,7 @@ class AmazonSmartSyncService
             ->get();
 
         $summary = [
-            'provider' => $config['sync_provider'],
+            'provider' => $primaryProvider,
             'total_checked' => 0,
             'successful' => 0,
             'failed' => 0,
@@ -3584,78 +3605,71 @@ class AmazonSmartSyncService
             return $summary;
         }
 
-        $provider = $config['sync_provider'];
-        if (in_array($provider, ['paapi', 'keepa', 'brightdata_dataset'], true)) {
-            $chunkSize = match ($provider) {
-                'paapi' => 10,
-                'keepa' => 100,
-                'brightdata_dataset' => 25,
-                default => 10,
-            };
-
-            $asins = $products->pluck('amazon_asin')->filter()->map(fn($a) => strtoupper((string) $a))->unique()->values()->toArray();
-            if ($config['sync_variant_stock']) {
-                $vAsins = $products->flatMap(fn($p) => $p->variants->pluck('amazon_asin'))
-                    ->filter()->map(fn($a) => strtoupper((string) $a))->unique()->values()->toArray();
-                $asins = array_values(array_unique(array_merge($asins, $vAsins)));
+        // Use the exact same Primary -> Secondary full product resync flow as Products -> Sync Now
+        foreach ($products as $idx => $product) {
+            if ($idx > 0) {
+                $this->throttleAutoSyncGap();
             }
 
-            $batchData = [];
-            foreach (array_chunk($asins, $chunkSize) as $subChunk) {
-                try {
-                    $subRes = match ($provider) {
-                        'paapi' => $this->fetchBatchViaPaApi($subChunk, $config),
-                        'keepa' => $this->fetchBatchViaKeepa($subChunk, $config),
-                        'brightdata_dataset' => $this->fetchBatchViaBrightDataDataset($subChunk, $config),
-                    };
-                    $batchData = array_merge($batchData, $subRes);
-                    $this->recordApiRequests(1);
-                    $summary['api_requests_made'] += 1;
-                } catch (Exception $e) {
-                    $this->recordApiRequests(1);
-                    $summary['api_requests_made'] += 1;
-                    Log::warning("Manual batch sync chunk failed ({$provider}): " . $e->getMessage());
-                }
-            }
+            $asin = strtoupper(trim((string) $product->amazon_asin));
+            $oldPrice = (float) ($product->price ?? 0);
+            $oldStock = (int) ($product->stock_quantity ?? 0);
 
-            foreach ($products as $product) {
-                $asin = strtoupper((string) $product->amazon_asin);
-                $itemData = $batchData[$asin] ?? null;
-                if (!$itemData) {
-                    $err = "No data returned by {$provider} for ASIN {$asin}";
-                    $this->logSyncError($product, $err, $provider);
-                    $summary['total_checked']++;
-                    $summary['failed']++;
-                    $summary['items'][] = ['product_id' => $product->id, 'asin' => $asin, 'status' => 'failed', 'error' => $err];
-                    continue;
-                }
+            try {
+                $res = $this->syncSingleManualProduct($product);
+                $this->recordApiRequests(1);
+                $summary['api_requests_made']++;
+                $summary['total_checked']++;
 
-                if ($config['sync_variant_stock'] && $product->variants->isNotEmpty()) {
-                    $variantMap = [];
-                    foreach ($product->variants as $v) {
-                        $vAsin = strtoupper((string) ($v->amazon_asin ?: $asin));
-                        if (isset($batchData[$vAsin])) {
-                            $variantMap[$vAsin] = $batchData[$vAsin];
-                        }
+                $isOk = (!empty($res['synced']) || in_array(($res['status'] ?? ''), ['success', 'partial', 'queued'], true))
+                    && empty($res['fallback_mode'])
+                    && ($res['source'] ?? '') !== 'stored_snapshot';
+
+                if ($isOk) {
+                    $summary['successful']++;
+                    if (!empty($res['provider'])) {
+                        $summary['provider'] = (string) $res['provider'];
                     }
-                    $itemData['variants'] = $variantMap;
+                    $product->refresh();
+                    $newPrice = (float) ($product->price ?? 0);
+                    $newStock = (int) ($product->stock_quantity ?? 0);
+                    if (abs($oldPrice - $newPrice) > 0.001) {
+                        $summary['price_changes']++;
+                    }
+                    if ($oldStock !== $newStock) {
+                        $summary['stock_changes']++;
+                    }
+                    if ($oldStock > 0 && $newStock <= 0) {
+                        $summary['out_of_stock_detected']++;
+                    }
+                    $summary['items'][] = [
+                        'product_id' => $product->id,
+                        'asin' => $asin,
+                        'status' => $res['status'] ?? 'success',
+                        'old_price' => $oldPrice,
+                        'new_price' => $newPrice,
+                        'old_stock' => $oldStock,
+                        'new_stock' => $newStock,
+                    ];
+                } else {
+                    $err = (string) ($res['upstream_error'] ?? $res['message'] ?? $res['error'] ?? 'Live full resync failed');
+                    $summary['failed']++;
+                    $summary['items'][] = [
+                        'product_id' => $product->id,
+                        'asin' => $asin,
+                        'status' => 'failed',
+                        'error' => $err,
+                    ];
                 }
-
-                $res = $this->applyProductUpdate($product, $itemData, $config, $provider);
-                $this->clearAsinFailure($asin);
-                $this->accumulate($summary, $res);
-            }
-        } else {
-            foreach ($products as $idx => $product) {
-                if ($idx > 0 && $config['rate_limit_delay_ms'] > 0) {
-                    usleep($config['rate_limit_delay_ms'] * 1000);
-                }
-                $res = $this->syncSingleProductWithProvider($product, $config);
-                $summary['api_requests_made'] += (int) ($res['api_requests_made'] ?? 0);
-                $this->accumulate($summary, $res);
-                if ($onProgress) {
-                    $onProgress($summary);
-                }
+            } catch (\Throwable $e) {
+                $summary['total_checked']++;
+                $summary['failed']++;
+                $summary['items'][] = [
+                    'product_id' => $product->id,
+                    'asin' => $asin,
+                    'status' => 'failed',
+                    'error' => $e->getMessage(),
+                ];
             }
         }
 

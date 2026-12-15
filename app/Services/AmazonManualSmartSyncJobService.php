@@ -80,10 +80,17 @@ class AmazonManualSmartSyncJobService
      * Queue a new manual Smart Sync batch in the background.
      * Prevents duplicate concurrent runs for the same tenant.
      */
-    public function enqueue(int $limit, string $tier = 'all', bool $force = true, ?string $tenantDb = null, string $mode = 'full'): array
-    {
+    public function enqueue(
+        int $limit,
+        string $tier = 'all',
+        bool $force = true,
+        ?string $tenantDb = null,
+        string $mode = 'full',
+        array $targetProductIds = []
+    ): array {
         $tenant = $tenantDb ?: $this->tenantDb();
-        $limit = max(1, min(200, $limit));
+        $cleanTargetIds = array_values(array_unique(array_filter(array_map('intval', $targetProductIds))));
+        $limit = !empty($cleanTargetIds) ? count($cleanTargetIds) : max(1, min(500, $limit));
         $tier = in_array($tier, ['all', 'hot', 'active'], true) ? $tier : 'all';
         $mode = in_array($mode, ['full', 'price_stock'], true) ? $mode : 'full';
 
@@ -121,6 +128,7 @@ class AmazonManualSmartSyncJobService
             'price_changes' => 0,
             'out_of_stock_detected' => 0,
             'processed_product_ids' => [],
+            'target_product_ids' => $cleanTargetIds,
             'control' => null,
             'queued_at' => now()->toIso8601String(),
             'started_at' => null,
@@ -285,6 +293,9 @@ class AmazonManualSmartSyncJobService
             $baseProcessedIds = is_array($state['processed_product_ids'] ?? null)
                 ? array_values(array_map('intval', $state['processed_product_ids']))
                 : [];
+            $targetProductIds = is_array($state['target_product_ids'] ?? null)
+                ? array_values(array_map('intval', $state['target_product_ids']))
+                : [];
 
             $state = $this->saveJobState($state, $tenant);
 
@@ -358,7 +369,8 @@ class AmazonManualSmartSyncJobService
                     $force,
                     $progressCallback,
                     $controlCheck,
-                    $baseProcessedIds
+                    $baseProcessedIds,
+                    $targetProductIds
                 );
 
             $stoppedReason = $summary['stopped_reason'] ?? $controlCheck();
