@@ -158,6 +158,24 @@ class AmazonSyncFixesTest extends TestCase
             [['Chicken', 'Beef'], ['Small 20 Count', 'Large 7 Count']]
         );
         $this->assertSame('WOOF Pupsicle Chicken Refill Pops Dog Treats, Small 20 Count', $woofSmall['title']);
+
+        // #1625 Variety Pack unordered multi-flavor dedup
+        $greeniesVar = $resolver->resolve(
+            'Greenies Teenie Dental Dog Treats, Mint, Original, & Blueberry, 130 Count',
+            'Greenies Teenie Original Natural Dental Dog Treats, Chicken, 43 Count',
+            ['Original, Blueberry, & Mint Variety Pack', '130 Count (Pack of 1)'],
+            [['Original', 'Mint', 'Blueberry', 'Original, Blueberry, & Mint Variety Pack'], ['43 Count (Pack of 1)', '130 Count (Pack of 1)']]
+        );
+        $this->assertSame('Greenies Teenie Dental Dog Treats, Mint, Original, & Blueberry, 130 Count', $greeniesVar['title']);
+
+        // #1629 Lamb & Oat Meal vs "Lamb and Oat Meal" (& vs and equivalence)
+        $purinaLamb = $resolver->resolve(
+            'Purina Pro Plan Sensitive Skin and Sensitive Stomach Dog Food Lamb and Oat Meal Formula - 16 lb. Bag',
+            'Purina Pro Plan Sensitive Skin & Stomach Dry Dog Food, Salmon, 30 lb Bag',
+            ['Lamb & Oat Meal', '16 Pound (Pack of 1)'],
+            [['Salmon & Rice', 'Lamb & Oat Meal'], ['16 Pound (Pack of 1)', '30 Pound (Pack of 1)']]
+        );
+        $this->assertSame('Purina Pro Plan Sensitive Skin and Sensitive Stomach Dog Food Lamb and Oat Meal Formula - 16 lb. Bag', $purinaLamb['title']);
     }
 
     public function test_normalize_full_product_handles_asin_mismatch_rating_scope_and_separate_aplus(): void

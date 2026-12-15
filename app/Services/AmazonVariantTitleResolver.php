@@ -606,6 +606,20 @@ class AmazonVariantTitleResolver
             }
         }
 
+        // Handle "&" vs "and" equivalence + multi-flavor / variety lists in any order
+        // (e.g. "Lamb and Oat Meal" satisfies "Lamb & Oat Meal";
+        //  "Mint, Original, & Blueberry" satisfies "Original, Blueberry, & Mint Variety Pack")
+        if (preg_match('/[,&+]|(?:\band\b)/i', $cleanOpt)) {
+            $strippedFlavor = preg_replace('/\b(?:Variety\s+Pack|Variety|Pack|Bundle|Combo|Assorted|Flavor|Recipe|Formula)\b/i', '', $cleanOpt);
+            $parts = array_values(array_filter(array_map(
+                'trim',
+                preg_split('/\s*(?:,|&|\+|\band\b)\s*/i', (string) $strippedFlavor) ?: []
+            ), fn($p) => mb_strlen($p) >= 2));
+            if (count($parts) >= 2 && collect($parts)->every(fn($p) => $this->titleContainsToken($title, $p))) {
+                return true;
+            }
+        }
+
         // Size abbreviation equivalence (e.g. "XL, 5 Count" satisfies "X-Large 5 Count")
         if (preg_match('/^(X-?Large|Extra\s+Large)\s+(.+)$/i', $cleanOpt, $xlm)) {
             if (($this->titleContainsToken($title, 'XL') || $this->titleContainsToken($title, 'X-Large'))
