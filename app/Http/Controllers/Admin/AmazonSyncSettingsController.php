@@ -146,9 +146,12 @@ class AmazonSyncSettingsController extends Controller
         $limit = $request->input('limit') ? (int) $request->input('limit') : (int) ($config['batch_limit'] ?? 20);
         $tier = (string) $request->input('tier', 'all');
         $force = (bool) $request->input('force', true);
+        $mode = in_array((string) $request->input('mode', 'full'), ['full', 'price_stock'], true)
+            ? (string) $request->input('mode', 'full')
+            : 'full';
 
         try {
-            $result = $this->manualJobService->enqueue($limit, $tier, $force);
+            $result = $this->manualJobService->enqueue($limit, $tier, $force, null, $mode);
             $job = $result['job'];
             $alreadyRunning = (bool) ($result['already_running'] ?? false);
 

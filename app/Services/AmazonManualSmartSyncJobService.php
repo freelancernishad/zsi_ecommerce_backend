@@ -80,11 +80,12 @@ class AmazonManualSmartSyncJobService
      * Queue a new manual Smart Sync batch in the background.
      * Prevents duplicate concurrent runs for the same tenant.
      */
-    public function enqueue(int $limit, string $tier = 'all', bool $force = true, ?string $tenantDb = null): array
+    public function enqueue(int $limit, string $tier = 'all', bool $force = true, ?string $tenantDb = null, string $mode = 'full'): array
     {
         $tenant = $tenantDb ?: $this->tenantDb();
         $limit = max(1, min(200, $limit));
         $tier = in_array($tier, ['all', 'hot', 'active'], true) ? $tier : 'all';
+        $mode = in_array($mode, ['full', 'price_stock'], true) ? $mode : 'full';
 
         $existing = $this->getLatestJobState($tenant);
         if ($existing && in_array($existing['status'] ?? '', ['queued', 'running'], true)) {
@@ -104,6 +105,7 @@ class AmazonManualSmartSyncJobService
         $state = [
             'job_id' => $jobId,
             'tenant_db' => $tenant,
+            'mode' => $mode,
             'status' => 'queued',
             'provider' => $activeProvider,
             'tier' => $tier,
@@ -133,7 +135,7 @@ class AmazonManualSmartSyncJobService
 
         $saved = $this->saveJobState($state, $tenant);
 
-        RunAmazonSmartSyncJob::dispatch($jobId, $limit, $tier, $force, $tenant);
+        RunAmazonSmartSyncJob::dispatch($jobId, $limit, $tier, $force, $tenant, $mode);
 
         return [
             'already_running' => false,
@@ -189,7 +191,8 @@ class AmazonManualSmartSyncJobService
             $remaining,
             (string) ($saved['tier'] ?? 'all'),
             (bool) ($saved['force'] ?? true),
-            $tenant
+            $tenant,
+            (string) ($saved['mode'] ?? 'full')
         );
 
         return $saved;
@@ -219,9 +222,10 @@ class AmazonManualSmartSyncJobService
     /**
      * Execute the queued manual Smart Sync job under an exclusive per-tenant lock.
      */
-    public function processJob(string $jobId, int $limit, string $tier = 'all', bool $force = true, ?string $tenantDb = null): array
+    public function processJob(string $jobId, int $limit, string $tier = 'all', bool $force = true, ?string $tenantDb = null, string $mode = 'full'): array
     {
         $tenant = $tenantDb ?: $this->tenantDb();
+        $mode = in_array($mode, ['full', 'price_stock'], true) ? $mode : 'full';
         $lock = Cache::lock($this->lockKey($tenant), 960);
 
         if (!$lock->get()) {
@@ -299,53 +303,63 @@ class AmazonManualSmartSyncJobService
             };
 
             $smartSyncService = app(AmazonSmartSyncService::class);
-            $summary = $smartSyncService->runBulkFullResync(
-                $limit,
-                $tier,
-                $force,
-                function (array $progress) use (
-                    &$state,
-                    $tenant,
-                    $baseChecked,
-                    $baseSuccessful,
-                    $baseFailed,
-                    $baseSkipped,
-                    $baseApiCalls,
-                    $baseStockChanges,
-                    $basePriceChanges,
-                    $baseOos,
-                    $baseProcessedIds
-                ): void {
-                    $latest = $this->getLatestJobState($tenant);
-                    $state['control'] = $latest['control'] ?? $state['control'] ?? null;
-                    $state['provider'] = $progress['provider'] ?? $state['provider'] ?? null;
-                    $state['total_target'] = max($baseChecked + (int) ($progress['total_target'] ?? 0), (int) ($state['total_target'] ?? 0));
-                    $state['total_checked'] = $baseChecked + (int) ($progress['total_checked'] ?? 0);
-                    $state['successful'] = $baseSuccessful + (int) ($progress['successful'] ?? 0);
-                    $state['failed'] = $baseFailed + (int) ($progress['failed'] ?? 0);
-                    $state['skipped_cap'] = $baseSkipped + (int) ($progress['skipped_cap'] ?? 0);
-                    $state['api_requests_made'] = $baseApiCalls + (int) ($progress['api_requests_made'] ?? 0);
-                    $state['stock_changes'] = $baseStockChanges + (int) ($progress['stock_changes'] ?? 0);
-                    $state['price_changes'] = $basePriceChanges + (int) ($progress['price_changes'] ?? 0);
-                    $state['out_of_stock_detected'] = $baseOos + (int) ($progress['out_of_stock_detected'] ?? 0);
-                    $state['processed_product_ids'] = array_values(array_unique(array_merge(
-                        $baseProcessedIds,
-                        is_array($progress['processed_product_ids'] ?? null) ? $progress['processed_product_ids'] : []
-                    )));
-                    if (($state['control'] ?? null) === 'pause') {
-                        $state['status'] = 'paused';
-                        $state['message'] = "Pausing ({$state['total_checked']}/{$state['total_target']} checked)...";
-                    } elseif (($state['control'] ?? null) === 'cancel') {
-                        $state['status'] = 'cancelled';
-                        $state['message'] = "Cancelling ({$state['total_checked']}/{$state['total_target']} checked)...";
-                    } else {
-                        $state['message'] = "Syncing in background ({$state['total_checked']}/{$state['total_target']} checked)...";
-                    }
-                    $state = $this->saveJobState($state, $tenant);
-                },
-                $controlCheck,
+            $effectiveMode = in_array(($state['mode'] ?? $mode), ['full', 'price_stock'], true)
+                ? (string) ($state['mode'] ?? $mode)
+                : 'full';
+            $state['mode'] = $effectiveMode;
+
+            $progressCallback = function (array $progress) use (
+                &$state,
+                $tenant,
+                $baseChecked,
+                $baseSuccessful,
+                $baseFailed,
+                $baseSkipped,
+                $baseApiCalls,
+                $baseStockChanges,
+                $basePriceChanges,
+                $baseOos,
                 $baseProcessedIds
-            );
+            ): void {
+                $latest = $this->getLatestJobState($tenant);
+                $state['control'] = $latest['control'] ?? $state['control'] ?? null;
+                $state['provider'] = $progress['provider'] ?? $state['provider'] ?? null;
+                $state['total_target'] = max($baseChecked + (int) ($progress['total_target'] ?? 0), (int) ($state['total_target'] ?? 0));
+                $state['total_checked'] = $baseChecked + (int) ($progress['total_checked'] ?? 0);
+                $state['successful'] = $baseSuccessful + (int) ($progress['successful'] ?? 0);
+                $state['failed'] = $baseFailed + (int) ($progress['failed'] ?? 0);
+                $state['skipped_cap'] = $baseSkipped + (int) ($progress['skipped_cap'] ?? 0);
+                $state['api_requests_made'] = $baseApiCalls + (int) ($progress['api_requests_made'] ?? 0);
+                $state['stock_changes'] = $baseStockChanges + (int) ($progress['stock_changes'] ?? 0);
+                $state['price_changes'] = $basePriceChanges + (int) ($progress['price_changes'] ?? 0);
+                $state['out_of_stock_detected'] = $baseOos + (int) ($progress['out_of_stock_detected'] ?? 0);
+                $state['processed_product_ids'] = array_values(array_unique(array_merge(
+                    $baseProcessedIds,
+                    is_array($progress['processed_product_ids'] ?? null) ? $progress['processed_product_ids'] : []
+                )));
+                if (($state['control'] ?? null) === 'pause') {
+                    $state['status'] = 'paused';
+                    $state['message'] = "Pausing ({$state['total_checked']}/{$state['total_target']} checked)...";
+                } elseif (($state['control'] ?? null) === 'cancel') {
+                    $state['status'] = 'cancelled';
+                    $state['message'] = "Cancelling ({$state['total_checked']}/{$state['total_target']} checked)...";
+                } else {
+                    $modeLabel = ($state['mode'] ?? 'full') === 'price_stock' ? 'Price & Stock' : 'Full Resync';
+                    $state['message'] = "Syncing {$modeLabel} in background ({$state['total_checked']}/{$state['total_target']} checked)...";
+                }
+                $state = $this->saveJobState($state, $tenant);
+            };
+
+            $summary = $effectiveMode === 'price_stock'
+                ? $smartSyncService->runSmartSync($limit, $tier, $force, $progressCallback)
+                : $smartSyncService->runBulkFullResync(
+                    $limit,
+                    $tier,
+                    $force,
+                    $progressCallback,
+                    $controlCheck,
+                    $baseProcessedIds
+                );
 
             $stoppedReason = $summary['stopped_reason'] ?? $controlCheck();
             $state['provider'] = $summary['provider'] ?? $state['provider'] ?? null;
@@ -392,7 +406,7 @@ class AmazonManualSmartSyncJobService
                     ));
                     array_unshift($existingHistory, [
                         'job_id' => $jobId,
-                        'run_type' => 'manual_full_resync',
+                        'run_type' => ($state['mode'] ?? 'full') === 'price_stock' ? 'manual_price_stock' : 'manual_full_resync',
                         'status' => $state['status'],
                         'started_at' => $state['started_at'] ?? now()->toIso8601String(),
                         'finished_at' => $state['finished_at'] ?? now()->toIso8601String(),
@@ -481,7 +495,8 @@ class AmazonManualSmartSyncJobService
                     (int) ($data['limit'] ?? 20),
                     (string) ($data['tier'] ?? 'all'),
                     (bool) ($data['force'] ?? true),
-                    $tenantDb
+                    $tenantDb,
+                    (string) ($data['mode'] ?? 'full')
                 );
                 break; // Process one pending manual batch per scheduler tick
             } catch (\Throwable $e) {

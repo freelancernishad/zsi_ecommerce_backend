@@ -29,6 +29,7 @@ class RunAmazonSmartSyncJob implements ShouldQueue
         public string $tier = 'all',
         public bool $force = true,
         public ?string $tenantDb = null,
+        public string $mode = 'full',
     ) {}
 
     public function handle(AmazonManualSmartSyncJobService $jobService): void
@@ -48,7 +49,8 @@ class RunAmazonSmartSyncJob implements ShouldQueue
                 $this->limit,
                 $this->tier,
                 $this->force,
-                $this->tenantDb
+                $this->tenantDb,
+                $this->mode
             );
         } catch (\Throwable $e) {
             Log::error("RunAmazonSmartSyncJob ({$this->jobId}) failed: " . $e->getMessage());
