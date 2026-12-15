@@ -850,7 +850,7 @@ class ProductController extends Controller
         }
 
         $rawStage = (string) $request->input('stage', 'full');
-        $stage = in_array($rawStage, ['full', 'primary', 'remaining', 'variant'], true) ? $rawStage : 'full';
+        $stage = in_array($rawStage, ['full', 'primary', 'remaining', 'variant', 'unavailable'], true) ? $rawStage : 'full';
         $rawExclude = $request->input('exclude_asins');
         $excludeAsins = is_array($rawExclude)
             ? array_values(array_filter(array_map(fn($a) => strtoupper(trim((string) $a)), $rawExclude)))
@@ -870,6 +870,7 @@ class ProductController extends Controller
                     'stage' => $syncResult['stage'] ?? $stage,
                     'has_remaining' => !empty($syncResult['has_remaining']),
                     'synced_asins' => $syncResult['synced_asins'] ?? [],
+                    'checked_asins' => $syncResult['checked_asins'] ?? ($syncResult['synced_asins'] ?? []),
                     'synced_variant_ids' => $syncResult['synced_variant_ids'] ?? [],
                     'data' => $this->attachSyncTimestampsUtc($product),
                 ]);
@@ -879,8 +880,9 @@ class ProductController extends Controller
                 'status' => 'success',
                 'synced' => false,
                 'stage' => $syncResult['stage'] ?? $stage,
-                'has_remaining' => false,
+                'has_remaining' => !empty($syncResult['has_remaining']),
                 'synced_asins' => $syncResult['synced_asins'] ?? [],
+                'checked_asins' => $syncResult['checked_asins'] ?? [],
                 'synced_variant_ids' => $syncResult['synced_variant_ids'] ?? [],
                 'reason' => $syncResult['reason'] ?? null,
             ]);

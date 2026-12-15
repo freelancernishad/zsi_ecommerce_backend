@@ -1352,6 +1352,10 @@ class AmazonSmartSyncService
             return ['synced' => false, 'reason' => 'daily_cap_reached', 'stage' => $stage, 'has_remaining' => false];
         }
 
+        if ($stage === 'unavailable') {
+            return $this->syncUnavailableVariantsOnDetailView($product, $config, $excludeAsins);
+        }
+
         if ($stage === 'remaining') {
             return $this->syncRemainingVariantsOnDetailView($product, $config, $excludeAsins);
         }
@@ -2066,6 +2070,151 @@ class AmazonSmartSyncService
                 'changes_detected' => false,
                 'error' => $e->getMessage(),
             ];
+        }
+    }
+
+    /**
+     * Background detail-view sync specifically for currently unavailable variants (stock <= 0 or price <= 0).
+     * Processes 1 group of up to DETAIL_VIEW_VARIANT_GROUP_SIZE (10) unavailable ASINs per call
+     * and returns has_remaining=true when more groups are needed so the storefront can chain 2nd/3rd groups silently.
+     */
+    protected function syncUnavailableVariantsOnDetailView(Product $product, array $config, array $excludeAsins = []): array
+    {
+        $tenant = $this->tenantCachePrefix();
+        $cooldownHours = $this->resolveDetailViewCooldownHours($config);
+        $lock = Cache::lock("{$tenant}_amazon_detail_unavail_{$product->id}", 45);
+        if (!$lock->get()) {
+            return [
+                'synced' => false,
+                'reason' => 'unavailable_sync_in_progress',
+                'stage' => 'unavailable',
+                'has_remaining' => false,
+            ];
+        }
+
+        $providers = $this->resolveDetailViewProviders($config);
+        $provider = $providers['primary'];
+
+        try {
+            $product->refresh();
+            $product->loadMissing('variants');
+
+            $excludedMap = array_flip(array_values(array_filter(array_map(
+                fn($a) => strtoupper(trim((string) $a)),
+                $excludeAsins
+            ))));
+
+            $allUnavailableAsins = $product->variants
+                ->filter(function ($v) {
+                    $stock = (int) ($v->stock ?? 0);
+                    $availQty = (int) ($v->available_quantity ?? 0);
+                    $price = (float) ($v->price ?? 0);
+                    return ($stock <= 0 && $availQty <= 0) || $price <= 0;
+                })
+                ->pluck('amazon_asin')
+                ->map(fn($a) => strtoupper(trim((string) $a)))
+                ->filter(fn($a) => strlen($a) === 10
+                    && preg_match('/^[A-Z0-9]{10}$/', $a)
+                    && !isset($excludedMap[$a])
+                    && !Cache::has("{$tenant}_detail_view_unavail_recent_{$product->id}_{$a}"))
+                ->unique()
+                ->values()
+                ->all();
+
+            if (empty($allUnavailableAsins)) {
+                return [
+                    'synced' => false,
+                    'reason' => 'no_unavailable_variants',
+                    'stage' => 'unavailable',
+                    'has_remaining' => false,
+                    'checked_asins' => [],
+                    'synced_asins' => [],
+                    'synced_variant_ids' => [],
+                ];
+            }
+
+            $groupAsins = array_slice($allUnavailableAsins, 0, self::DETAIL_VIEW_VARIANT_GROUP_SIZE);
+            $stillRemaining = max(0, count($allUnavailableAsins) - count($groupAsins));
+
+            $asinDataMap = [];
+            if ($this->hasCustomScraperApi($config)) {
+                $provider = 'custom_scraper_api';
+                $batchMap = $this->fetchBatchViaCustomScraperApi($groupAsins, $config, false);
+                $this->recordApiRequests(1);
+                if (!empty($batchMap)) {
+                    $asinDataMap = $batchMap;
+                }
+            } else {
+                foreach ($groupAsins as $uAsin) {
+                    $fetchRes = $this->fetchSingleAsinPriceStockWithFallback($uAsin, $product->amazon_url, $config);
+                    if (($fetchRes['api_calls'] ?? 0) > 0) {
+                        $this->recordApiRequests((int) $fetchRes['api_calls']);
+                    }
+                    if (!empty($fetchRes['data'])) {
+                        $d = $fetchRes['data'];
+                        $asinDataMap[$uAsin] = [
+                            'price' => (float) ($d['price'] ?? 0),
+                            'stock' => (int) ($d['stock'] ?? 0),
+                            'available' => !empty($d['available']),
+                            'availability_text' => $d['availability_text'] ?? (!empty($d['available']) ? 'In Stock' : 'Out of Stock'),
+                            'title' => $d['title'] ?? null,
+                        ];
+                    }
+                }
+            }
+
+            // Mark all checked ASINs with a short 5-min retry guard so rapid page reloads don't spam the API
+            foreach ($groupAsins as $cAsin) {
+                Cache::put("{$tenant}_detail_view_unavail_recent_{$product->id}_{$cAsin}", true, now()->addMinutes(5));
+            }
+
+            if (empty($asinDataMap)) {
+                return [
+                    'synced' => false,
+                    'reason' => 'unavailable_batch_empty',
+                    'stage' => 'unavailable',
+                    'has_remaining' => $stillRemaining > 0,
+                    'checked_asins' => $groupAsins,
+                    'synced_asins' => [],
+                    'synced_variant_ids' => [],
+                ];
+            }
+
+            $updateRes = $this->applyVariantPriceStockMap($product, $asinDataMap, $config, false);
+            $product->syncLowestVariantPrice();
+            $syncedAsins = array_keys($asinDataMap);
+            $syncedVariantIds = $this->resolveSyncedVariantIds($product, $syncedAsins);
+
+            foreach ($syncedAsins as $sAsin) {
+                if (!empty($asinDataMap[$sAsin]['available'])) {
+                    Cache::put("{$tenant}_detail_view_asin_recent_{$product->id}_{$sAsin}", true, now()->addHours($cooldownHours));
+                }
+            }
+
+            return [
+                'synced' => true,
+                'repaired' => false,
+                'supplier' => 'amazon',
+                'stage' => 'unavailable',
+                'has_remaining' => $stillRemaining > 0,
+                'checked_asins' => $groupAsins,
+                'synced_asins' => $syncedAsins,
+                'synced_variant_ids' => $syncedVariantIds,
+                'product_id' => $product->id,
+                'changes_detected' => $updateRes['changes_detected'],
+                'error' => null,
+            ];
+        } catch (\Throwable $e) {
+            Log::warning("Unavailable variants background sync failed for product #{$product->id}: " . $e->getMessage());
+            return [
+                'synced' => false,
+                'stage' => 'unavailable',
+                'has_remaining' => false,
+                'reason' => 'unavailable_sync_error',
+                'error' => $e->getMessage(),
+            ];
+        } finally {
+            optional($lock)->release();
         }
     }
 

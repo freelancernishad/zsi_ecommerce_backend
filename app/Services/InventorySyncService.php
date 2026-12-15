@@ -360,7 +360,7 @@ class InventorySyncService
             return app(AmazonSmartSyncService::class)->syncSingleOnDetailView($product, $stage, $excludeAsins, $variantId);
         }
 
-        if (in_array($stage, ['remaining', 'variant'], true)) {
+        if (in_array($stage, ['remaining', 'variant', 'unavailable'], true)) {
             return [
                 'synced' => false,
                 'reason' => 'no_stage_needed',
