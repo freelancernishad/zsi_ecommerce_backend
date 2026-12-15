@@ -2732,6 +2732,7 @@ class AmazonSmartSyncService
                 'new_price' => $newPrice,
                 'details' => [
                     'engine' => $isBroken ? 'amazon_detail_view_repair' : 'amazon_direct_import_sync',
+                    'provider' => $usedProvider,
                     'trigger' => $trigger,
                     'repaired' => $isBroken,
                     'sync_duration_ms' => $syncDurationMs,
