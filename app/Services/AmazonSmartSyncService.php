@@ -2085,8 +2085,13 @@ class AmazonSmartSyncService
         $fixed = $markupType === 'fixed' ? (float) $inferred['value'] : 0.0;
 
         try {
-            $product->loadMissing('variants:id,product_id,amazon_asin');
+            $product->loadMissing('variants');
             $knownVariantAsins = $product->variants->pluck('amazon_asin')->filter()->unique()->values()->all();
+            $oldVariantDescriptions = [];
+            foreach ($product->variants as $existingVar) {
+                $descKey = strtoupper(trim((string) ($existingVar->amazon_asin ?? $existingVar->sku ?? $existingVar->id)));
+                $oldVariantDescriptions[$descKey] = trim((string) ($existingVar->description ?? ''));
+            }
 
             $syncStart = microtime(true);
             $importService = app(\Amazon\Services\AmazonImportService::class);
@@ -2267,13 +2272,27 @@ class AmazonSmartSyncService
                 ],
             ]);
 
-            $descriptionsUpdated = $product->variants->filter(fn($v) => trim((string) ($v->description ?? '')) !== '')->count();
+            $descriptionsStored = 0;
+            $descriptionsChanged = 0;
+            foreach ($product->variants as $v) {
+                $newDesc = trim((string) ($v->description ?? ''));
+                if ($newDesc !== '') {
+                    $descriptionsStored++;
+                    $descKey = strtoupper(trim((string) ($v->amazon_asin ?? $v->sku ?? $v->id)));
+                    $prevDesc = $oldVariantDescriptions[$descKey] ?? '';
+                    if ($prevDesc !== $newDesc) {
+                        $descriptionsChanged++;
+                    }
+                }
+            }
             $unavailableCount = $product->variants->filter(fn($v) => (int) ($v->available_quantity ?? $v->stock ?? 0) <= 0)->count();
             $priceNullCount = $product->variants->filter(fn($v) => (float) ($v->price ?? 0) <= 0)->count();
             $syncReport = [
                 'provider' => $usedProvider,
                 'variants_total' => $product->variants->count(),
-                'descriptions_updated' => $descriptionsUpdated,
+                'descriptions_updated' => $descriptionsChanged,
+                'descriptions_changed' => $descriptionsChanged,
+                'descriptions_stored' => $descriptionsStored,
                 'unavailable_count' => $unavailableCount,
                 'price_null_count' => $priceNullCount,
                 'removed_or_disabled' => count($variantChanges['soft_disabled'] ?? []),

@@ -273,7 +273,18 @@ class AmazonVariantTitleResolver
                 if (str_contains($item, ':')) {
                     [$lbl, $val] = array_map('trim', explode(':', $item, 2));
                     if ($val !== '' && $lbl !== '' && $this->titleContainsToken($base, $lbl)) {
-                        return $val;
+                        $item = $val;
+                    }
+                }
+                // Strip redundant "(Pack of N)" suffix when the title already states the pack/box count
+                // (e.g. "6 Boxes" + "16 Ounce (Pack of 6)" -> append "16 Ounce", not "16 Ounce (Pack of 6)")
+                if (preg_match('/\(?\s*Pack\s+of\s+(\d+)\s*\)?/i', $item, $pm)) {
+                    $packNum = (int) $pm[1];
+                    if ($packNum === 1 || $this->titleContainsPackCount($base, $packNum)) {
+                        $stripped = $this->normalizeWhitespace((string) preg_replace('/\(?\s*Pack\s+of\s+\d+\s*\)?/i', '', $item));
+                        if ($stripped !== '') {
+                            $item = $stripped;
+                        }
                     }
                 }
                 return $item;
@@ -602,8 +613,7 @@ class AmazonVariantTitleResolver
         }
 
         if ($requiredPack !== null) {
-            $packPattern = '/(?<![a-zA-Z0-9])(?:Pack\s+of\s+' . $requiredPack . '|' . $requiredPack . '[\s-]*Packs?)(?![a-zA-Z0-9])/i';
-            if (!preg_match($packPattern, $title)) {
+            if (!$this->titleContainsPackCount($title, $requiredPack)) {
                 return false;
             }
         }
@@ -628,6 +638,25 @@ class AmazonVariantTitleResolver
         }
 
         return false;
+    }
+
+    /**
+     * Check whether a title already expresses a multi-pack count (e.g. "Pack of 6",
+     * "6-Pack", "6 Boxes", "2 (4 Lb.) Boxes", "6 Bags", "6 Cans").
+     */
+    protected function titleContainsPackCount(string $title, int $count): bool
+    {
+        if ($count <= 1) {
+            return true;
+        }
+        $n = (string) $count;
+        $containers = 'Packs?|Boxes?|Bags?|Cans?|Bottles?|Jars?|Pouches?|Tubes?|Tubs?|Cases?|Cartons?';
+        $pattern = '/(?<![a-zA-Z0-9])(?:'
+            . 'Pack\s+of\s+' . $n
+            . '|' . $n . '[\s-]*(?:' . $containers . ')'
+            . '|' . $n . '\s*\([^)]{1,24}\)\s*(?:' . $containers . ')'
+            . ')(?![a-zA-Z0-9])/i';
+        return (bool) preg_match($pattern, $title);
     }
 
     /**

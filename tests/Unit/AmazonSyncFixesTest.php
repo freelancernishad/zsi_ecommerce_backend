@@ -94,5 +94,34 @@ class AmazonSyncFixesTest extends TestCase
         $this->assertSame(20, $lamb40['stock']);
         $this->assertSame('Lamb / 40 Pound (Pack of 1)', $lamb40['title']);
     }
+
+    public function test_variant_title_resolver_deduplicates_box_and_pack_counts(): void
+    {
+        $resolver = new \App\Services\AmazonVariantTitleResolver();
+
+        $puppy = $resolver->resolve(
+            'Milk-Bone Original Biscuits Dog Treats for Puppies, 6 Boxes',
+            'Milk-Bone Original Biscuits Large Dog Treats, 10 Lb.',
+            ['Puppy', '16 Ounce (Pack of 6)'],
+            [['Large', 'Medium', 'Small', 'Mini', 'Puppy'], ['10 Pound (Pack of 1)', '16 Ounce (Pack of 6)']]
+        );
+        $this->assertSame('Milk-Bone Original Biscuits Dog Treats for Puppies, 6 Boxes - 16 Ounce', $puppy['title']);
+
+        $mini = $resolver->resolve(
+            'Milk-Bone Mini’s Original Biscuits, Mini Dog Treats, 6 Boxes',
+            'Milk-Bone Original Biscuits Large Dog Treats, 10 Lb.',
+            ['Mini', '15 Ounce (Pack of 6)'],
+            [['Large', 'Medium', 'Small', 'Mini', 'Puppy'], ['10 Pound (Pack of 1)', '15 Ounce (Pack of 6)']]
+        );
+        $this->assertSame('Milk-Bone Mini’s Original Biscuits, Mini Dog Treats, 6 Boxes - 15 Ounce', $mini['title']);
+
+        $large2x4 = $resolver->resolve(
+            'Milk-Bone Original Biscuits Large Dog Treats, 2 (4 Lb.) Boxes',
+            'Milk-Bone Original Biscuits Large Dog Treats, 10 Lb.',
+            ['Large', '4 Pound (Pack of 2)'],
+            [['Large', 'Medium', 'Small', 'Mini', 'Puppy'], ['10 Pound (Pack of 1)', '4 Pound (Pack of 2)']]
+        );
+        $this->assertSame('Milk-Bone Original Biscuits Large Dog Treats, 2 (4 Lb.) Boxes', $large2x4['title']);
+    }
 }
 
