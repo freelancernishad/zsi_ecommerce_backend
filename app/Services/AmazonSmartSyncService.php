@@ -799,11 +799,6 @@ class AmazonSmartSyncService
             $oldPrice = (float) ($product->price ?? 0);
             $oldStock = (int) ($product->stock_quantity ?? 0);
 
-            if ($onProgress) {
-                $summary['current_product'] = (string) ($product->name ?: $product->amazon_asin ?: ('#' . $product->id));
-                $onProgress($summary);
-            }
-
             try {
                 $res = $this->syncSingleManualProduct($product);
                 $this->recordApiRequests(1);
@@ -3624,11 +3619,6 @@ class AmazonSmartSyncService
             $asin = strtoupper(trim((string) $product->amazon_asin));
             $oldPrice = (float) ($product->price ?? 0);
             $oldStock = (int) ($product->stock_quantity ?? 0);
-
-            if ($onProgress) {
-                $summary['current_product'] = (string) ($product->name ?: $product->amazon_asin ?: ('#' . $product->id));
-                $onProgress($summary);
-            }
 
             try {
                 $res = $this->syncSingleManualProduct($product);
