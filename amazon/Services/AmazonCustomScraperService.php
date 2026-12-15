@@ -285,6 +285,9 @@ class AmazonCustomScraperService
         if ($language !== '') {
             $query['language'] = $language;
         }
+        if (!empty($options['fresh'])) {
+            $query['fresh'] = 'true';
+        }
 
         return $this->requestGet('/products/details', $query, 35, 2);
     }
@@ -1489,9 +1492,11 @@ class AmazonCustomScraperService
             ? (bool) $options['mark_no_buybox_unavailable']
             : true;
 
-        // Step 1: Fast full product details + complete variant list (added/removed detection)
+        // Step 1: Fast full product details + complete variant list (fresh=true so live rating, review_count,
+        // specs, and newly added/removed variants are never served from stale Scraper API cache)
         $raw = $this->fetchProductDetails($asinOrUrl, $country, [
             'postal_code' => $postalCode,
+            'fresh' => true,
         ]);
 
         $normalized = $this->normalizeFullProduct($raw, $defaultStock);

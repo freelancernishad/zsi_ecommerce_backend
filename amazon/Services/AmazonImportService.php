@@ -290,8 +290,11 @@ class AmazonImportService
                 $realProductStock = max(0, (int)$amazonData['stock']);
             }
 
-            $rating = min(5.0, max(0.0, round((float) ($amazonData['rating'] ?? 0.0), 2)));
-            $reviewCount = max(0, (int) ($amazonData['review_count'] ?? 0));
+            $scrapedRating = min(5.0, max(0.0, round((float) ($amazonData['rating'] ?? 0.0), 2)));
+            $scrapedReviewCount = max(0, (int) ($amazonData['review_count'] ?? 0));
+            // Update rating & review_count from live payload whenever present; preserve existing if scrape omitted them
+            $rating = $scrapedRating > 0 ? $scrapedRating : (float) ($existingAmazonProduct?->imported_rating ?? $existingAmazonProduct?->rating ?? 0.0);
+            $reviewCount = $scrapedReviewCount > 0 ? $scrapedReviewCount : (int) ($existingAmazonProduct?->imported_review_count ?? $existingAmazonProduct?->review_count ?? 0);
 
             $sanitizer = app(\App\Services\AmazonContentSanitizer::class);
             $cleanDescription = $sanitizer->sanitizeDescriptionForProduct(

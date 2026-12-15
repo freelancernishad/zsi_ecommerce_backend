@@ -544,6 +544,17 @@ class AmazonVariantTitleResolver
             return true;
         }
 
+        // Handle "Label: Value" options such as "Variety: Chicken and Peanut Butter" where
+        // the Amazon title already has "Variety Pack ... - Chicken and Peanut Butter"
+        if (str_contains($opt, ':')) {
+            [$prefixPart, $valuePart] = array_map('trim', explode(':', $opt, 2));
+            if ($valuePart !== '' && $this->titleContainsToken($title, $valuePart)) {
+                if ($prefixPart === '' || $this->titleContainsToken($title, $prefixPart)) {
+                    return true;
+                }
+            }
+        }
+
         return $this->titleContainsEquivalentMeasurement($title, $opt);
     }
 
