@@ -33,13 +33,13 @@ class RunAmazonSmartSyncJob implements ShouldQueue
 
     public function handle(AmazonManualSmartSyncJobService $jobService): void
     {
-        if ($this->tenantDb && $this->tenantDb !== 'default') {
-            $currentDb = (string) config('database.connections.mysql.database');
-            if ($currentDb !== $this->tenantDb) {
-                config(['database.connections.mysql.database' => $this->tenantDb]);
-                DB::purge('mysql');
-                DB::reconnect('mysql');
-            }
+        $originalDb = (string) config('database.connections.mysql.database');
+        $switched = false;
+        if ($this->tenantDb && $this->tenantDb !== 'default' && $originalDb !== $this->tenantDb) {
+            config(['database.connections.mysql.database' => $this->tenantDb]);
+            DB::purge('mysql');
+            DB::reconnect('mysql');
+            $switched = true;
         }
 
         try {
@@ -53,6 +53,12 @@ class RunAmazonSmartSyncJob implements ShouldQueue
         } catch (\Throwable $e) {
             Log::error("RunAmazonSmartSyncJob ({$this->jobId}) failed: " . $e->getMessage());
             throw $e;
+        } finally {
+            if ($switched && $originalDb !== '') {
+                config(['database.connections.mysql.database' => $originalDb]);
+                DB::purge('mysql');
+                DB::reconnect('mysql');
+            }
         }
     }
 }

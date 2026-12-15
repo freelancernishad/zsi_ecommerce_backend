@@ -94,14 +94,18 @@ class AmazonManualSmartSyncJobService
             ];
         }
 
-        $config = app(AmazonSmartSyncService::class)->getConfig();
+        $smartSyncService = app(AmazonSmartSyncService::class);
+        $config = $smartSyncService->getConfig();
+        $activeProvider = !empty(trim((string) ($config['custom_scraper_api_url'] ?? '')))
+            ? 'custom_scraper_api'
+            : ($config['sync_provider'] ?? 'custom_scraper_api');
         $jobId = 'amz-manual-' . now()->format('YmdHis') . '-' . Str::lower(Str::random(6));
 
         $state = [
             'job_id' => $jobId,
             'tenant_db' => $tenant,
             'status' => 'queued',
-            'provider' => $config['sync_provider'] ?? 'brightdata_lightweight',
+            'provider' => $activeProvider,
             'tier' => $tier,
             'limit' => $limit,
             'force' => $force,
@@ -114,6 +118,8 @@ class AmazonManualSmartSyncJobService
             'stock_changes' => 0,
             'price_changes' => 0,
             'out_of_stock_detected' => 0,
+            'processed_product_ids' => [],
+            'control' => null,
             'queued_at' => now()->toIso8601String(),
             'started_at' => null,
             'updated_at' => now()->toIso8601String(),
@@ -121,6 +127,9 @@ class AmazonManualSmartSyncJobService
             'message' => 'Queued in background. Sync will start shortly...',
             'error' => null,
         ];
+
+        // Clear any orphaned lock from a previously killed worker before dispatching the new batch
+        Cache::lock($this->lockKey($tenant))->forceRelease();
 
         $saved = $this->saveJobState($state, $tenant);
 
@@ -130,6 +139,81 @@ class AmazonManualSmartSyncJobService
             'already_running' => false,
             'job' => $saved,
         ];
+    }
+
+    /**
+     * Pause a queued or running manual sync batch for the current tenant.
+     */
+    public function pause(?string $tenantDb = null): array
+    {
+        $tenant = $tenantDb ?: $this->tenantDb();
+        $state = $this->getLatestJobState($tenant);
+        if (!$state) {
+            return ['status' => 'idle', 'message' => 'No active manual sync job found.'];
+        }
+        if (!in_array($state['status'] ?? '', ['queued', 'running'], true)) {
+            return $state;
+        }
+        $wasQueued = ($state['status'] ?? '') === 'queued';
+        $state['control'] = 'pause';
+        $state['status'] = 'paused';
+        $state['message'] = $wasQueued
+            ? 'Paused before starting. Click Resume to continue.'
+            : 'Pausing after current product finishes...';
+        return $this->saveJobState($state, $tenant);
+    }
+
+    /**
+     * Resume a paused manual sync batch for the current tenant.
+     */
+    public function resume(?string $tenantDb = null): array
+    {
+        $tenant = $tenantDb ?: $this->tenantDb();
+        $state = $this->getLatestJobState($tenant);
+        if (!$state || ($state['status'] ?? '') !== 'paused') {
+            return $state ?? ['status' => 'idle', 'message' => 'No paused manual sync job to resume.'];
+        }
+        $remaining = max(1, (int) ($state['limit'] ?? 20) - (int) ($state['total_checked'] ?? 0));
+        $state['control'] = null;
+        $state['status'] = 'queued';
+        $state['queued_at'] = now()->toIso8601String();
+        $state['finished_at'] = null;
+        $state['message'] = "Resumed in background ({$remaining} remaining)...";
+        // Clear any orphaned lock from a previously killed worker before dispatching the new batch
+        Cache::lock($this->lockKey($tenant))->forceRelease();
+
+        $saved = $this->saveJobState($state, $tenant);
+
+        RunAmazonSmartSyncJob::dispatch(
+            (string) $saved['job_id'],
+            $remaining,
+            (string) ($saved['tier'] ?? 'all'),
+            (bool) ($saved['force'] ?? true),
+            $tenant
+        );
+
+        return $saved;
+    }
+
+    /**
+     * Cancel a queued, running, or paused manual sync batch for the current tenant.
+     */
+    public function cancel(?string $tenantDb = null): array
+    {
+        $tenant = $tenantDb ?: $this->tenantDb();
+        $state = $this->getLatestJobState($tenant);
+        if (!$state) {
+            return ['status' => 'idle', 'message' => 'No active manual sync job found.'];
+        }
+        if (!in_array($state['status'] ?? '', ['queued', 'running', 'paused'], true)) {
+            return $state;
+        }
+        $state['control'] = 'cancel';
+        $state['status'] = 'cancelled';
+        $state['finished_at'] = now()->toIso8601String();
+        $state['message'] = "Cancelled by admin ({$state['successful']}/{$state['total_checked']} synced).";
+        Cache::lock($this->lockKey($tenant))->forceRelease();
+        return $this->saveJobState($state, $tenant);
     }
 
     /**
@@ -149,7 +233,7 @@ class AmazonManualSmartSyncJobService
 
         try {
             $state = $this->getLatestJobState($tenant);
-            if ($state && ($state['job_id'] ?? '') === $jobId && in_array($state['status'] ?? '', ['completed', 'failed'], true)) {
+            if ($state && ($state['job_id'] ?? '') === $jobId && in_array($state['status'] ?? '', ['completed', 'failed', 'cancelled', 'paused'], true)) {
                 return $state;
             }
 
@@ -170,6 +254,8 @@ class AmazonManualSmartSyncJobService
                     'stock_changes' => 0,
                     'price_changes' => 0,
                     'out_of_stock_detected' => 0,
+                    'processed_product_ids' => [],
+                    'control' => null,
                     'queued_at' => now()->toIso8601String(),
                     'started_at' => now()->toIso8601String(),
                     'finished_at' => null,
@@ -178,49 +264,120 @@ class AmazonManualSmartSyncJobService
                 ];
             } else {
                 $state['status'] = 'running';
+                $state['control'] = null;
                 $state['started_at'] = $state['started_at'] ?: now()->toIso8601String();
                 $state['message'] = 'Running Amazon Smart Sync in background...';
                 $state['error'] = null;
             }
 
+            $baseChecked = (int) ($state['total_checked'] ?? 0);
+            $baseSuccessful = (int) ($state['successful'] ?? 0);
+            $baseFailed = (int) ($state['failed'] ?? 0);
+            $baseSkipped = (int) ($state['skipped_cap'] ?? 0);
+            $baseApiCalls = (int) ($state['api_requests_made'] ?? 0);
+            $baseStockChanges = (int) ($state['stock_changes'] ?? 0);
+            $basePriceChanges = (int) ($state['price_changes'] ?? 0);
+            $baseOos = (int) ($state['out_of_stock_detected'] ?? 0);
+            $baseProcessedIds = is_array($state['processed_product_ids'] ?? null)
+                ? array_values(array_map('intval', $state['processed_product_ids']))
+                : [];
+
             $state = $this->saveJobState($state, $tenant);
 
+            $controlCheck = function () use ($tenant, $jobId): ?string {
+                $latest = $this->getLatestJobState($tenant);
+                if (!$latest || ($latest['job_id'] ?? '') !== $jobId) {
+                    return null;
+                }
+                if (($latest['control'] ?? null) === 'cancel' || ($latest['status'] ?? '') === 'cancelled') {
+                    return 'cancelled';
+                }
+                if (($latest['control'] ?? null) === 'pause' || ($latest['status'] ?? '') === 'paused') {
+                    return 'paused';
+                }
+                return null;
+            };
+
             $smartSyncService = app(AmazonSmartSyncService::class);
-            $summary = $smartSyncService->runSmartSync(
+            $summary = $smartSyncService->runBulkFullResync(
                 $limit,
                 $tier,
                 $force,
-                function (array $progress) use (&$state, $tenant): void {
+                function (array $progress) use (
+                    &$state,
+                    $tenant,
+                    $baseChecked,
+                    $baseSuccessful,
+                    $baseFailed,
+                    $baseSkipped,
+                    $baseApiCalls,
+                    $baseStockChanges,
+                    $basePriceChanges,
+                    $baseOos,
+                    $baseProcessedIds
+                ): void {
+                    $latest = $this->getLatestJobState($tenant);
+                    $state['control'] = $latest['control'] ?? $state['control'] ?? null;
                     $state['provider'] = $progress['provider'] ?? $state['provider'] ?? null;
-                    $state['total_target'] = (int) ($progress['total_target'] ?? $state['total_target']);
-                    $state['total_checked'] = (int) ($progress['total_checked'] ?? 0);
-                    $state['successful'] = (int) ($progress['successful'] ?? 0);
-                    $state['failed'] = (int) ($progress['failed'] ?? 0);
-                    $state['skipped_cap'] = (int) ($progress['skipped_cap'] ?? 0);
-                    $state['api_requests_made'] = (int) ($progress['api_requests_made'] ?? 0);
-                    $state['stock_changes'] = (int) ($progress['stock_changes'] ?? 0);
-                    $state['price_changes'] = (int) ($progress['price_changes'] ?? 0);
-                    $state['out_of_stock_detected'] = (int) ($progress['out_of_stock_detected'] ?? 0);
-                    $state['message'] = "Syncing in background ({$state['total_checked']}/{$state['total_target']} checked)...";
+                    $state['total_target'] = max($baseChecked + (int) ($progress['total_target'] ?? 0), (int) ($state['total_target'] ?? 0));
+                    $state['total_checked'] = $baseChecked + (int) ($progress['total_checked'] ?? 0);
+                    $state['successful'] = $baseSuccessful + (int) ($progress['successful'] ?? 0);
+                    $state['failed'] = $baseFailed + (int) ($progress['failed'] ?? 0);
+                    $state['skipped_cap'] = $baseSkipped + (int) ($progress['skipped_cap'] ?? 0);
+                    $state['api_requests_made'] = $baseApiCalls + (int) ($progress['api_requests_made'] ?? 0);
+                    $state['stock_changes'] = $baseStockChanges + (int) ($progress['stock_changes'] ?? 0);
+                    $state['price_changes'] = $basePriceChanges + (int) ($progress['price_changes'] ?? 0);
+                    $state['out_of_stock_detected'] = $baseOos + (int) ($progress['out_of_stock_detected'] ?? 0);
+                    $state['processed_product_ids'] = array_values(array_unique(array_merge(
+                        $baseProcessedIds,
+                        is_array($progress['processed_product_ids'] ?? null) ? $progress['processed_product_ids'] : []
+                    )));
+                    if (($state['control'] ?? null) === 'pause') {
+                        $state['status'] = 'paused';
+                        $state['message'] = "Pausing ({$state['total_checked']}/{$state['total_target']} checked)...";
+                    } elseif (($state['control'] ?? null) === 'cancel') {
+                        $state['status'] = 'cancelled';
+                        $state['message'] = "Cancelling ({$state['total_checked']}/{$state['total_target']} checked)...";
+                    } else {
+                        $state['message'] = "Syncing in background ({$state['total_checked']}/{$state['total_target']} checked)...";
+                    }
                     $state = $this->saveJobState($state, $tenant);
-                }
+                },
+                $controlCheck,
+                $baseProcessedIds
             );
 
-            $state['status'] = 'completed';
+            $stoppedReason = $summary['stopped_reason'] ?? $controlCheck();
             $state['provider'] = $summary['provider'] ?? $state['provider'] ?? null;
-            $state['total_target'] = (int) ($summary['total_target'] ?? $summary['total_checked'] ?? $state['total_target']);
-            $state['total_checked'] = (int) ($summary['total_checked'] ?? 0);
-            $state['successful'] = (int) ($summary['successful'] ?? 0);
-            $state['failed'] = (int) ($summary['failed'] ?? 0);
-            $state['skipped_cap'] = (int) ($summary['skipped_cap'] ?? 0);
-            $state['api_requests_made'] = (int) ($summary['api_requests_made'] ?? 0);
-            $state['stock_changes'] = (int) ($summary['stock_changes'] ?? 0);
-            $state['price_changes'] = (int) ($summary['price_changes'] ?? 0);
-            $state['out_of_stock_detected'] = (int) ($summary['out_of_stock_detected'] ?? 0);
-            $state['finished_at'] = now()->toIso8601String();
-            $state['message'] = $summary['message']
-                ?? "Amazon Smart Sync completed ({$state['successful']}/{$state['total_checked']} synced).";
+            $state['total_target'] = max($baseChecked + (int) ($summary['total_target'] ?? 0), (int) ($state['total_target'] ?? 0));
+            $state['total_checked'] = $baseChecked + (int) ($summary['total_checked'] ?? 0);
+            $state['successful'] = $baseSuccessful + (int) ($summary['successful'] ?? 0);
+            $state['failed'] = $baseFailed + (int) ($summary['failed'] ?? 0);
+            $state['skipped_cap'] = $baseSkipped + (int) ($summary['skipped_cap'] ?? 0);
+            $state['api_requests_made'] = $baseApiCalls + (int) ($summary['api_requests_made'] ?? 0);
+            $state['stock_changes'] = $baseStockChanges + (int) ($summary['stock_changes'] ?? 0);
+            $state['price_changes'] = $basePriceChanges + (int) ($summary['price_changes'] ?? 0);
+            $state['out_of_stock_detected'] = $baseOos + (int) ($summary['out_of_stock_detected'] ?? 0);
+            $state['processed_product_ids'] = array_values(array_unique(array_merge(
+                $baseProcessedIds,
+                is_array($summary['processed_product_ids'] ?? null) ? $summary['processed_product_ids'] : []
+            )));
             $state['error'] = null;
+
+            if ($stoppedReason === 'cancelled') {
+                $state['status'] = 'cancelled';
+                $state['finished_at'] = now()->toIso8601String();
+                $state['message'] = "Cancelled ({$state['successful']}/{$state['total_checked']} synced).";
+            } elseif ($stoppedReason === 'paused') {
+                $state['status'] = 'paused';
+                $state['finished_at'] = null;
+                $state['message'] = "Paused ({$state['successful']}/{$state['total_checked']} synced). Click Resume to continue.";
+            } else {
+                $state['status'] = 'completed';
+                $state['control'] = null;
+                $state['finished_at'] = now()->toIso8601String();
+                $state['message'] = "Full Amazon Resync completed ({$state['successful']}/{$state['total_checked']} synced).";
+            }
 
             return $this->saveJobState($state, $tenant);
         } catch (\Throwable $e) {

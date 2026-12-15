@@ -550,6 +550,477 @@ class AmazonSmartSyncService
     /**
      * Run Smart Sync batch using configured provider and switches.
      */
+    /**
+     * Random 2–5 second anti-block delay between automated Amazon API calls.
+     */
+    protected function throttleAutoSyncGap(): void
+    {
+        if (app()->runningUnitTests()) {
+            return;
+        }
+        usleep(random_int(2000000, 5000000));
+    }
+
+    /**
+     * Scheduled 2-tier Auto-Sync (per tenant DB):
+     * - Phase 1 (every 12 hours): Fast Price & Stock sync using the tenant's
+     *   "Single Product Details Page Sync — Primary & Secondary (Fallback)" chain,
+     *   with a 2–5s random gap between API calls.
+     * - Phase 2 (every 3 days / 72 hours): Full Product Resync (same flow as Products -> Sync Now)
+     *   in small controlled batches (up to 10 products per hourly tick) with a 2–5s gap.
+     *
+     * Every checked product and every run summary is recorded in the active tenant DB
+     * (`inventory_sync_logs` + `site_settings` group `amazon_sync`).
+     */
+    public function runScheduledAutoSync(?int $limit = null, string $tier = 'all', bool $force = false): array
+    {
+        @set_time_limit(900);
+        $config = $this->getConfig();
+        $providers = $this->resolveDetailViewProviders($config);
+        $primaryProvider = $providers['primary'];
+        $secondaryProvider = $providers['secondary'];
+        $startedAt = now()->toIso8601String();
+
+        $summary = [
+            'provider' => $primaryProvider,
+            'secondary_provider' => $secondaryProvider,
+            'tier' => $tier,
+            'total_checked' => 0,
+            'successful' => 0,
+            'failed' => 0,
+            'skipped_cap' => 0,
+            'api_requests_made' => 0,
+            'stock_changes' => 0,
+            'price_changes' => 0,
+            'out_of_stock_detected' => 0,
+            'price_stock_12h' => ['checked' => 0, 'synced' => 0, 'failed' => 0, 'price_changes' => 0, 'stock_changes' => 0],
+            'full_resync_3d' => ['checked' => 0, 'synced' => 0, 'failed' => 0, 'price_changes' => 0, 'stock_changes' => 0],
+            'started_at' => $startedAt,
+            'finished_at' => null,
+            'message' => null,
+        ];
+
+        if ($this->isDailyCapReached($config)) {
+            $summary['finished_at'] = now()->toIso8601String();
+            $summary['message'] = "Daily request cap ({$config['daily_request_cap']}) reached. Auto-sync skipped.";
+            return $summary;
+        }
+
+        // =====================================================================
+        // PHASE 1: Fast Price & Stock Sync (every 12 hours per product)
+        // =====================================================================
+        $priceStockLimit = $limit ? max(1, $limit) : max(30, (int) ($config['batch_limit'] ?? 30));
+        $cutoff12h = now()->subHours(12);
+        $dueForPriceStock = Product::with('variants')
+            ->where('is_amazon_product', true)
+            ->where('status', 'published')
+            ->whereNotNull('amazon_asin')
+            ->where('amazon_asin', '!=', '')
+            ->when(!$force, function ($q) use ($cutoff12h) {
+                $q->where(function ($sub) use ($cutoff12h) {
+                    $sub->whereNull('amazon_synced_at')
+                        ->orWhere('amazon_synced_at', '<=', $cutoff12h);
+                });
+            })
+            ->orderByRaw('amazon_synced_at IS NULL DESC, amazon_synced_at ASC')
+            ->limit($priceStockLimit)
+            ->get();
+
+        if ($dueForPriceStock->isNotEmpty()) {
+            $batchIdx = 0;
+            foreach ($dueForPriceStock->chunk(30) as $chunk) {
+                if ($this->isDailyCapReached($config)) {
+                    $summary['skipped_cap'] += $chunk->count();
+                    break;
+                }
+                if ($batchIdx > 0) {
+                    $this->throttleAutoSyncGap();
+                }
+                $batchIdx++;
+
+                $asins = $chunk->pluck('amazon_asin')->filter()->map(fn($a) => strtoupper((string) $a))->unique()->values()->all();
+                if ($config['sync_variant_stock']) {
+                    $vAsins = $chunk->flatMap(fn($p) => $p->variants->pluck('amazon_asin'))
+                        ->filter()
+                        ->map(fn($a) => strtoupper((string) $a))
+                        ->unique()
+                        ->values()
+                        ->all();
+                    $asins = array_values(array_unique(array_merge($asins, $vAsins)));
+                }
+
+                $batchData = [];
+                $usedProvider = $primaryProvider;
+                $fallbackUsed = false;
+
+                // Try Primary provider first (Custom Scraper API batch /products/price-stock)
+                if ($primaryProvider === 'custom_scraper_api' && $this->hasCustomScraperApi($config)) {
+                    try {
+                        foreach (array_chunk($asins, 30) as $subIdx => $subAsins) {
+                            if ($subIdx > 0) {
+                                $this->throttleAutoSyncGap();
+                            }
+                            $subRes = $this->fetchBatchViaCustomScraperApi($subAsins, $config, true);
+                            $batchData = array_merge($batchData, $subRes);
+                            $this->recordApiRequests(1);
+                            $summary['api_requests_made']++;
+                        }
+                    } catch (\Throwable $e) {
+                        Log::warning("Auto-sync 12h primary ({$primaryProvider}) failed, trying fallback ({$secondaryProvider}): " . $e->getMessage());
+                        $batchData = [];
+                    }
+                }
+
+                // Apply results per product (or fall back to Secondary provider per product with 2–5s gap)
+                foreach ($chunk as $pIdx => $product) {
+                    $asin = strtoupper((string) $product->amazon_asin);
+                    $itemData = $batchData[$asin] ?? null;
+
+                    if ($itemData && $config['sync_variant_stock'] && $product->variants->isNotEmpty()) {
+                        $variantMap = [];
+                        foreach ($product->variants as $v) {
+                            $vAsin = strtoupper((string) ($v->amazon_asin ?: $asin));
+                            if (isset($batchData[$vAsin])) {
+                                $variantMap[$vAsin] = $batchData[$vAsin];
+                            }
+                        }
+                        $itemData['variants'] = $variantMap;
+                    }
+
+                    if ($itemData) {
+                        $res = $this->applyProductUpdate($product, $itemData, $config, $usedProvider, [
+                            'sync_mode' => 'auto_price_stock_12h',
+                            'fallback_used' => $fallbackUsed,
+                        ]);
+                        $summary['total_checked']++;
+                        $summary['price_stock_12h']['checked']++;
+                        if (!empty($res['success']) || ($res['status'] ?? '') === 'success') {
+                            $summary['successful']++;
+                            $summary['price_stock_12h']['synced']++;
+                            if (!empty($res['stock_changed'])) {
+                                $summary['stock_changes']++;
+                                $summary['price_stock_12h']['stock_changes']++;
+                            }
+                            if (!empty($res['price_changed'])) {
+                                $summary['price_changes']++;
+                                $summary['price_stock_12h']['price_changes']++;
+                            }
+                            if (!empty($res['went_oos']) || !empty($res['out_of_stock'])) {
+                                $summary['out_of_stock_detected']++;
+                            }
+                        } else {
+                            $summary['failed']++;
+                            $summary['price_stock_12h']['failed']++;
+                        }
+                        continue;
+                    }
+
+                    // Secondary fallback (e.g. brightdata_lightweight) with 2–5s gap
+                    if ($secondaryProvider && $secondaryProvider !== $primaryProvider) {
+                        if ($pIdx > 0) {
+                            $this->throttleAutoSyncGap();
+                        }
+                        $fallbackConfig = array_merge($config, ['sync_provider' => $secondaryProvider]);
+                        $fbRes = $this->syncSingleProductWithProvider($product, $fallbackConfig, [
+                            'sync_mode' => 'auto_price_stock_12h',
+                            'fallback_used' => true,
+                        ]);
+                        $this->recordApiRequests(1);
+                        $summary['api_requests_made']++;
+                        $summary['total_checked']++;
+                        $summary['price_stock_12h']['checked']++;
+                        if (!empty($fbRes['success'])) {
+                            $summary['successful']++;
+                            $summary['price_stock_12h']['synced']++;
+                            if (!empty($fbRes['stock_changed'])) {
+                                $summary['stock_changes']++;
+                                $summary['price_stock_12h']['stock_changes']++;
+                            }
+                            if (!empty($fbRes['price_changed'])) {
+                                $summary['price_changes']++;
+                                $summary['price_stock_12h']['price_changes']++;
+                            }
+                        } else {
+                            $summary['failed']++;
+                            $summary['price_stock_12h']['failed']++;
+                        }
+                    } else {
+                        $this->logSyncError($product, "No data returned by {$primaryProvider} for ASIN {$asin}", $primaryProvider, [
+                            'sync_mode' => 'auto_price_stock_12h',
+                        ]);
+                        $summary['total_checked']++;
+                        $summary['failed']++;
+                        $summary['price_stock_12h']['checked']++;
+                        $summary['price_stock_12h']['failed']++;
+                    }
+                }
+            }
+        }
+
+        // =====================================================================
+        // PHASE 2: Full Product Resync (every 3 days / 72 hours per product)
+        // Small controlled batch (up to 10/hour) with 2–5s random gap
+        // =====================================================================
+        $fullResyncBatchLimit = $limit ? min(15, max(1, $limit)) : 10;
+        $cutoff72h = now()->subHours(72);
+
+        $recentlyFullSyncedIds = InventorySyncLog::where('supplier', 'amazon')
+            ->where('status', 'success')
+            ->where('created_at', '>=', $cutoff72h)
+            ->where(function ($q) {
+                $q->where('details->engine', 'amazon_direct_import_sync')
+                  ->orWhere('details->sync_mode', 'auto_full_resync_3d');
+            })
+            ->distinct()
+            ->pluck('product_id')
+            ->filter()
+            ->map(fn($id) => (int) $id)
+            ->all();
+
+        $dueForFullResync = Product::with('variants')
+            ->where('is_amazon_product', true)
+            ->where('status', 'published')
+            ->whereNotNull('amazon_asin')
+            ->where('amazon_asin', '!=', '')
+            ->when(!$force && !empty($recentlyFullSyncedIds), fn($q) => $q->whereNotIn('id', $recentlyFullSyncedIds))
+            ->orderByRaw('amazon_synced_at IS NULL DESC, amazon_synced_at ASC')
+            ->limit($fullResyncBatchLimit)
+            ->get();
+
+        foreach ($dueForFullResync as $fIdx => $product) {
+            if ($this->isDailyCapReached($config)) {
+                $summary['skipped_cap']++;
+                break;
+            }
+            if ($fIdx > 0 || $summary['price_stock_12h']['checked'] > 0) {
+                $this->throttleAutoSyncGap();
+            }
+
+            $oldPrice = (float) ($product->price ?? 0);
+            $oldStock = (int) ($product->stock_quantity ?? 0);
+
+            try {
+                $res = $this->syncSingleManualProduct($product);
+                $this->recordApiRequests(1);
+                $summary['api_requests_made']++;
+                $summary['total_checked']++;
+                $summary['full_resync_3d']['checked']++;
+
+                $isOk = (!empty($res['synced']) || in_array(($res['status'] ?? ''), ['success', 'partial'], true))
+                    && empty($res['fallback_mode'])
+                    && ($res['source'] ?? '') !== 'stored_snapshot';
+
+                if ($isOk) {
+                    $summary['successful']++;
+                    $summary['full_resync_3d']['synced']++;
+                    $product->refresh();
+                    if (abs($oldPrice - (float) ($product->price ?? 0)) > 0.001) {
+                        $summary['price_changes']++;
+                        $summary['full_resync_3d']['price_changes']++;
+                    }
+                    if ($oldStock !== (int) ($product->stock_quantity ?? 0)) {
+                        $summary['stock_changes']++;
+                        $summary['full_resync_3d']['stock_changes']++;
+                    }
+                } else {
+                    $summary['failed']++;
+                    $summary['full_resync_3d']['failed']++;
+                }
+            } catch (\Throwable $e) {
+                $summary['total_checked']++;
+                $summary['failed']++;
+                $summary['full_resync_3d']['checked']++;
+                $summary['full_resync_3d']['failed']++;
+                $this->logSyncError($product, $e->getMessage(), $primaryProvider, [
+                    'sync_mode' => 'auto_full_resync_3d',
+                ]);
+            }
+        }
+
+        $summary['finished_at'] = now()->toIso8601String();
+        $summary['message'] = sprintf(
+            'Auto-Sync finished — 12h Price/Stock: %d/%d synced · 3d Full Resync: %d/%d synced.',
+            $summary['price_stock_12h']['synced'],
+            $summary['price_stock_12h']['checked'],
+            $summary['full_resync_3d']['synced'],
+            $summary['full_resync_3d']['checked']
+        );
+
+        // Persist per-tenant run history & timestamps in tenant DB `site_settings`
+        if ($summary['total_checked'] > 0) {
+            SiteSetting::setValue('last_sync_at', now()->toDateTimeString(), 'amazon_sync');
+            if ($summary['price_stock_12h']['checked'] > 0) {
+                SiteSetting::setValue('last_auto_price_stock_sync_at', now()->toDateTimeString(), 'amazon_sync');
+            }
+            if ($summary['full_resync_3d']['checked'] > 0) {
+                SiteSetting::setValue('last_auto_full_resync_at', now()->toDateTimeString(), 'amazon_sync');
+            }
+
+            $existingHistory = json_decode((string) SiteSetting::getValue('auto_sync_run_history', '[]', 'amazon_sync'), true);
+            if (!is_array($existingHistory)) {
+                $existingHistory = [];
+            }
+            array_unshift($existingHistory, [
+                'started_at' => $summary['started_at'],
+                'finished_at' => $summary['finished_at'],
+                'provider' => $summary['provider'],
+                'secondary_provider' => $summary['secondary_provider'],
+                'total_checked' => $summary['total_checked'],
+                'successful' => $summary['successful'],
+                'failed' => $summary['failed'],
+                'api_requests_made' => $summary['api_requests_made'],
+                'price_changes' => $summary['price_changes'],
+                'stock_changes' => $summary['stock_changes'],
+                'price_stock_12h' => $summary['price_stock_12h'],
+                'full_resync_3d' => $summary['full_resync_3d'],
+                'message' => $summary['message'],
+            ]);
+            SiteSetting::setValue(
+                'auto_sync_run_history',
+                json_encode(array_slice($existingHistory, 0, 30), JSON_UNESCAPED_SLASHES),
+                'amazon_sync'
+            );
+        }
+
+        return $summary;
+    }
+
+    /**
+     * Background Full Product Resync batch — uses the EXACT same full resync flow
+     * (`syncProductViaImportFlow`) as Products -> "Sync Now" (price, stock, variants,
+     * per-variant descriptions, titles, galleries, ratings, weight/dimensions, $0 cleanup,
+     * and orphan option pruning) on the active tenant database.
+     */
+    public function runBulkFullResync(
+        ?int $limit = null,
+        string $tier = 'all',
+        bool $ignoreStaleness = false,
+        ?callable $onProgress = null,
+        ?callable $controlCheck = null,
+        array $excludeProductIds = []
+    ): array {
+        @set_time_limit(900);
+        $config = $this->getConfig();
+        $batchLimit = $limit ? max(1, $limit) : $config['batch_limit'];
+        $preferredProvider = $this->hasCustomScraperApi($config)
+            ? 'custom_scraper_api'
+            : ($config['sync_provider'] ?? 'custom_scraper_api');
+
+        $summary = [
+            'provider' => $preferredProvider,
+            'tier' => $tier,
+            'total_target' => 0,
+            'total_checked' => 0,
+            'successful' => 0,
+            'failed' => 0,
+            'skipped_cap' => 0,
+            'api_requests_made' => 0,
+            'stock_changes' => 0,
+            'price_changes' => 0,
+            'out_of_stock_detected' => 0,
+            'processed_product_ids' => [],
+            'stopped_reason' => null,
+            'started_at' => now()->toDateTimeString(),
+            'finished_at' => null,
+            'message' => null,
+            'items' => [],
+        ];
+
+        if ($this->isDailyCapReached($config)) {
+            $summary['finished_at'] = now()->toDateTimeString();
+            $summary['message'] = "Daily request cap ({$config['daily_request_cap']}) reached. Sync skipped to protect budget.";
+            return $summary;
+        }
+
+        $fetchCount = $batchLimit + count($excludeProductIds);
+        $products = $this->selectEligibleProducts($config, $fetchCount, $tier, $ignoreStaleness);
+        if (!empty($excludeProductIds)) {
+            $excludeSet = array_flip(array_map('intval', $excludeProductIds));
+            $products = $products->reject(fn($p) => isset($excludeSet[(int) $p->id]))->take($batchLimit)->values();
+        } else {
+            $products = $products->take($batchLimit)->values();
+        }
+
+        $summary['total_target'] = $products->count();
+        if ($products->isEmpty()) {
+            $summary['finished_at'] = now()->toDateTimeString();
+            $summary['message'] = 'No eligible Amazon products need syncing right now.';
+            return $summary;
+        }
+
+        if ($onProgress) {
+            $onProgress($summary);
+        }
+
+        foreach ($products as $product) {
+            if ($controlCheck) {
+                $signal = $controlCheck();
+                if ($signal === 'cancelled' || $signal === 'paused') {
+                    $summary['stopped_reason'] = $signal;
+                    $summary['finished_at'] = now()->toDateTimeString();
+                    $summary['message'] = $signal === 'cancelled'
+                        ? "Full Amazon Resync cancelled ({$summary['successful']}/{$summary['total_checked']} synced)."
+                        : "Full Amazon Resync paused ({$summary['successful']}/{$summary['total_checked']} synced).";
+                    return $summary;
+                }
+            }
+
+            if ($this->isDailyCapReached($config)) {
+                $summary['skipped_cap']++;
+                continue;
+            }
+
+            $oldPrice = (float) ($product->price ?? 0);
+            $oldStock = (int) ($product->stock_quantity ?? 0);
+
+            try {
+                $res = $this->syncSingleManualProduct($product);
+                $this->recordApiRequests(1);
+                $summary['api_requests_made']++;
+                $summary['total_checked']++;
+                $summary['processed_product_ids'][] = (int) $product->id;
+
+                $isOk = (!empty($res['synced']) || in_array(($res['status'] ?? ''), ['success', 'partial'], true))
+                    && empty($res['fallback_mode'])
+                    && ($res['source'] ?? '') !== 'stored_snapshot';
+                if ($isOk) {
+                    $summary['successful']++;
+                    if (!empty($res['provider'])) {
+                        $summary['provider'] = (string) $res['provider'];
+                    }
+                    $product->refresh();
+                    $newPrice = (float) ($product->price ?? 0);
+                    $newStock = (int) ($product->stock_quantity ?? 0);
+                    if (abs($oldPrice - $newPrice) > 0.001) {
+                        $summary['price_changes']++;
+                    }
+                    if ($oldStock !== $newStock) {
+                        $summary['stock_changes']++;
+                    }
+                    if ($oldStock > 0 && $newStock <= 0) {
+                        $summary['out_of_stock_detected']++;
+                    }
+                } else {
+                    $summary['failed']++;
+                }
+            } catch (\Throwable $e) {
+                $summary['total_checked']++;
+                $summary['failed']++;
+                $summary['processed_product_ids'][] = (int) $product->id;
+                Log::warning("runBulkFullResync failed for product #{$product->id}: " . $e->getMessage());
+            }
+
+            if ($onProgress) {
+                $onProgress($summary);
+            }
+        }
+
+        $summary['finished_at'] = now()->toDateTimeString();
+        $summary['message'] = "Full Amazon Resync completed ({$summary['successful']}/{$summary['total_checked']} synced).";
+
+        return $summary;
+    }
+
     public function runSmartSync(?int $limit = null, string $tier = 'all', bool $ignoreStaleness = false, ?callable $onProgress = null): array
     {
         @set_time_limit(900);

@@ -187,6 +187,36 @@ class AmazonSyncSettingsController extends Controller
         }
     }
 
+    public function controlManualJob(Request $request)
+    {
+        $action = strtolower(trim((string) $request->input('action', '')));
+        if (!in_array($action, ['pause', 'resume', 'cancel'], true)) {
+            return response()->json([
+                'success' => false,
+                'message' => 'Invalid action. Allowed: pause, resume, cancel.',
+            ], 422);
+        }
+
+        try {
+            $job = match ($action) {
+                'pause' => $this->manualJobService->pause(),
+                'resume' => $this->manualJobService->resume(),
+                'cancel' => $this->manualJobService->cancel(),
+            };
+
+            return response()->json([
+                'success' => true,
+                'message' => $job['message'] ?? "Manual sync {$action}d.",
+                'data' => $job,
+            ]);
+        } catch (Exception $e) {
+            return response()->json([
+                'success' => false,
+                'message' => "Failed to {$action} manual sync job: " . $e->getMessage(),
+            ], 500);
+        }
+    }
+
     /**
      * Test a sync provider with a sample ASIN.
      */
