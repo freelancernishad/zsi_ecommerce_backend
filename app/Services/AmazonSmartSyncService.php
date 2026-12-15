@@ -27,6 +27,7 @@ class AmazonSmartSyncService
     public const SETTINGS_GROUP = 'amazon_sync';
     public const USAGE_GROUP = 'amazon_sync_usage';
     public const DETAIL_VIEW_COOLDOWN_HOURS = 6;
+    public const DETAIL_VIEW_VARIANT_GROUP_SIZE = 10;
 
     /**
      * Load all switchable Amazon Smart Sync settings with sensible cost-saving defaults.
@@ -1376,7 +1377,52 @@ class AmazonSmartSyncService
     }
 
     /**
-     * Stage 1 detail-view sync: fetch only the lowest-priced default variant's live price & stock.
+     * Build a group of up to $groupSize unsynced variant ASINs with $leaderAsin first
+     * so storefront detail-view sync fetches 10 variants per single /products/price-stock call
+     * (e.g. 27 variants -> Group 1: 10 on load, Group 2: 10 on click outside G1, Group 3: 7 on click outside G1+G2).
+     *
+     * @return array{group_asins: array<int, string>, remaining_after: int}
+     */
+    protected function resolveDetailViewVariantGroup(
+        Product $product,
+        string $leaderAsin,
+        string $tenant,
+        int $groupSize = self::DETAIL_VIEW_VARIANT_GROUP_SIZE
+    ): array {
+        $leader = strtoupper(trim($leaderAsin));
+        $allValid = $product->variants
+            ->pluck('amazon_asin')
+            ->map(fn($a) => strtoupper(trim((string) $a)))
+            ->filter(fn($a) => strlen($a) === 10 && preg_match('/^[A-Z0-9]{10}$/', $a))
+            ->unique()
+            ->values()
+            ->all();
+
+        $unsynced = [];
+        if ($leader !== '') {
+            $unsynced[] = $leader;
+        }
+        foreach ($allValid as $asin) {
+            if ($asin === $leader) {
+                continue;
+            }
+            if (!Cache::has("{$tenant}_detail_view_asin_recent_{$product->id}_{$asin}")) {
+                $unsynced[] = $asin;
+            }
+        }
+
+        $groupAsins = array_slice($unsynced, 0, max(1, $groupSize));
+        $remainingAfter = max(0, count($unsynced) - count($groupAsins));
+
+        return [
+            'group_asins' => $groupAsins,
+            'remaining_after' => $remainingAfter,
+        ];
+    }
+
+    /**
+     * Stage 1 detail-view sync: fetch the primary/leader variant + up to 9 unsynced siblings (group of 10)
+     * in a single /products/price-stock call so clicking any of those 10 variants is instant (0ms, no loader).
      */
     protected function syncPrimaryVariantOnDetailView(Product $product, array $config): array
     {
@@ -1385,57 +1431,69 @@ class AmazonSmartSyncService
         $primaryAsin = strtoupper(trim((string) ($primaryVariant?->amazon_asin ?: $parentAsin)));
         $providers = $this->resolveDetailViewProviders($config);
         $provider = $providers['primary'];
+        $tenant = $this->tenantCachePrefix();
+        $cooldownHours = $this->resolveDetailViewCooldownHours($config);
 
         try {
-            $fetchRes = $this->fetchSingleAsinPriceStockWithFallback($primaryAsin, $product->amazon_url, $config);
-            if (($fetchRes['api_calls'] ?? 0) > 0) {
-                $this->recordApiRequests((int) $fetchRes['api_calls']);
-            }
-            $provider = (string) ($fetchRes['provider'] ?? $provider);
-            $data = $fetchRes['data'] ?? null;
-            if (!$data) {
-                throw new Exception("Unable to fetch primary price/stock for ASIN {$primaryAsin} via {$provider}.");
-            }
+            $asinDataMap = [];
+            $remainingAfter = 0;
 
-            $asinDataMap = [
-                $primaryAsin => [
-                    'price' => (float) ($data['price'] ?? 0),
-                    'stock' => (int) ($data['stock'] ?? 0),
-                    'available' => !empty($data['available']),
-                    'title' => $data['title'] ?? null,
-                ],
-            ];
-
-            if (!empty($data['variants']) && is_array($data['variants'])) {
-                foreach ($data['variants'] as $vAsin => $vInfo) {
-                    $cleanAsin = strtoupper(trim((string) $vAsin));
-                    $vPrice = (float) ($vInfo['price'] ?? 0);
-                    if (strlen($cleanAsin) === 10 && $cleanAsin !== $primaryAsin && $vPrice > 0) {
-                        $asinDataMap[$cleanAsin] = $vInfo;
-                    }
+            if ($this->hasCustomScraperApi($config) && $product->variants->count() > 1) {
+                $groupInfo = $this->resolveDetailViewVariantGroup($product, $primaryAsin, $tenant, self::DETAIL_VIEW_VARIANT_GROUP_SIZE);
+                $groupAsins = $groupInfo['group_asins'];
+                $remainingAfter = $groupInfo['remaining_after'];
+                $batchMap = $this->fetchBatchViaCustomScraperApi($groupAsins, $config, false);
+                if (!empty($batchMap)) {
+                    $this->recordApiRequests(1);
+                    $provider = 'custom_scraper_api';
+                    $asinDataMap = $batchMap;
                 }
             }
 
-            $allVariantAsins = $product->variants
-                ->pluck('amazon_asin')
-                ->map(fn($a) => strtoupper(trim((string) $a)))
-                ->filter(fn($a) => strlen($a) === 10 && preg_match('/^[A-Z0-9]{10}$/', $a))
-                ->unique()
-                ->take(20)
-                ->values()
-                ->all();
+            if (empty($asinDataMap)) {
+                $fetchRes = $this->fetchSingleAsinPriceStockWithFallback($primaryAsin, $product->amazon_url, $config);
+                if (($fetchRes['api_calls'] ?? 0) > 0) {
+                    $this->recordApiRequests((int) $fetchRes['api_calls']);
+                }
+                $provider = (string) ($fetchRes['provider'] ?? $provider);
+                $data = $fetchRes['data'] ?? null;
+                if (!$data) {
+                    throw new Exception("Unable to fetch primary price/stock for ASIN {$primaryAsin} via {$provider}.");
+                }
 
-            $remainingAsins = array_values(array_diff($allVariantAsins, array_keys($asinDataMap)));
-            $hasRemaining = !empty($remainingAsins);
+                $asinDataMap = [
+                    $primaryAsin => [
+                        'price' => (float) ($data['price'] ?? 0),
+                        'stock' => (int) ($data['stock'] ?? 0),
+                        'available' => !empty($data['available']),
+                        'title' => $data['title'] ?? null,
+                    ],
+                ];
 
-            $updateRes = $this->applyVariantPriceStockMap($product, $asinDataMap, $config, !$hasRemaining);
+                if (!empty($data['variants']) && is_array($data['variants'])) {
+                    foreach ($data['variants'] as $vAsin => $vInfo) {
+                        $cleanAsin = strtoupper(trim((string) $vAsin));
+                        $vPrice = (float) ($vInfo['price'] ?? 0);
+                        if (strlen($cleanAsin) === 10 && $cleanAsin !== $primaryAsin && $vPrice > 0) {
+                            $asinDataMap[$cleanAsin] = $vInfo;
+                        }
+                    }
+                }
+                $allValidCount = $product->variants->pluck('amazon_asin')->filter()->unique()->count();
+                $remainingAfter = max(0, $allValidCount - count($asinDataMap));
+            }
+
+            $allDone = $remainingAfter === 0;
+            $updateRes = $this->applyVariantPriceStockMap($product, $asinDataMap, $config, $allDone);
             $this->clearAsinFailure($primaryAsin);
 
             $syncedAsins = array_keys($asinDataMap);
             $syncedVariantIds = $this->resolveSyncedVariantIds($product, $syncedAsins);
-            $tenant = $this->tenantCachePrefix();
             foreach ($syncedAsins as $sAsin) {
-                Cache::put("{$tenant}_detail_view_asin_recent_{$product->id}_{$sAsin}", true, now()->addMinutes(2));
+                Cache::put("{$tenant}_detail_view_asin_recent_{$product->id}_{$sAsin}", true, now()->addHours($cooldownHours));
+            }
+            if ($allDone) {
+                Cache::put("{$tenant}_detail_view_sync_recent_{$product->id}", true, now()->addHours($cooldownHours));
             }
 
             InventorySyncLog::create([
@@ -1450,11 +1508,12 @@ class AmazonSmartSyncService
                 'old_price' => $updateRes['old_price'],
                 'new_price' => $updateRes['new_price'],
                 'details' => [
-                    'engine' => 'amazon_detail_view_primary',
+                    'engine' => 'amazon_detail_view_primary_group',
                     'provider' => $provider,
                     'trigger' => 'detail_view',
                     'stage' => 'primary',
-                    'remaining_count' => count($remainingAsins),
+                    'group_size' => count($syncedAsins),
+                    'remaining_count' => $remainingAfter,
                     'variants' => $updateRes['variant_logs'],
                 ],
             ]);
@@ -1878,36 +1937,57 @@ class AmazonSmartSyncService
         $provider = $providers['primary'];
 
         try {
-            $fetchRes = $this->fetchSingleAsinPriceStockWithFallback($targetAsin, $product->amazon_url, $config);
-            if (($fetchRes['api_calls'] ?? 0) > 0) {
-                $this->recordApiRequests((int) $fetchRes['api_calls']);
-            }
-            $provider = (string) ($fetchRes['provider'] ?? $provider);
-            $data = $fetchRes['data'] ?? null;
-            if (!$data) {
-                throw new Exception("Unable to fetch variant price/stock for ASIN {$targetAsin} via {$provider}.");
-            }
+            $asinDataMap = [];
+            $remainingAfter = 0;
 
-            $asinDataMap = [
-                $targetAsin => [
-                    'price' => (float) ($data['price'] ?? 0),
-                    'stock' => (int) ($data['stock'] ?? 0),
-                    'available' => !empty($data['available']),
-                    'title' => $data['title'] ?? null,
-                ],
-            ];
-
-            if (!empty($data['variants']) && is_array($data['variants'])) {
-                foreach ($data['variants'] as $vAsin => $vInfo) {
-                    $cleanAsin = strtoupper(trim((string) $vAsin));
-                    $vPrice = (float) ($vInfo['price'] ?? 0);
-                    if (strlen($cleanAsin) === 10 && $cleanAsin !== $targetAsin && $vPrice > 0) {
-                        $asinDataMap[$cleanAsin] = $vInfo;
-                    }
+            // Group-leader batch sync: when clicking a variant outside already-synced groups,
+            // sync the clicked variant + up to 9 unsynced siblings (group of 10) in ONE /products/price-stock call.
+            if ($this->hasCustomScraperApi($config) && $product->variants->count() > 1) {
+                $groupInfo = $this->resolveDetailViewVariantGroup($product, $targetAsin, $tenant, self::DETAIL_VIEW_VARIANT_GROUP_SIZE);
+                $groupAsins = $groupInfo['group_asins'];
+                $remainingAfter = $groupInfo['remaining_after'];
+                $batchMap = $this->fetchBatchViaCustomScraperApi($groupAsins, $config, false);
+                if (!empty($batchMap)) {
+                    $this->recordApiRequests(1);
+                    $provider = 'custom_scraper_api';
+                    $asinDataMap = $batchMap;
                 }
             }
 
-            $updateRes = $this->applyVariantPriceStockMap($product, $asinDataMap, $config, false);
+            if (empty($asinDataMap)) {
+                $fetchRes = $this->fetchSingleAsinPriceStockWithFallback($targetAsin, $product->amazon_url, $config);
+                if (($fetchRes['api_calls'] ?? 0) > 0) {
+                    $this->recordApiRequests((int) $fetchRes['api_calls']);
+                }
+                $provider = (string) ($fetchRes['provider'] ?? $provider);
+                $data = $fetchRes['data'] ?? null;
+                if (!$data) {
+                    throw new Exception("Unable to fetch variant price/stock for ASIN {$targetAsin} via {$provider}.");
+                }
+
+                $asinDataMap = [
+                    $targetAsin => [
+                        'price' => (float) ($data['price'] ?? 0),
+                        'stock' => (int) ($data['stock'] ?? 0),
+                        'available' => !empty($data['available']),
+                        'title' => $data['title'] ?? null,
+                    ],
+                ];
+
+                if (!empty($data['variants']) && is_array($data['variants'])) {
+                    foreach ($data['variants'] as $vAsin => $vInfo) {
+                        $cleanAsin = strtoupper(trim((string) $vAsin));
+                        $vPrice = (float) ($vInfo['price'] ?? 0);
+                        if (strlen($cleanAsin) === 10 && $cleanAsin !== $targetAsin && $vPrice > 0) {
+                            $asinDataMap[$cleanAsin] = $vInfo;
+                        }
+                    }
+                }
+                $remainingAfter = 1;
+            }
+
+            $allDone = $remainingAfter === 0;
+            $updateRes = $this->applyVariantPriceStockMap($product, $asinDataMap, $config, $allDone);
             $this->ensureVariantGalleryImages($product, $variant->fresh() ?? $variant, $config);
             $product->syncLowestVariantPrice();
             $syncedAsins = array_keys($asinDataMap);
@@ -1915,6 +1995,9 @@ class AmazonSmartSyncService
 
             foreach ($syncedAsins as $sAsin) {
                 Cache::put("{$tenant}_detail_view_asin_recent_{$product->id}_{$sAsin}", true, now()->addHours($cooldownHours));
+            }
+            if ($allDone) {
+                Cache::put("{$tenant}_detail_view_sync_recent_{$product->id}", true, now()->addHours($cooldownHours));
             }
 
             InventorySyncLog::create([
