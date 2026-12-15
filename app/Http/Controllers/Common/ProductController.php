@@ -696,7 +696,7 @@ class ProductController extends Controller
             'type' => 'product',
             'canonical_path' => $productCanonical,
             'data' => $this->attachSyncTimestampsUtc($product),
-        ]);
+        ])->header('Cache-Control', 'no-store, no-cache, must-revalidate, max-age=0');
     }
 
     public function show($idOrSlug)

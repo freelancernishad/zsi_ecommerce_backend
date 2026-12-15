@@ -89,6 +89,11 @@ class AmazonAuditSyncDefectsCommand extends Command
             ->where('sync_markup_type', 'fixed')
             ->where('sync_markup_value', -1)
             ->count();
+        $markupPlus15Pct = Product::where('is_amazon_product', true)
+            ->where('sync_markup_type', 'percentage')
+            ->where('sync_markup_value', 15)
+            ->count();
+        $markupNotMinus1 = max(0, $totalAmazonProducts - $markupFixedNeg1);
 
         // 6. Missing dimensions / barcode
         $missingDimensions = Product::where('is_amazon_product', true)
@@ -112,7 +117,9 @@ class AmazonAuditSyncDefectsCommand extends Command
             'products_all_variants_stock_20' => $productsAllVariantsStock20,
             'markup_null_products' => $markupNull,
             'markup_zero_percent_products' => $markupZeroPct,
+            'markup_plus_15_percent_products' => $markupPlus15Pct,
             'markup_fixed_minus_1_products' => $markupFixedNeg1,
+            'markup_not_minus_1_products' => $markupNotMinus1,
             'missing_dimensions_products' => $missingDimensions,
             'missing_barcode_products' => $missingBarcode,
         ];

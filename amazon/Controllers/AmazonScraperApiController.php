@@ -235,8 +235,10 @@ class AmazonScraperApiController extends Controller
             'include_variation_prices' => $request->boolean('include_variation_prices', true),
             'max_variations' => (int) $request->input('max_variations', 10),
             'profit_margin_percent' => (float) $request->input('profit_margin_percent', 0),
-            'markup_type' => $request->input('markup_type', 'percentage'),
-            'fixed_markup_amount' => (float) $request->input('fixed_markup_amount', 0),
+            'markup_type' => $request->input('markup_type', 'fixed'),
+            'fixed_markup_amount' => $request->has('fixed_markup_amount')
+                ? (float) $request->input('fixed_markup_amount')
+                : ($request->input('markup_type', 'fixed') === 'fixed' ? -1.0 : 0.0),
             'category_id' => $request->input('category_id'),
             'default_stock' => (int) $request->input('default_stock', 20),
             'status' => $request->input('status', 'published'),
