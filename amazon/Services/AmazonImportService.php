@@ -335,26 +335,13 @@ class AmazonImportService
                 return rtrim($slice, " \t\n\r\0\x0B,;:-·");
             };
 
-            $seoTitleAuto = $truncateAtBoundary(
-                html_entity_decode((string) ($amazonData['title'] ?? ''), ENT_QUOTES | ENT_HTML5, 'UTF-8'),
-                70
-            );
-            $seoDescriptionAuto = $plainForShort !== '' ? $truncateAtBoundary($plainForShort, 160) : null;
-
-            $resolvedSeoTitle = trim((string) ($existingAmazonProduct?->seo_title ?? '')) !== ''
-                ? $existingAmazonProduct->seo_title
-                : ($seoTitleAuto !== '' ? $seoTitleAuto : null);
-            $resolvedSeoDescription = trim((string) ($existingAmazonProduct?->seo_description ?? '')) !== ''
-                ? $existingAmazonProduct->seo_description
-                : $seoDescriptionAuto;
+            $shortDescAuto = $plainForShort !== '' ? $truncateAtBoundary($plainForShort, 160) : null;
 
             $productPayload = [
                 'name' => $amazonData['title'],
                 'slug' => $slug,
                 'description' => $cleanDescription,
-                'short_description' => $seoDescriptionAuto ?? Str::limit($plainForShort, 160),
-                'seo_title' => $resolvedSeoTitle,
-                'seo_description' => $resolvedSeoDescription,
+                'short_description' => $shortDescAuto ?? Str::limit($plainForShort, 160),
                 'price' => $salePrice,
                 'original_price' => $originalPrice,
                 'cost_per_item' => $costPrice,
@@ -398,8 +385,6 @@ class AmazonImportService
                         'name' => $amazonData['title'],
                         'description' => $productPayload['description'],
                         'short_description' => $productPayload['short_description'],
-                        'seo_title' => trim((string) ($existingProduct->seo_title ?? '')) !== '' ? $existingProduct->seo_title : $seoTitleAuto,
-                        'seo_description' => trim((string) ($existingProduct->seo_description ?? '')) !== '' ? $existingProduct->seo_description : $seoDescriptionAuto,
                         'price' => $salePrice,
                         'original_price' => $originalPrice,
                         'cost_per_item' => $costPrice,

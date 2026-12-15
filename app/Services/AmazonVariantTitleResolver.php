@@ -353,10 +353,12 @@ class AmazonVariantTitleResolver
                 $conflicts[] = "connector_conflict:{$connConflict}!=selected:{$opt}";
             }
 
-            // 3. Check measurement unit conflict in same family
-            $unitConflict = $this->findConflictingMeasurementToken($cleanTitle, $opt);
-            if ($unitConflict !== null) {
-                $conflicts[] = "unit_conflict:{$unitConflict}!=selected:{$opt}";
+            // 3. Check measurement unit conflict in same family (skip if title already satisfies option via equivalent/multi-pack math like "(4) 4 lb. Bags" = 16 lb)
+            if (!$this->titleContainsEquivalentMeasurement($cleanTitle, $opt)) {
+                $unitConflict = $this->findConflictingMeasurementToken($cleanTitle, $opt);
+                if ($unitConflict !== null) {
+                    $conflicts[] = "unit_conflict:{$unitConflict}!=selected:{$opt}";
+                }
             }
 
             // 4. Check stale diaper weight range when diaper size changed from parent title
@@ -679,6 +681,16 @@ class AmazonVariantTitleResolver
                         }
                     }
                 }
+                // Check multi-pack product weight equivalence: e.g. "(4) 4 lb. Bags" or "4 x 4 lb" equals "16 Pound (Pack of 1)"
+                if ($requiredPack === null) {
+                    $multiPackPattern = '/\(\s*(\d+)\s*\)\s*(\d+(?:\.\d+)?)[\s-]*(?:' . $unitRegex . ')(?![a-zA-Z0-9])/i';
+                    if (preg_match($multiPackPattern, $title, $mm)) {
+                        $total = (float) $mm[1] * (float) $mm[2];
+                        if (abs($total - $optNum) <= 0.01) {
+                            return true;
+                        }
+                    }
+                }
                 return false;
             }
         }
@@ -701,6 +713,7 @@ class AmazonVariantTitleResolver
             . 'Pack\s+of\s+' . $n
             . '|' . $n . '[\s-]*(?:' . $containers . ')'
             . '|' . $n . '\s*\([^)]{1,24}\)\s*(?:' . $containers . ')'
+            . '|\(\s*' . $n . '\s*\)\s*(?:\d+(?:\.\d+)?\s*[a-zA-Z.]+\s*)?(?:' . $containers . ')'
             . ')(?![a-zA-Z0-9])/i';
         return (bool) preg_match($pattern, $title);
     }

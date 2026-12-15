@@ -176,6 +176,23 @@ class AmazonSyncFixesTest extends TestCase
             [['Salmon & Rice', 'Lamb & Oat Meal'], ['16 Pound (Pack of 1)', '30 Pound (Pack of 1)']]
         );
         $this->assertSame('Purina Pro Plan Sensitive Skin and Sensitive Stomach Dog Food Lamb and Oat Meal Formula - 16 lb. Bag', $purinaLamb['title']);
+
+        // #339 Multi-bag weight equivalence: "(4) 4 lb. Bags" = 16 lb (must NOT become "(4) 16 Pound Bags" or append "- 4 Pound (Pack of 4)")
+        $purinaChicken16 = $resolver->resolve(
+            'Purina ONE Chicken and Rice Formula Dry Dog Food - (4) 4 lb. Bags',
+            'Purina ONE Lamb and Rice Formula Dry Dog Food for Digestive Support',
+            ['Chicken', '16 Pound (Pack of 1)'],
+            [['Chicken', 'Lamb'], ['16 Pound (Pack of 1)', '31.1 Pound (Pack of 1)']]
+        );
+        $this->assertSame('Purina ONE Chicken and Rice Formula Dry Dog Food - (4) 4 lb. Bags', $purinaChicken16['title']);
+
+        $purinaLamb4x4 = $resolver->resolve(
+            'Purina ONE Lamb and Rice Dry Dog Food, (4) 4 lb Bags',
+            'Purina ONE Lamb and Rice Formula Dry Dog Food for Digestive Support',
+            ['Lamb', '4 Pound (Pack of 4)'],
+            [['Chicken', 'Lamb'], ['4 Pound (Pack of 4)', '8 Pound (Pack of 1)']]
+        );
+        $this->assertSame('Purina ONE Lamb and Rice Dry Dog Food, (4) 4 lb Bags', $purinaLamb4x4['title']);
     }
 
     public function test_normalize_full_product_handles_asin_mismatch_rating_scope_and_separate_aplus(): void
