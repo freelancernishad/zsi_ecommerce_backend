@@ -1357,7 +1357,15 @@ class AmazonCustomScraperService
 
         $aplus = trim((string) ($raw['aplus_description'] ?? ''));
         if ($aplus !== '' && $aplus !== $desc) {
-            $parts[] = '<div>' . nl2br(e($aplus)) . '</div>';
+            // Strip Amazon A+ storefront navigation boilerplate ("From the brand Shop ... Visit the Store ...")
+            $aplusCleaned = trim((string) preg_replace(
+                '/From\s+the\s+brand\b[\s\S]*?Visit\s+the\s+Store(?:\s+Shop\b[\s\S]*?Visit\s+the\s+Store)*/i',
+                '',
+                $aplus
+            ));
+            if ($aplusCleaned !== '') {
+                $parts[] = '<div>' . nl2br(e($aplusCleaned)) . '</div>';
+            }
         }
 
         return implode("\n", $parts);

@@ -212,6 +212,19 @@ class CartController extends Controller
             $normalizedOptions
         );
 
+        // Hard $0.00 price guard: never allow adding a product or variant with effective price <= 0 regardless of stock
+        $productForPrice = Product::find($productId);
+        $variantForPrice = $variantId !== null ? ProductVariant::find($variantId) : null;
+        $effectiveUnitPrice = $variantForPrice
+            ? ((float) ($variantForPrice->discount_price ?? 0) > 0 ? (float) $variantForPrice->discount_price : (float) ($variantForPrice->price ?? 0))
+            : ((float) ($productForPrice->sale_price ?? 0) > 0 ? (float) $productForPrice->sale_price : (float) ($productForPrice->price ?? 0));
+        if ($effectiveUnitPrice <= 0) {
+            return response()->json([
+                'status' => 'error',
+                'message' => 'This item is currently unavailable for purchase.',
+            ], 422);
+        }
+
         $cart = $this->findExistingCartItem($userId, $productId, $variantId, $normalizedOptions);
 
         if ($cart) {

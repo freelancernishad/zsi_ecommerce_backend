@@ -554,6 +554,18 @@ class AmazonVariantTitleResolver
             return true;
         }
 
+        // Singular/plural stem match (e.g. "Puppies" satisfies "Puppy")
+        $cleanOpt = trim($opt);
+        if (preg_match('/^[a-z]{3,}y$/i', $cleanOpt)) {
+            if ($this->titleContainsToken($title, substr($cleanOpt, 0, -1) . 'ies')) {
+                return true;
+            }
+        } elseif (preg_match('/^[a-z]{3,}ies$/i', $cleanOpt)) {
+            if ($this->titleContainsToken($title, substr($cleanOpt, 0, -3) . 'y')) {
+                return true;
+            }
+        }
+
         // Handle "Label: Value" options such as "Variety: Chicken and Peanut Butter" where
         // the Amazon title already has "Variety Pack ... - Chicken and Peanut Butter"
         if (str_contains($opt, ':')) {

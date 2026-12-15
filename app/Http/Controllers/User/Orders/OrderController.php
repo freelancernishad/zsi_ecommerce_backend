@@ -322,18 +322,26 @@ class OrderController extends Controller
                         throw new \Exception("Product '{$product->name}' is out of stock or does not have enough quantity.");
                     }
 
-                    if ($variant && (float) ($variant->discount_price ?? 0) > 0) {
-                        $unitPrice = (float) $variant->discount_price;
-                        $unitOrig = (float) (($variant->price ?? 0) > 0 ? $variant->price : $unitPrice);
-                    } elseif ($variant && (float) ($variant->price ?? 0) > 0) {
-                        $unitPrice = (float) $variant->price;
-                        $unitOrig = $unitPrice;
+                    if ($variant) {
+                        if ((float) ($variant->discount_price ?? 0) > 0) {
+                            $unitPrice = (float) $variant->discount_price;
+                            $unitOrig = (float) (($variant->price ?? 0) > 0 ? $variant->price : $unitPrice);
+                        } elseif ((float) ($variant->price ?? 0) > 0) {
+                            $unitPrice = (float) $variant->price;
+                            $unitOrig = $unitPrice;
+                        } else {
+                            throw new \Exception("Product variant '{$variant->combination_label}' is currently unavailable for purchase.");
+                        }
                     } elseif ((float) ($product->sale_price ?? 0) > 0) {
                         $unitPrice = (float) $product->sale_price;
                         $unitOrig = (float) ($product->price > 0 ? $product->price : $unitPrice);
                     } else {
                         $unitPrice = (float) $product->price;
                         $unitOrig = (float) (($product->original_price ?? 0) > $unitPrice ? $product->original_price : $unitPrice);
+                    }
+
+                    if ($unitPrice <= 0) {
+                        throw new \Exception("Product '{$product->name}' is currently unavailable for purchase.");
                     }
 
                     $serverSubtotal += ($unitPrice * $quantity);

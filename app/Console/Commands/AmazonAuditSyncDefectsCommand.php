@@ -103,6 +103,16 @@ class AmazonAuditSyncDefectsCommand extends Command
             ->where(fn ($q) => $q->whereNull('barcode')->orWhere('barcode', ''))
             ->count();
 
+        // 7. $0.00 price variants (split stock=0 vs CRITICAL stock>0)
+        $zeroPriceStockZero = ProductVariant::whereHas('product', fn ($q) => $q->where('is_amazon_product', true))
+            ->where('price', '<=', 0)
+            ->where('available_quantity', '<=', 0)
+            ->count();
+        $zeroPriceStockPositive = ProductVariant::whereHas('product', fn ($q) => $q->where('is_amazon_product', true))
+            ->where('price', '<=', 0)
+            ->where('available_quantity', '>', 0)
+            ->count();
+
         $report = [
             'database' => config('database.connections.mysql.database'),
             'total_amazon_products' => $totalAmazonProducts,
@@ -122,6 +132,8 @@ class AmazonAuditSyncDefectsCommand extends Command
             'markup_not_minus_1_products' => $markupNotMinus1,
             'missing_dimensions_products' => $missingDimensions,
             'missing_barcode_products' => $missingBarcode,
+            'variants_price_zero_stock_zero' => $zeroPriceStockZero,
+            'variants_price_zero_stock_gt_zero_CRITICAL' => $zeroPriceStockPositive,
         ];
 
         if ($this->option('json')) {

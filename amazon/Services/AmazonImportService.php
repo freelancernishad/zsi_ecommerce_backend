@@ -301,12 +301,25 @@ class AmazonImportService
                 $amazonData['description'] ?? '',
                 (string) ($amazonData['title'] ?? '')
             );
+            // Strip Amazon A+ storefront nav blocks ("From the brand ... Visit the Store ...")
+            $cleanDescription = trim((string) preg_replace(
+                '/<div\b[^>]*>\s*From\s+the\s+brand\b[\s\S]*?Visit\s+the\s+Store[\s\S]*?<\/div>/i',
+                '',
+                $cleanDescription
+            ));
+
+            // Build properly spaced short/SEO description (never concatenate tags like "About this itemCONTAINS:")
+            $plainForShort = (string) preg_replace('/<h[1-6]\b[^>]*>\s*About\s+this\s+item\s*<\/h[1-6]>/i', '', $cleanDescription);
+            $plainForShort = (string) preg_replace('/<\/(?:li|p|div|h[1-6]|tr)>/i', ' ', $plainForShort);
+            $plainForShort = (string) preg_replace('/<br\s*\/?>/i', ' ', $plainForShort);
+            $plainForShort = html_entity_decode(strip_tags($plainForShort), ENT_QUOTES | ENT_HTML5, 'UTF-8');
+            $plainForShort = trim((string) preg_replace('/\s+/', ' ', $plainForShort));
 
             $productPayload = [
                 'name' => $amazonData['title'],
                 'slug' => $slug,
                 'description' => $cleanDescription,
-                'short_description' => Str::limit(strip_tags($cleanDescription), 160),
+                'short_description' => Str::limit($plainForShort, 160),
                 'price' => $salePrice,
                 'original_price' => $originalPrice,
                 'cost_per_item' => $costPrice,
@@ -460,11 +473,11 @@ class AmazonImportService
                         ? 0
                         : (isset($v['stock']) && is_numeric($v['stock']) ? max(0, (int)$v['stock']) : $defaultStock);
 
-                    // Never copy a different pack/parent variant's price onto an out-of-stock variant
-                    // when Amazon provides no price (keep 0 so storefront hides price like Amazon).
+                    // Never create a brand-new $0.00 ghost variant when Amazon has no active offer ($vCost <= 0 && $vStock <= 0)
+                    $isNoOfferZeroPrice = ($vCost <= 0 && $vStock <= 0);
                     if ($vPrice <= 0 && $vStock > 0) {
                         $vPrice = $salePrice;
-                    } elseif ($vCost <= 0 && $vStock <= 0) {
+                    } elseif ($isNoOfferZeroPrice) {
                         $vPrice = 0.0;
                     }
 
@@ -585,6 +598,28 @@ class AmazonImportService
                     }
 
                     if ($matched) {
+                        // Guard against $0.00 sellable/ghost variants when Amazon has no current offer:
+                        // - If the variant previously had a valid positive price, keep it at stock=0 with its last known price.
+                        // - If it had NO valid price (already $0.00) and still has no Amazon offer, soft-delete it so no $0.00 variant remains.
+                        if ($isNoOfferZeroPrice) {
+                            $existingPrice = (float) ($matched->price ?? 0);
+                            if ($existingPrice > 0) {
+                                $payload['price'] = $existingPrice;
+                                $payload['stock'] = 0;
+                                $payload['available_quantity'] = 0;
+                            } else {
+                                $matched->update(['stock' => 0, 'available_quantity' => 0]);
+                                $matched->delete();
+                                $softDisabledVariants[] = [
+                                    'variant_id' => $matched->id,
+                                    'asin' => $vAsin,
+                                    'sku' => $vSku,
+                                    'label' => $vLabel,
+                                    'reason' => 'no_offer_zero_price_removed',
+                                ];
+                                continue;
+                            }
+                        }
                         if ($rawProductTitle === null && !empty($matched->title) && strcasecmp((string) $matched->title, (string) $product->name) !== 0) {
                             $existingResolved = $titleResolver->resolve(
                                 (string) $matched->title,
@@ -604,15 +639,33 @@ class AmazonImportService
                         $keptIds[] = $matched->id;
                         $savedVariantId = $matched->id;
                     } else {
-                        $created = ProductVariant::create(array_merge(['product_id' => $product->id], $payload));
-                        $keptIds[] = $created->id;
-                        $savedVariantId = $created->id;
-                        $addedVariants[] = [
-                            'variant_id' => $created->id,
-                            'asin' => $vAsin,
-                            'sku' => $vSku,
-                            'label' => $vLabel,
-                        ];
+                        if ($isNoOfferZeroPrice) {
+                            // Never create a new $0.00 variant when Amazon has no current offer
+                            continue;
+                        }
+                        // If a previously soft-deleted variant comes back in stock with a real price, restore it cleanly
+                        $trashed = ProductVariant::onlyTrashed()
+                            ->where('product_id', $product->id)
+                            ->where(function ($q) use ($vAsinKey, $vSku) {
+                                $q->where('amazon_asin', $vAsinKey)->orWhere('sku', $vSku);
+                            })
+                            ->first();
+                        if ($trashed) {
+                            $trashed->restore();
+                            $trashed->update($payload);
+                            $keptIds[] = $trashed->id;
+                            $savedVariantId = $trashed->id;
+                        } else {
+                            $created = ProductVariant::create(array_merge(['product_id' => $product->id], $payload));
+                            $keptIds[] = $created->id;
+                            $savedVariantId = $created->id;
+                            $addedVariants[] = [
+                                'variant_id' => $created->id,
+                                'asin' => $vAsin,
+                                'sku' => $vSku,
+                                'label' => $vLabel,
+                            ];
+                        }
                     }
                     if (($v['title_sync_status'] ?? null) === 'deferred_budget') {
                         $deferredVariants[] = [
