@@ -74,7 +74,8 @@ class AmazonVariantSyncJobService
         array $initialFailedVariants = [],
         string $reason = 'deferred_by_web_time_budget',
         bool $fallbackMode = false,
-        ?string $snapshotDate = null
+        ?string $snapshotDate = null,
+        ?string $upstreamError = null
     ): array {
         $product->loadMissing(['variants']);
         $allVariantIds = $product->variants->pluck('id')->map(fn($id) => (int) $id)->values()->all();
@@ -109,7 +110,8 @@ class AmazonVariantSyncJobService
             'updated_at' => now()->toIso8601String(),
             'completed_at' => empty($pendingSet) ? now()->toIso8601String() : null,
             'attempts' => 0,
-            'last_error' => null,
+            'last_error' => $upstreamError ? Str::limit(trim($upstreamError), 240) : null,
+            'upstream_error' => $upstreamError ? Str::limit(trim($upstreamError), 240) : null,
         ];
 
         $saved = $this->saveJobState((int) $product->id, $state, $tenantDb);

@@ -2196,7 +2196,8 @@ class AmazonSmartSyncService
                     [],
                     $reason,
                     true,
-                    $snapshotDate
+                    $snapshotDate,
+                    $errMsg
                 );
 
                 InventorySyncLog::create([
@@ -2221,6 +2222,7 @@ class AmazonSmartSyncService
                     ],
                 ]);
 
+                $shortErr = Str::limit(trim($errMsg), 180);
                 return [
                     'synced' => true,
                     'repaired' => false,
@@ -2231,12 +2233,13 @@ class AmazonSmartSyncService
                     'fallback_mode' => true,
                     'source' => 'stored_snapshot',
                     'snapshot_date' => $snapshotDate,
+                    'upstream_error' => $shortErr,
                     'background_job' => $backgroundJob,
                     'variant_results' => [],
                     'failed_variants' => [],
                     'notice' => $isCaptcha
-                        ? "Amazon returned a CAPTCHA — completing {$backgroundJob['total_variants']} variants from stored snapshot (dated " . substr($snapshotDate, 0, 10) . ")."
-                        : "Live Amazon scrape was restricted/timed out — completing {$backgroundJob['total_variants']} variants from stored snapshot (dated " . substr($snapshotDate, 0, 10) . ").",
+                        ? "Amazon returned a CAPTCHA ({$shortErr}) — using stored snapshot (dated " . substr($snapshotDate, 0, 10) . ")."
+                        : "Live Amazon scrape failed ({$shortErr}) — using stored snapshot (dated " . substr($snapshotDate, 0, 10) . ").",
                     'error' => null,
                 ];
             }
@@ -2352,6 +2355,7 @@ class AmazonSmartSyncService
                 'fallback_mode' => (bool) ($syncRes['fallback_mode'] ?? false),
                 'source' => $syncRes['source'] ?? ($syncRes['background_job']['source'] ?? null),
                 'snapshot_date' => $syncRes['snapshot_date'] ?? ($syncRes['background_job']['snapshot_date'] ?? null),
+                'upstream_error' => $syncRes['upstream_error'] ?? ($syncRes['background_job']['upstream_error'] ?? null),
                 'notice' => $syncRes['notice'] ?? null,
                 'validation' => $syncRes['validation'] ?? null,
             ];

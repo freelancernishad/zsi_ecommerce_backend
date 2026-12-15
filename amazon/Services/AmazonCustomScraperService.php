@@ -23,7 +23,9 @@ class AmazonCustomScraperService
     ];
 
     public const BULK_CHUNK_SIZE = 10;
-    public const PRICE_STOCK_CHUNK_SIZE = 10;
+    public const PRICE_STOCK_CHUNK_SIZE = 30;
+    public const DETAILS_BATCH_SIZE = 15;
+    public const MAX_CONCURRENT_BATCHES = 2;
     public const PRICE_STOCK_TIMEOUT_SECONDS = 45;
     public const MAX_VARIATIONS_LIMIT = 30;
 
@@ -416,77 +418,81 @@ class AmazonCustomScraperService
             ];
         }
 
-        // Parallel 10-ASIN chunks over the shared Keep-Alive Guzzle client
+        // Process 30-ASIN chunks in bounded waves (max 2 concurrent requests) to avoid overloading shared hosting / proxy
         $client = $this->getHttpClient();
-        $promises = [];
-        $chunkQueries = [];
-        $startedAt = microtime(true);
+        $chunkWaves = array_chunk($chunks, self::MAX_CONCURRENT_BATCHES, true);
 
-        foreach ($chunks as $chunkIndex => $chunk) {
-            $query = $buildQuery($chunk);
-            $chunkQueries[$chunkIndex] = $query;
-            $promises[$chunkIndex] = $client->getAsync('products/price-stock', [
-                'query' => $query,
-                'timeout' => $timeoutSeconds,
-            ]);
-        }
+        foreach ($chunkWaves as $wave) {
+            $promises = [];
+            $chunkQueries = [];
+            $startedAt = microtime(true);
 
-        $settled = Utils::settle($promises)->wait();
+            foreach ($wave as $chunkIndex => $chunk) {
+                $query = $buildQuery($chunk);
+                $chunkQueries[$chunkIndex] = $query;
+                $promises[$chunkIndex] = $client->getAsync('products/price-stock', [
+                    'query' => $query,
+                    'timeout' => $timeoutSeconds,
+                ]);
+            }
 
-        foreach ($settled as $chunkIndex => $outcome) {
-            $chunk = $chunks[$chunkIndex];
-            $needsRetry = false;
-            $errMessage = null;
+            $settled = Utils::settle($promises)->wait();
 
-            if (($outcome['state'] ?? '') === 'fulfilled' && ($outcome['value'] ?? null) instanceof ResponseInterface) {
-                /** @var ResponseInterface $resp */
-                $resp = $outcome['value'];
-                $this->logScraperResponseHeaders('/products/price-stock', $resp, $startedAt);
-                $status = $resp->getStatusCode();
-                $bodyStr = (string) $resp->getBody();
+            foreach ($settled as $chunkIndex => $outcome) {
+                $chunk = $chunks[$chunkIndex];
+                $needsRetry = false;
+                $errMessage = null;
 
-                if ($status === 200) {
-                    $json = json_decode($bodyStr, true);
-                    if (is_array($json)) {
-                        foreach ($this->extractBulkItems($json) as $item) {
+                if (($outcome['state'] ?? '') === 'fulfilled' && ($outcome['value'] ?? null) instanceof ResponseInterface) {
+                    /** @var ResponseInterface $resp */
+                    $resp = $outcome['value'];
+                    $this->logScraperResponseHeaders('/products/price-stock', $resp, $startedAt);
+                    $status = $resp->getStatusCode();
+                    $bodyStr = (string) $resp->getBody();
+
+                    if ($status === 200) {
+                        $json = json_decode($bodyStr, true);
+                        if (is_array($json)) {
+                            foreach ($this->extractBulkItems($json) as $item) {
+                                $allResults[] = $item;
+                            }
+                            continue;
+                        }
+                        $needsRetry = true;
+                        $errMessage = 'Invalid JSON response received from Amazon Scraper API (/products/price-stock).';
+                    } elseif ($status === 502) {
+                        $needsRetry = true;
+                        $errMessage = $this->extractApiError($status, $bodyStr);
+                    } else {
+                        $errMessage = "HTTP {$status}: " . $this->extractApiError($status, $bodyStr);
+                    }
+                } else {
+                    $reason = $outcome['reason'] ?? null;
+                    $errMessage = $reason instanceof Throwable ? $reason->getMessage() : 'Request failed';
+                    $needsRetry = true;
+                }
+
+                if ($needsRetry) {
+                    try {
+                        $retryJson = $this->requestGet('/products/price-stock', $chunkQueries[$chunkIndex], $timeoutSeconds, 1);
+                        foreach ($this->extractBulkItems($retryJson) as $item) {
                             $allResults[] = $item;
                         }
                         continue;
+                    } catch (Throwable $retryErr) {
+                        $errMessage = $retryErr->getMessage();
                     }
-                    $needsRetry = true;
-                    $errMessage = 'Invalid JSON response received from Amazon Scraper API (/products/price-stock).';
-                } elseif ($status === 502) {
-                    $needsRetry = true;
-                    $errMessage = $this->extractApiError($status, $bodyStr);
-                } else {
-                    $errMessage = "HTTP {$status}: " . $this->extractApiError($status, $bodyStr);
                 }
-            } else {
-                $reason = $outcome['reason'] ?? null;
-                $errMessage = $reason instanceof Throwable ? $reason->getMessage() : 'Request failed';
-                $needsRetry = true;
-            }
 
-            if ($needsRetry) {
-                try {
-                    $retryJson = $this->requestGet('/products/price-stock', $chunkQueries[$chunkIndex], $timeoutSeconds, 1);
-                    foreach ($this->extractBulkItems($retryJson) as $item) {
-                        $allResults[] = $item;
-                    }
-                    continue;
-                } catch (Throwable $retryErr) {
-                    $errMessage = $retryErr->getMessage();
-                }
+                Log::warning("AmazonCustomScraperService price-stock chunk #{$chunkIndex} failed: {$errMessage}", [
+                    'chunk' => $chunk,
+                ]);
+                $chunkErrors[] = [
+                    'chunk_index' => $chunkIndex,
+                    'products' => $chunk,
+                    'error' => $errMessage ?? 'Unknown error',
+                ];
             }
-
-            Log::warning("AmazonCustomScraperService price-stock chunk #{$chunkIndex} failed: {$errMessage}", [
-                'chunk' => $chunk,
-            ]);
-            $chunkErrors[] = [
-                'chunk_index' => $chunkIndex,
-                'products' => $chunk,
-                'error' => $errMessage ?? 'Unknown error',
-            ];
         }
 
         return [
@@ -552,8 +558,13 @@ class AmazonCustomScraperService
 
     /**
      * Fetch gallery images, real availability text (catching delayed shipping like
-     * "Usually ships within 1 to 2 months"), quantity_left, and item weight for multiple
-     * child variant ASINs concurrently (10-ASIN batches) via GET /products/details.
+     * "Usually ships within 1 to 2 months"), and quantity_left for multiple child variant
+     * ASINs using comma-separated batched GET /products/details?product=ASIN1,ASIN2,...
+     * (15 ASINs per batch, processed sequentially — NEVER 1 request per ASIN in parallel).
+     *
+     * Handles both response shapes from /products/details:
+     * - 1 ASIN  -> single product object { "asin": "...", ... }
+     * - 2+ ASINs -> { "products": [ { "asin": "...", ... }, ... ], "count": N, ... }
      *
      * @param  array<int, string>  $asins
      * @return array<string, array<string, mixed>>
@@ -571,45 +582,47 @@ class AmazonCustomScraperService
         $countryCode = $this->sanitizeCountry($country);
         $postalCode = isset($options['postal_code']) ? trim((string) $options['postal_code']) : '';
         $limit = max(1, (int) ($options['limit'] ?? 8));
-        $timeout = (int) ($options['timeout'] ?? 25);
-        $client = $this->getHttpClient();
+        $timeout = (int) ($options['timeout'] ?? 45);
+        $batchSize = max(1, min(20, (int) ($options['batch_size'] ?? self::DETAILS_BATCH_SIZE)));
 
         $result = [];
-        foreach (array_chunk($cleaned, self::BULK_CHUNK_SIZE) as $chunk) {
-            $promises = [];
-            $startedAt = microtime(true);
-            foreach ($chunk as $asin) {
-                $query = [
-                    'product' => $asin,
-                    'country' => $countryCode,
-                ];
-                if ($postalCode !== '') {
-                    $query['postal_code'] = $postalCode;
-                }
-                $promises[$asin] = $client->getAsync('products/details', [
-                    'query' => $query,
-                    'timeout' => $timeout,
-                ]);
+        foreach (array_chunk($cleaned, $batchSize) as $chunkIndex => $chunk) {
+            $query = [
+                'product' => implode(',', $chunk),
+                'country' => $countryCode,
+            ];
+            if ($postalCode !== '') {
+                $query['postal_code'] = $postalCode;
             }
 
-            $settled = Utils::settle($promises)->wait();
-            foreach ($settled as $asin => $outcome) {
-                if (($outcome['state'] ?? '') !== 'fulfilled' || !($outcome['value'] ?? null) instanceof ResponseInterface) {
+            try {
+                $json = $this->requestGet('/products/details', $query, $timeout, 1);
+            } catch (Throwable $e) {
+                Log::warning("AmazonCustomScraperService batched /products/details chunk #{$chunkIndex} failed: {$e->getMessage()}", [
+                    'count' => count($chunk),
+                ]);
+                continue;
+            }
+
+            // Normalize both single-ASIN object and multi-ASIN { products: [...] } response shapes
+            $items = [];
+            if (isset($json['products']) && is_array($json['products'])) {
+                $items = $json['products'];
+            } elseif (!empty($json['asin'])) {
+                $items = [$json];
+            }
+
+            foreach ($items as $item) {
+                if (!is_array($item) || !empty($item['error'])) {
                     continue;
                 }
-                /** @var ResponseInterface $resp */
-                $resp = $outcome['value'];
-                $this->logScraperResponseHeaders('/products/details', $resp, $startedAt);
-                if ($resp->getStatusCode() !== 200) {
-                    continue;
-                }
-                $json = json_decode((string) $resp->getBody(), true);
-                if (!is_array($json)) {
+                $asin = strtoupper(trim((string) ($item['asin'] ?? '')));
+                if ($asin === '') {
                     continue;
                 }
 
-                $avail = is_array($json['availability'] ?? null) ? $json['availability'] : [];
-                $stockSummary = is_array($json['stock_summary'] ?? null) ? $json['stock_summary'] : [];
+                $avail = is_array($item['availability'] ?? null) ? $item['availability'] : [];
+                $stockSummary = is_array($item['stock_summary'] ?? null) ? $item['stock_summary'] : [];
                 $availText = trim((string) ($avail['text'] ?? $stockSummary['status_text'] ?? ''));
                 $isInStock = array_key_exists('is_in_stock', $avail)
                     ? (bool) $avail['is_in_stock']
@@ -617,7 +630,7 @@ class AmazonCustomScraperService
                 $qtyLeft = $avail['quantity_left'] ?? $stockSummary['quantity_left'] ?? null;
 
                 $result[$asin] = [
-                    'images' => $this->extractImageUrls($json, $limit),
+                    'images' => $this->extractImageUrls($item, $limit),
                     'availability_text' => $availText !== '' ? $availText : null,
                     'is_in_stock' => $isInStock,
                     'quantity_left' => is_numeric($qtyLeft) && (int) $qtyLeft > 0 ? (int) $qtyLeft : null,
@@ -738,8 +751,8 @@ class AmazonCustomScraperService
             return [];
         }
 
-        // Enforce chunk of at most 10 ASINs per call for parallel progressive UI updates
-        $batch = array_slice($cleaned, 0, self::BULK_CHUNK_SIZE);
+        // Enforce chunk of at most 30 ASINs per call (single batched /products/price-stock request)
+        $batch = array_slice($cleaned, 0, self::PRICE_STOCK_CHUNK_SIZE);
         $defaultStock = max(1, (int) ($options['default_stock'] ?? 20));
         $ps = $this->fetchPriceStock($batch, $country, [
             'postal_code' => $options['postal_code'] ?? null,

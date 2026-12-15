@@ -149,7 +149,7 @@ class AmazonScraperApiController extends Controller
     public function enrichVariants(Request $request)
     {
         $request->validate([
-            'asins' => 'required|array|min:1|max:10',
+            'asins' => 'required|array|min:1|max:30',
             'asins.*' => 'required|string|max:32',
             'country' => 'nullable|string|max:5',
             'postal_code' => 'nullable|string|max:20',

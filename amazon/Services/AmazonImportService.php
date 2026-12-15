@@ -664,7 +664,20 @@ class AmazonImportService
                 $cleanOpt = trim((string) $optName);
                 $cleanVal = trim((string) $val);
                 if (!empty($cleanOpt) && !empty($cleanVal)) {
-                    $optionsCollector[ucfirst($cleanOpt)][$cleanVal] = true;
+                    $optKey = ucfirst($cleanOpt);
+                    $lowerKey = strtolower($cleanVal);
+                    // Deduplicate case-insensitively (e.g. "5 pound (Pack of 1)" vs "5 Pound (Pack of 1)")
+                    // Prefer the version with more uppercase letters (Title Case).
+                    if (!isset($optionsCollector[$optKey][$lowerKey])) {
+                        $optionsCollector[$optKey][$lowerKey] = $cleanVal;
+                    } else {
+                        $existing = $optionsCollector[$optKey][$lowerKey];
+                        $existingUpper = preg_match_all('/[A-Z]/', $existing);
+                        $newUpper = preg_match_all('/[A-Z]/', $cleanVal);
+                        if ($newUpper > $existingUpper) {
+                            $optionsCollector[$optKey][$lowerKey] = $cleanVal;
+                        }
+                    }
                 }
             }
         }
@@ -675,7 +688,7 @@ class AmazonImportService
 
         $formatted = [];
         foreach ($optionsCollector as $optName => $valsMap) {
-            $vals = array_values(array_keys($valsMap));
+            $vals = array_values($valsMap);
             // Sort numeric counts (e.g. 32, 96, 164, 198) or "Size N" labels naturally
             $allNumeric = count($vals) > 1 && collect($vals)->every(fn($v) => is_numeric(trim((string) $v)));
             if ($allNumeric) {
