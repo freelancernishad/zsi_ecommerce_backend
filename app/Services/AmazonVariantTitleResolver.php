@@ -269,7 +269,16 @@ class AmazonVariantTitleResolver
         }
 
         if (!empty($missingToAppend)) {
-            $suffix = implode(', ', $missingToAppend);
+            $dedupedAppend = array_map(function (string $item) use ($base): string {
+                if (str_contains($item, ':')) {
+                    [$lbl, $val] = array_map('trim', explode(':', $item, 2));
+                    if ($val !== '' && $lbl !== '' && $this->titleContainsToken($base, $lbl)) {
+                        return $val;
+                    }
+                }
+                return $item;
+            }, $missingToAppend);
+            $suffix = implode(', ', $dedupedAppend);
             $base = rtrim($base, " \t\n\r\0\x0B-,");
             $base .= ' - ' . $suffix;
         }
@@ -510,6 +519,7 @@ class AmazonVariantTitleResolver
     {
         // Deduplicate repeated parenthetical option tokens like "(Pack of 10) (Pack of 10)"
         $text = (string) preg_replace('/(\([^)]{2,30}\))(?:\s*,?\s*\1)+/i', '$1', $text);
+        $text = (string) preg_replace('/\s*[-–—]\s*,/', ',', $text);
         $text = (string) preg_replace('/\s*,\s*,\s*/', ', ', $text);
         $text = (string) preg_replace('/\s+([,;])/', '$1', $text);
         $text = (string) preg_replace('/\(\s*\)/', '', $text);
