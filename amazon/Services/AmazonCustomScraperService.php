@@ -1632,9 +1632,27 @@ class AmazonCustomScraperService
                 if ($vAsin !== '' && isset($psByAsin[$vAsin])) {
                     $ps = $psByAsin[$vAsin];
                     $vPrice = $this->extractCurrentPrice($ps) ?? 0.0;
+                    $psRawInStock = array_key_exists('is_in_stock', $ps) ? $ps['is_in_stock'] : null;
+                    $psRawBuybox = array_key_exists('has_buybox', $ps) ? $ps['has_buybox'] : null;
+                    $psAvailText = trim((string) (
+                        $ps['availability']['text']
+                        ?? $ps['stock_summary']['status_text']
+                        ?? $ps['stock_status']
+                        ?? ''
+                    ));
+
+                    // Silent/soft-blocked empty response (all null/empty without explicit Amazon OOS):
+                    // preserve existing DB price & stock instead of wiping to 0.
+                    if ($vPrice <= 0 && $psRawInStock === null && $psRawBuybox === null && $psAvailText === '') {
+                        $v['preserve_stock_on_error'] = true;
+                        $v['scrape_error'] = 'empty_price_stock_payload';
+                        continue;
+                    }
+
                     $vHasBuybox = $this->detectHasBuybox($ps, $vPrice > 0 ? $vPrice : null);
-                    $vIsInStock = array_key_exists('is_in_stock', $ps)
-                        ? (bool) $ps['is_in_stock']
+                    $vIsDelayed = $this->isDelayedOrUnavailableAvailability($psAvailText);
+                    $vIsInStock = is_bool($psRawInStock)
+                        ? $psRawInStock
                         : ($vPrice > 0);
                     $vQtyLeft = $ps['max_quantity'] ?? null;
 
@@ -1649,17 +1667,21 @@ class AmazonCustomScraperService
                     if (!empty($ps['image']) && is_string($ps['image'])) {
                         $v['image'] = trim($ps['image']);
                     }
+                    if ($psAvailText !== '') {
+                        $v['availability_text'] = $psAvailText;
+                    }
 
-                    $vAvailable = $vIsInStock && $vPrice > 0 && (!$markNoBuyboxUnavailable || $vHasBuybox);
+                    $vAvailable = $vIsInStock && !$vIsDelayed && $vPrice > 0 && (!$markNoBuyboxUnavailable || $vHasBuybox);
                     $v['available'] = $vAvailable;
                     $v['stock'] = $vAvailable
                         ? (is_numeric($vQtyLeft) && (int) $vQtyLeft > 0 ? (int) $vQtyLeft : $defaultStock)
                         : 0;
-                } elseif (isset($psErrorsByAsin[$vAsin])) {
-                    // Transient upstream scrape failure (e.g. 503 dogs page / captcha / timeout):
-                    // NEVER wipe existing variant stock or price to 0 on a scrape error.
+                } elseif (isset($psErrorsByAsin[$vAsin]) || ($vAsin !== '' && in_array($vAsin, $variantAsins, true))) {
+                    // Any variant that was requested in /products/price-stock but returned an error
+                    // (503 dogs page / captcha / timeout) OR was silently omitted from the response:
+                    // NEVER wipe existing variant stock or price to 0.
                     $v['preserve_stock_on_error'] = true;
-                    $v['scrape_error'] = $psErrorsByAsin[$vAsin];
+                    $v['scrape_error'] = $psErrorsByAsin[$vAsin] ?? 'missing_from_price_stock_response';
                 } elseif ($markNoBuyboxUnavailable && array_key_exists('has_buybox', $v) && $v['has_buybox'] === false) {
                     $v['available'] = false;
                     $v['stock'] = 0;

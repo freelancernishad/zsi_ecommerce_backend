@@ -553,12 +553,14 @@ class AmazonSmartSyncService
     /**
      * Random 2–5 second anti-block delay between automated Amazon API calls.
      */
-    protected function throttleAutoSyncGap(): void
+    protected function throttleAutoSyncGap(int $minSeconds = 8, int $maxSeconds = 12): void
     {
         if (app()->runningUnitTests()) {
             return;
         }
-        usleep(random_int(2000000, 5000000));
+        $minUs = max(1, $minSeconds) * 1_000_000;
+        $maxUs = max($minSeconds, $maxSeconds) * 1_000_000;
+        usleep(random_int($minUs, $maxUs));
     }
 
     /**
@@ -1122,7 +1124,10 @@ class AmazonSmartSyncService
 
                 try {
                     $batchData = [];
-                    foreach (array_chunk($asins, $chunkSize) as $asinSubChunk) {
+                    foreach (array_chunk($asins, $chunkSize) as $subIdx => $asinSubChunk) {
+                        if ($subIdx > 0) {
+                            $this->throttleAutoSyncGap();
+                        }
                         $subRes = match ($provider) {
                             'custom_scraper_api' => $this->fetchBatchViaCustomScraperApi($asinSubChunk, $config, true),
                             'paapi' => $this->fetchBatchViaPaApi($asinSubChunk, $config),
@@ -1604,16 +1609,25 @@ class AmazonSmartSyncService
             }
 
             $price = $customScraper->extractCurrentPrice($raw) ?? 0.0;
-            $hasBuybox = $customScraper->detectHasBuybox($raw, $price > 0 ? $price : null);
             $availText = trim((string) (
                 $raw['availability']['text']
                 ?? $raw['stock_summary']['status_text']
                 ?? $raw['stock_status']
                 ?? ''
             ));
+            $rawInStock = array_key_exists('is_in_stock', $raw) ? $raw['is_in_stock'] : null;
+            $rawHasBuybox = array_key_exists('has_buybox', $raw) ? $raw['has_buybox'] : null;
+
+            // Guard against silent/soft-blocked empty payloads (e.g. price=null, is_in_stock=null,
+            // has_buybox=null, stock_status="") — NEVER overwrite existing price/stock to 0 on an error/empty parse.
+            if ($price <= 0 && $rawInStock === null && $rawHasBuybox === null && $availText === '') {
+                continue;
+            }
+
+            $hasBuybox = $customScraper->detectHasBuybox($raw, $price > 0 ? $price : null);
             $isDelayedOrUnavailable = $customScraper->isDelayedOrUnavailableAvailability($availText);
-            $isInStock = array_key_exists('is_in_stock', $raw)
-                ? (bool) $raw['is_in_stock']
+            $isInStock = is_bool($rawInStock)
+                ? $rawInStock
                 : ($price > 0);
             $qtyLeft = $raw['max_quantity']
                 ?? $raw['stock_summary']['quantity_left']
