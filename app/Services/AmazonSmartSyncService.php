@@ -1763,6 +1763,19 @@ class AmazonSmartSyncService
      */
     protected function ensureVariantGalleryImages(Product $product, \App\Models\ProductVariant $variant, array $config): bool
     {
+        static $hasImagesColCache = [];
+        $dbName = (string) config('database.connections.mysql.database', 'default');
+        if (!array_key_exists($dbName, $hasImagesColCache)) {
+            try {
+                $hasImagesColCache[$dbName] = \Illuminate\Support\Facades\Schema::hasColumn('product_variants', 'images');
+            } catch (\Throwable) {
+                $hasImagesColCache[$dbName] = false;
+            }
+        }
+        if (!$hasImagesColCache[$dbName]) {
+            return false;
+        }
+
         $existing = is_array($variant->images) ? $variant->images : [];
         if (count($existing) >= 2) {
             return false;
@@ -2175,9 +2188,11 @@ class AmazonSmartSyncService
             ];
         } catch (\Throwable $e) {
             $errMsg = $e->getMessage();
-            $isCaptcha = (bool) preg_match('/captcha|robot\s*check|automated\s*access/i', $errMsg);
-            $isUpstreamTimeoutOrRestricted = (bool) preg_match(
-                '/captcha|robot\s*check|automated\s*access|timed?\s*out|unable\s+to\s+scrape|temporarily\s+restricted|cURL\s+error\s+28|429|502|503|504|524|connection/i',
+            $isDatabaseError = ($e instanceof \Illuminate\Database\QueryException)
+                || str_contains($errMsg, 'SQLSTATE[');
+            $isCaptcha = !$isDatabaseError && (bool) preg_match('/captcha|robot\s*check|automated\s*access/i', $errMsg);
+            $isUpstreamTimeoutOrRestricted = !$isDatabaseError && (bool) preg_match(
+                '/captcha|robot\s*check|automated\s*access|timed?\s*out|unable\s+to\s+scrape|temporarily\s+restricted|cURL\s+error\s+28|429|502|503|504|524|connection\s+(?:refused|reset|timed)/i',
                 $errMsg
             );
 

@@ -426,6 +426,19 @@ class AmazonImportService
                 }
                 $fallbackProductImage = !empty($amazonData['images'][0]) ? trim((string) $amazonData['images'][0]) : null;
 
+                $hasVariantImagesCol = (static function (): bool {
+                    static $cache = [];
+                    $db = (string) config('database.connections.mysql.database', 'default');
+                    if (!array_key_exists($db, $cache)) {
+                        try {
+                            $cache[$db] = \Illuminate\Support\Facades\Schema::hasColumn('product_variants', 'images');
+                        } catch (\Throwable) {
+                            $cache[$db] = false;
+                        }
+                    }
+                    return $cache[$db];
+                })();
+
                 $keptIds = [];
                 $addedVariants = [];
                 $softDisabledVariants = [];
@@ -544,10 +557,12 @@ class AmazonImportService
                         'color' => $vColor,
                         'size' => $vSize,
                         'image' => $vImage,
-                        'images' => count($vImages) > 1 ? $vImages : null,
                         'amazon_asin' => $vAsin,
                         'amazon_variant_sku' => $vSku,
                     ];
+                    if ($hasVariantImagesCol) {
+                        $payload['images'] = count($vImages) > 1 ? $vImages : null;
+                    }
 
                     $matched = null;
                     if (!empty($byAsin[$vAsinKey])) {
@@ -579,7 +594,7 @@ class AmazonImportService
                         if (empty($payload['image']) && !empty($matched->image)) {
                             $payload['image'] = $matched->image;
                         }
-                        if (empty($payload['images']) && !empty($matched->images)) {
+                        if ($hasVariantImagesCol && empty($payload['images']) && !empty($matched->images)) {
                             $payload['images'] = $matched->images;
                         }
                         $matched->update($payload);
