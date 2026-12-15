@@ -222,6 +222,10 @@ class AmazonImportService
             } else {
                 $originalPrice = $salePrice;
             }
+            // Ensure Regular/Compare-at price is never below Cost (e.g. when store uses negative fixed discount like -$1.00)
+            if ($originalPrice < $costPrice) {
+                $originalPrice = round($costPrice, 2);
+            }
 
             $existingAmazonProduct = Product::where('amazon_asin', $asin)->first();
 
@@ -306,6 +310,7 @@ class AmazonImportService
                 'sync_markup_type' => $resolvedMarkupType,
                 'sync_markup_value' => $resolvedMarkupValue,
                 'sku' => $amazonData['sku'] ?? ("AMZ-" . $asin),
+                'barcode' => $amazonData['barcode'] ?? ($existingAmazonProduct?->barcode ?: null),
                 'stock_quantity' => $realProductStock,
                 'category_id' => $targetCategoryId,
                 'brand_id' => $brandId,

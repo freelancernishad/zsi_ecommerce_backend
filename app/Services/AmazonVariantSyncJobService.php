@@ -6,6 +6,7 @@ use App\Jobs\CompleteAmazonVariantSyncJob;
 use App\Models\InventorySyncLog;
 use App\Models\Product;
 use App\Models\ProductVariant;
+use App\Support\SyncClock;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
@@ -227,6 +228,29 @@ class AmazonVariantSyncJobService
             $batchIds = array_slice($pendingIds, 0, max(1, $batchSize));
             $deadline = microtime(true) + max(2.0, $maxSeconds);
             $processedInBatch = [];
+            $liveUpdatedInBatch = 0;
+
+            // Fast live batch fetch via Custom Scraper API when not explicitly forced into snapshot-only fallback
+            $batchLiveMap = [];
+            if (empty($state['fallback_mode'])) {
+                $batchAsins = [];
+                foreach ($batchIds as $bId) {
+                    $bv = $product->variants->firstWhere('id', $bId);
+                    if ($bv) {
+                        $bAsin = strtoupper(trim((string) ($bv->amazon_asin ?: $product->amazon_asin)));
+                        if ($bAsin !== '') {
+                            $batchAsins[] = $bAsin;
+                        }
+                    }
+                }
+                if (!empty($batchAsins)) {
+                    $batchLiveMap = $smartSync->fetchLiveVariantBatchForAsins($batchAsins);
+                    if (!empty($batchLiveMap)) {
+                        $smartSync->applyLiveVariantBatchMap($product, $batchLiveMap, false);
+                        $product->load('variants');
+                    }
+                }
+            }
 
             foreach ($batchIds as $vId) {
                 if (!empty($processedInBatch) && microtime(true) >= $deadline) {
@@ -242,12 +266,20 @@ class AmazonVariantSyncJobService
                 }
 
                 try {
-                    // Attempt lightweight single-variant sync with graceful fallback to stored snapshot data
-                    // if live Amazon scraping is restricted/timed out/CAPTCHA.
-                    $res = $smartSync->syncSingleVariantFromJobOrSnapshot($product, $variant, $titleResolver, $siblingDims, (bool) ($state['fallback_mode'] ?? false));
-                    if (!empty($res['used_snapshot'])) {
-                        $state['fallback_mode'] = true;
-                        $state['source'] = 'stored_snapshot';
+                    $vAsin = strtoupper(trim((string) ($variant->amazon_asin ?: $product->amazon_asin)));
+                    $alreadyFetchedLive = $vAsin !== '' && isset($batchLiveMap[$vAsin]);
+
+                    if ($alreadyFetchedLive) {
+                        // Already applied live price/stock from batch; only reconcile title/image metadata
+                        $res = $smartSync->syncSingleVariantFromJobOrSnapshot($product, $variant, $titleResolver, $siblingDims, true);
+                        $res['used_snapshot'] = false;
+                        $liveUpdatedInBatch++;
+                    } else {
+                        // Attempt single-variant live sync with graceful fallback to stored snapshot data
+                        $res = $smartSync->syncSingleVariantFromJobOrSnapshot($product, $variant, $titleResolver, $siblingDims, (bool) ($state['fallback_mode'] ?? false));
+                        if (empty($res['used_snapshot'])) {
+                            $liveUpdatedInBatch++;
+                        }
                     }
 
                     $processedInBatch[] = $vId;
@@ -276,6 +308,15 @@ class AmazonVariantSyncJobService
                         'reason' => $e->getMessage(),
                     ];
                 }
+            }
+
+            $state['live_synced_count'] = (int) ($state['live_synced_count'] ?? 0) + $liveUpdatedInBatch;
+            if ($liveUpdatedInBatch > 0) {
+                $state['fallback_mode'] = false;
+                $state['source'] = 'live_scraper';
+            } elseif (!empty($processedInBatch) && (int) ($state['live_synced_count'] ?? 0) === 0) {
+                $state['fallback_mode'] = true;
+                $state['source'] = 'stored_snapshot';
             }
 
             $syncedIds = array_values(array_unique($syncedIds));
@@ -307,17 +348,26 @@ class AmazonVariantSyncJobService
         $product->refresh();
         $product->load(['variants', 'images']);
 
+        $isSnapshotFallback = !empty($state['fallback_mode']) || ($state['source'] ?? '') === 'stored_snapshot';
+
         // Recompute truthful total stock & lowest variant price (never alters intentional negative margin)
         $totalStock = (int) $product->variants->sum(fn($v) => max(0, (int) ($v->available_quantity ?: $v->stock)));
         $product->stock_quantity = $totalStock;
-        $product->amazon_synced_at = now();
+        // CRITICAL: Never stamp amazon_synced_at when only a stale stored snapshot was re-applied,
+        // and always use SyncClock::nowForDb() (DB timezone) rather than now() (UTC) to prevent +5h cooldown drift.
+        if (!$isSnapshotFallback) {
+            $product->amazon_synced_at = SyncClock::nowForDb();
+        }
         $product->save();
         $product->syncLowestVariantPrice();
 
         $failedVariants = array_values($state['failed_variants'] ?? []);
-        $finalStatus = empty($failedVariants) ? 'completed' : 'partial';
+        $finalStatus = $isSnapshotFallback
+            ? 'stale_snapshot'
+            : (empty($failedVariants) ? 'completed' : 'partial');
 
         $state['status'] = $finalStatus;
+        $state['stale_snapshot'] = $isSnapshotFallback;
         $state['pending_variant_ids'] = [];
         $state['pending_count'] = 0;
         $state['failed_variants'] = $failedVariants;
@@ -334,7 +384,7 @@ class AmazonVariantSyncJobService
             'supplier' => 'amazon',
             'supplier_id' => (string) $product->amazon_asin,
             'status' => $finalStatus === 'completed' ? 'success' : 'partial',
-            'changes_detected' => true,
+            'changes_detected' => !$isSnapshotFallback,
             'old_stock' => $totalStock,
             'new_stock' => $totalStock,
             'old_price' => (float) $product->price,
@@ -342,7 +392,10 @@ class AmazonVariantSyncJobService
             'details' => [
                 'engine' => 'amazon_background_variant_continuation',
                 'trigger' => 'auto_continuation',
-                'fallback_mode' => (bool) ($state['fallback_mode'] ?? false),
+                'fallback_mode' => $isSnapshotFallback,
+                'source' => $state['source'] ?? ($isSnapshotFallback ? 'stored_snapshot' : 'live_scraper'),
+                'snapshot_date' => $state['snapshot_date'] ?? null,
+                'live_synced_count' => (int) ($state['live_synced_count'] ?? 0),
                 'total_variants' => $state['total_variants'],
                 'synced_count' => $state['synced_count'],
                 'failed_variants' => $failedVariants,

@@ -193,32 +193,43 @@ class Product extends Model
 
         $targetPrice = round($targetPrice, 2);
         $oldPrice = (float) ($this->price ?? 0);
-        if (abs($oldPrice - $targetPrice) <= 0.001) {
-            return;
-        }
-
-        $update = ['price' => $targetPrice];
-
         $oldCost = (float) ($this->cost_per_item ?? 0);
+        $oldOriginal = (float) ($this->original_price ?? 0);
         $markupType = $this->sync_markup_type;
         $markupValue = $this->sync_markup_value !== null ? (float) $this->sync_markup_value : null;
 
-        if ($oldCost > 0) {
+        $update = [];
+        if (abs($oldPrice - $targetPrice) > 0.001) {
+            $update['price'] = $targetPrice;
+        }
+
+        $resolvedCost = $oldCost;
+        if ($oldCost > 0 || ($markupType !== null && $markupValue !== null)) {
             if ($markupType === 'fixed' && $markupValue !== null && ($targetPrice - $markupValue) > 0) {
-                $update['cost_per_item'] = round($targetPrice - $markupValue, 2);
+                $resolvedCost = round($targetPrice - $markupValue, 2);
             } elseif ($markupType === 'percentage' && $markupValue !== null && (1 + ($markupValue / 100)) > 0) {
-                $update['cost_per_item'] = round($targetPrice / (1 + ($markupValue / 100)), 2);
-            } elseif ($oldPrice > 0) {
-                $update['cost_per_item'] = round($targetPrice * ($oldCost / $oldPrice), 2);
+                $resolvedCost = round($targetPrice / (1 + ($markupValue / 100)), 2);
+            } elseif ($oldPrice > 0 && $oldCost > 0) {
+                $resolvedCost = round($targetPrice * ($oldCost / $oldPrice), 2);
+            }
+            if ($resolvedCost > 0 && abs($resolvedCost - $oldCost) > 0.001) {
+                $update['cost_per_item'] = $resolvedCost;
             }
         }
 
-        $oldOriginal = (float) ($this->original_price ?? 0);
-        if ($oldOriginal > 0 && $oldOriginal < $targetPrice) {
-            $update['original_price'] = $targetPrice;
+        // Ensure Regular/Compare-at price (original_price) is consistent with the lowest variant:
+        // 1. Never below Store Price or Amazon Cost (e.g. fixed -$1.00: price=$13.96, cost=$14.96 -> original_price=$14.96).
+        // 2. When parent price was lowered from a heavier/pricier base variant (e.g. 30lb $66.97 / list $74.49 -> 5lb $13.96),
+        //    do not keep the base variant's list price ($74.49) on the cheapest variant ($13.96).
+        $minOriginal = round(max($targetPrice, $resolvedCost), 2);
+        $priceDroppedToCheaperVariant = $oldPrice > $targetPrice + 0.01;
+        if ($oldOriginal <= 0 || $oldOriginal < $minOriginal - 0.001 || ($priceDroppedToCheaperVariant && $oldOriginal > $minOriginal + 0.01)) {
+            $update['original_price'] = $minOriginal;
         }
 
-        $this->update($update);
+        if (!empty($update)) {
+            $this->update($update);
+        }
     }
 
     public function orderItems()

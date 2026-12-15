@@ -1105,6 +1105,13 @@ class AmazonSmartSyncService
 
             $price = $customScraper->extractCurrentPrice($raw) ?? 0.0;
             $hasBuybox = $customScraper->detectHasBuybox($raw, $price > 0 ? $price : null);
+            $availText = trim((string) (
+                $raw['availability']['text']
+                ?? $raw['stock_summary']['status_text']
+                ?? $raw['stock_status']
+                ?? ''
+            ));
+            $isDelayedOrUnavailable = $customScraper->isDelayedOrUnavailableAvailability($availText);
             $isInStock = array_key_exists('is_in_stock', $raw)
                 ? (bool) $raw['is_in_stock']
                 : ($price > 0);
@@ -1113,8 +1120,8 @@ class AmazonSmartSyncService
                 ?? $raw['availability']['quantity_left']
                 ?? null;
 
-            // Treat "See All Buying Options" (no direct Buy Box) as unavailable when syncing stock
-            $available = $isInStock && $hasBuybox && $price > 0;
+            // Treat "See All Buying Options" (no direct Buy Box) or delayed shipping ("Usually ships within...") as unavailable
+            $available = $isInStock && $hasBuybox && !$isDelayedOrUnavailable && $price > 0;
             $stock = $available
                 ? (is_numeric($qtyLeft) && (int) $qtyLeft > 0 ? (int) $qtyLeft : $defaultStock)
                 : 0;
@@ -1124,6 +1131,8 @@ class AmazonSmartSyncService
                 'price' => $price,
                 'list_price' => is_numeric($raw['price']['list_price'] ?? null) ? (float) $raw['price']['list_price'] : 0.0,
                 'available' => $available,
+                'availability_text' => $availText !== '' ? $availText : ($available ? 'In Stock' : 'Out of Stock'),
+                'is_delayed' => $isDelayedOrUnavailable,
                 'stock' => $stock,
                 'has_buybox' => $hasBuybox,
                 'title' => !empty($raw['title']) ? trim((string) $raw['title']) : null,
@@ -1967,10 +1976,11 @@ class AmazonSmartSyncService
             $syncStart = microtime(true);
             $importService = app(\Amazon\Services\AmazonImportService::class);
             $providers = $this->resolveDetailViewProviders($config);
-            $providerChain = array_values(array_filter(array_unique([
-                $providers['primary'],
-                $providers['secondary'],
-            ])));
+            $hasCustomScraper = trim((string) ($config['custom_scraper_api_url'] ?? config('amazon.custom_scraper_api_url', ''))) !== '';
+            $rawChain = ($trigger === 'manual' && $hasCustomScraper)
+                ? ['custom_scraper_api', $providers['primary'], $providers['secondary']]
+                : [$providers['primary'], $providers['secondary'], $hasCustomScraper ? 'custom_scraper_api' : null];
+            $providerChain = array_values(array_filter(array_unique($rawChain)));
             $usedProvider = $providers['primary'];
             $fallbackUsed = false;
             $lastErr = null;
@@ -2149,6 +2159,10 @@ class AmazonSmartSyncService
                 'product_id' => $product->id,
                 'changes_detected' => $changesDetected,
                 'sync_duration_ms' => $syncDurationMs,
+                'provider' => $usedProvider,
+                'fallback_mode' => false,
+                'source' => 'live_scraper',
+                'snapshot_date' => now()->toIso8601String(),
                 'variant_results' => $variantResults,
                 'failed_variants' => $failedVariants,
                 'variant_changes' => $variantChanges,
@@ -2265,7 +2279,8 @@ class AmazonSmartSyncService
         $isWebRequest = PHP_SAPI !== 'cli';
         $variantCount = $product->variants->count();
         $providers = $this->resolveDetailViewProviders($config);
-        $asyncVariantThreshold = $providers['primary'] === 'custom_scraper_api' ? 60 : 15;
+        $hasCustomScraper = trim((string) ($config['custom_scraper_api_url'] ?? config('amazon.custom_scraper_api_url', ''))) !== '';
+        $asyncVariantThreshold = ($providers['primary'] === 'custom_scraper_api' || $hasCustomScraper) ? 60 : 15;
         if ($isWebRequest && $variantCount >= $asyncVariantThreshold && !app()->runningUnitTests()) {
             $allVariantIds = $product->variants->pluck('id')->map(fn($id) => (int) $id)->values()->all();
             $snapshotDate = $product->amazon_synced_at
@@ -2306,12 +2321,17 @@ class AmazonSmartSyncService
         $syncRes = $this->syncViaDirectImport($product, $config, $isBroken, 'manual');
 
         if ($syncRes['synced']) {
-            Cache::put("{$tenant}_detail_view_sync_recent_{$product->id}", true, now()->addHours(self::DETAIL_VIEW_COOLDOWN_HOURS));
+            $isSnapshotFallback = !empty($syncRes['fallback_mode']) || ($syncRes['source'] ?? '') === 'stored_snapshot';
+            if (!$isSnapshotFallback) {
+                Cache::put("{$tenant}_detail_view_sync_recent_{$product->id}", true, now()->addHours(self::DETAIL_VIEW_COOLDOWN_HOURS));
+            }
 
             $resolvedStatus = $syncRes['status_override']
-                ?? (!empty($syncRes['background_job']) && !empty($syncRes['background_job']['pending_variant_ids'])
-                    ? 'running'
-                    : (empty($syncRes['failed_variants']) ? 'success' : 'partial'));
+                ?? ($isSnapshotFallback
+                    ? 'stale_snapshot'
+                    : (!empty($syncRes['background_job']) && !empty($syncRes['background_job']['pending_variant_ids'])
+                        ? 'running'
+                        : (empty($syncRes['failed_variants']) ? 'success' : 'partial')));
 
             return [
                 'status' => $resolvedStatus,
@@ -2535,11 +2555,59 @@ class AmazonSmartSyncService
         ];
     }
 
+    /**
+     * Batch-fetch live price/stock for multiple variants via Custom Scraper API (fresh=true)
+     * for fast, live background continuation without falling back to stale snapshots.
+     */
+    public function fetchLiveVariantBatchForAsins(array $asins, ?array $config = null): array
+    {
+        $config = $config ?? $this->getConfig();
+        $hasCustomScraper = trim((string) ($config['custom_scraper_api_url'] ?? config('amazon.custom_scraper_api_url', ''))) !== '';
+        if (!$hasCustomScraper || empty($asins)) {
+            return [];
+        }
+
+        try {
+            $map = $this->fetchBatchViaCustomScraperApi($asins, $config, true);
+            if (!empty($map)) {
+                $this->recordApiRequests(1);
+            }
+            return $map;
+        } catch (\Throwable $e) {
+            Log::warning('fetchLiveVariantBatchForAsins via custom_scraper_api failed: ' . $e->getMessage());
+            return [];
+        }
+    }
+
+    /**
+     * Apply a pre-fetched live ASIN price/stock map to a product's variants (used by background jobs).
+     */
+    public function applyLiveVariantBatchMap(Product $product, array $asinDataMap, bool $markSyncedAt = false): array
+    {
+        return $this->applyVariantPriceStockMap($product, $asinDataMap, $this->getConfig(), $markSyncedAt);
+    }
+
     protected function fetchSingleVariantDataForAsin(string $asin, array $config): ?array
     {
+        $asin = strtoupper(trim($asin));
         if ($asin === '') {
             return null;
         }
+
+        // Prefer self-hosted Custom Scraper API (live fresh=true) when configured — avoids Amazon CAPTCHAs on direct_http
+        $hasCustomScraper = trim((string) ($config['custom_scraper_api_url'] ?? config('amazon.custom_scraper_api_url', ''))) !== '';
+        if ($hasCustomScraper) {
+            try {
+                $batch = $this->fetchBatchViaCustomScraperApi([$asin], $config, true);
+                if (!empty($batch[$asin])) {
+                    $this->recordApiRequests(1);
+                    return $batch[$asin];
+                }
+            } catch (\Throwable $e) {
+                Log::warning("fetchSingleVariantDataForAsin custom_scraper_api failed for {$asin}: " . $e->getMessage());
+            }
+        }
+
         $url = "https://www.amazon.com/dp/{$asin}?th=1&psc=1";
         $data = $this->fetchViaDirectHttp($asin, $url, $config);
         if (!$data && $config['sync_provider'] !== 'direct_http') {

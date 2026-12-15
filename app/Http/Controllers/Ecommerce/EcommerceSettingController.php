@@ -20,6 +20,7 @@ class EcommerceSettingController extends Controller
             'homepage',
             'seo',
             'font-family',
+            'font_family',
             'chat',
             'footer',
             'navigation',

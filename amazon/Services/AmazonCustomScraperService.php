@@ -551,13 +551,14 @@ class AmazonCustomScraperService
     }
 
     /**
-     * Fetch gallery image URLs for multiple child variant ASINs concurrently (10-ASIN batches)
-     * via cached GET /products/details over the shared Keep-Alive HTTP client.
+     * Fetch gallery images, real availability text (catching delayed shipping like
+     * "Usually ships within 1 to 2 months"), quantity_left, and item weight for multiple
+     * child variant ASINs concurrently (10-ASIN batches) via GET /products/details.
      *
      * @param  array<int, string>  $asins
-     * @return array<string, array<int, string>>
+     * @return array<string, array<string, mixed>>
      */
-    public function fetchVariantGalleryImagesBatch(array $asins, ?string $country = 'US', array $options = []): array
+    public function fetchVariantDetailsBatch(array $asins, ?string $country = 'US', array $options = []): array
     {
         $cleaned = array_values(array_unique(array_filter(array_map(
             fn ($a) => strtoupper(trim((string) $a)),
@@ -603,15 +604,47 @@ class AmazonCustomScraperService
                     continue;
                 }
                 $json = json_decode((string) $resp->getBody(), true);
-                if (is_array($json)) {
-                    $imgs = $this->extractImageUrls($json, $limit);
-                    if (!empty($imgs)) {
-                        $result[$asin] = $imgs;
-                    }
+                if (!is_array($json)) {
+                    continue;
                 }
+
+                $avail = is_array($json['availability'] ?? null) ? $json['availability'] : [];
+                $stockSummary = is_array($json['stock_summary'] ?? null) ? $json['stock_summary'] : [];
+                $availText = trim((string) ($avail['text'] ?? $stockSummary['status_text'] ?? ''));
+                $isInStock = array_key_exists('is_in_stock', $avail)
+                    ? (bool) $avail['is_in_stock']
+                    : (array_key_exists('is_in_stock', $stockSummary) ? (bool) $stockSummary['is_in_stock'] : null);
+                $qtyLeft = $avail['quantity_left'] ?? $stockSummary['quantity_left'] ?? null;
+
+                $result[$asin] = [
+                    'images' => $this->extractImageUrls($json, $limit),
+                    'availability_text' => $availText !== '' ? $availText : null,
+                    'is_in_stock' => $isInStock,
+                    'quantity_left' => is_numeric($qtyLeft) && (int) $qtyLeft > 0 ? (int) $qtyLeft : null,
+                    'is_delayed' => $this->isDelayedOrUnavailableAvailability($availText),
+                ];
             }
         }
 
+        return $result;
+    }
+
+    /**
+     * Fetch gallery image URLs for multiple child variant ASINs concurrently (10-ASIN batches)
+     * via cached GET /products/details over the shared Keep-Alive HTTP client.
+     *
+     * @param  array<int, string>  $asins
+     * @return array<string, array<int, string>>
+     */
+    public function fetchVariantGalleryImagesBatch(array $asins, ?string $country = 'US', array $options = []): array
+    {
+        $details = $this->fetchVariantDetailsBatch($asins, $country, $options);
+        $result = [];
+        foreach ($details as $asin => $info) {
+            if (!empty($info['images'])) {
+                $result[$asin] = $info['images'];
+            }
+        }
         return $result;
     }
 
@@ -749,10 +782,12 @@ class AmazonCustomScraperService
                 ? (bool) $raw['is_in_stock']
                 : ($price !== null);
             $qtyLeft = $raw['max_quantity'] ?? null;
-            $stockQty = (!$isInStock || $price === null)
+            $statusText = (string) ($raw['stock_status'] ?? ($isInStock ? 'In Stock' : 'Out of Stock'));
+            $isDelayed = $this->isDelayedOrUnavailableAvailability($statusText);
+            $effectiveAvailable = $isInStock && !$isDelayed && $price !== null;
+            $stockQty = !$effectiveAvailable
                 ? 0
                 : (is_numeric($qtyLeft) && (int) $qtyLeft > 0 ? (int) $qtyLeft : $defaultStock);
-            $statusText = (string) ($raw['stock_status'] ?? ($isInStock ? 'In Stock' : 'Out of Stock'));
 
             $image = (!empty($raw['image']) && is_string($raw['image']))
                 ? trim($raw['image'])
@@ -761,9 +796,10 @@ class AmazonCustomScraperService
             $byAsin[$asin] = [
                 'asin' => $asin,
                 'price' => $price ?? 0.0,
-                'available' => $isInStock && $price !== null,
+                'available' => $effectiveAvailable,
                 'stock' => $stockQty,
                 'availability_text' => $statusText,
+                'is_delayed' => $isDelayed,
                 'has_buybox' => $hasBuybox,
                 'price_source' => $priceSource,
                 'product_title' => !empty($raw['title']) ? trim((string) $raw['title']) : null,
@@ -849,6 +885,29 @@ class AmazonCustomScraperService
             return $response;
         }
         return [];
+    }
+
+    /**
+     * Detect whether Amazon availability text indicates delayed shipping, backorder,
+     * pre-order, or unavailability (e.g. "Usually ships within 1 to 2 months")
+     * even when Amazon still shows a Buy Box / is_in_stock=true.
+     */
+    public function isDelayedOrUnavailableAvailability(?string $availabilityText): bool
+    {
+        $text = strtolower(trim((string) $availabilityText));
+        if ($text === '') {
+            return false;
+        }
+
+        // Explicitly allow normal "In Stock" and "Only X left in stock - order soon"
+        if (preg_match('/^(?:in\s+stock\.?$|only\s+\d+\s+left\s+in\s+stock)/i', $text)) {
+            return false;
+        }
+
+        return (bool) preg_match(
+            '/usually\s+ships\s+within|available\s+to\s+ship\s+in|temporarily\s+out\s+of\s+stock|currently\s+unavailable|out\s+of\s+stock|in\s+stock\s+soon|back-?order|pre-?order|not\s+yet\s+released|see\s+all\s+buying\s+options|no\s+featured\s+offers/i',
+            $text
+        );
     }
 
     /**
@@ -950,12 +1009,15 @@ class AmazonCustomScraperService
             ? (bool) $stockSummary['is_in_stock']
             : (array_key_exists('is_in_stock', $availability) ? (bool) $availability['is_in_stock'] : ($currentPrice !== null));
 
+        $statusText = (string) ($stockSummary['status_text'] ?? $availability['text'] ?? ($isInStock ? 'In Stock' : 'Out of Stock'));
+        if ($this->isDelayedOrUnavailableAvailability($statusText)) {
+            $isInStock = false;
+        }
+
         $quantityLeft = $stockSummary['quantity_left'] ?? $availability['quantity_left'] ?? null;
         $stockQty = !$isInStock
             ? 0
             : (is_numeric($quantityLeft) && (int) $quantityLeft > 0 ? (int) $quantityLeft : $defaultStock);
-
-        $statusText = (string) ($stockSummary['status_text'] ?? $availability['text'] ?? ($isInStock ? 'In Stock' : 'Out of Stock'));
 
         // Images (prefer large -> link -> thumbnail)
         $images = [];
@@ -1061,9 +1123,13 @@ class AmazonCustomScraperService
                 : ($isCurrent && $currentPrice !== null ? $currentPrice : 0.0);
 
             $vAvail = is_array($vp['availability'] ?? null) ? $vp['availability'] : [];
+            $vAvailText = (string) ($vAvail['text'] ?? '');
             $vInStock = array_key_exists('is_in_stock', $vp)
                 ? (bool) $vp['is_in_stock']
                 : (array_key_exists('is_in_stock', $vAvail) ? (bool) $vAvail['is_in_stock'] : ($isCurrent ? $isInStock : ($vPrice > 0)));
+            if ($this->isDelayedOrUnavailableAvailability($vAvailText)) {
+                $vInStock = false;
+            }
 
             $vQtyLeft = $vAvail['quantity_left'] ?? ($isCurrent ? $quantityLeft : null);
             $vStock = !$vInStock
@@ -1146,7 +1212,7 @@ class AmazonCustomScraperService
         $ratingAvg = (float) ($raw['rating']['average'] ?? 0.0);
         $ratingCount = (int) ($raw['rating']['count'] ?? 0);
 
-        // Weight extraction (optional)
+        // Weight, dimensions & barcode extraction (optional)
         $weight = null;
         $weightUnit = 'kg';
         $rawWeight = (string) ($raw['details']['item_weight'] ?? $raw['overview']['item_weight'] ?? '');
@@ -1161,6 +1227,30 @@ class AmazonCustomScraperService
                 $weightUnit = 'g';
             } else {
                 $weightUnit = 'kg';
+            }
+        }
+
+        $width = null;
+        $height = null;
+        $dimUnit = 'in';
+        $rawDims = (string) ($raw['details']['product_dimensions'] ?? $raw['details']['package_dimensions'] ?? $raw['details']['item_package_dimensions_l_x_w_x_h'] ?? '');
+        if ($rawDims !== '' && preg_match('/([\d.]+)\s*[x×]\s*([\d.]+)\s*[x×]\s*([\d.]+)\s*(inches?|in|cm|centimeters?|mm)/i', $rawDims, $dm)) {
+            $width = (float) $dm[2];
+            $height = (float) $dm[3];
+            $du = strtolower($dm[4]);
+            $dimUnit = str_starts_with($du, 'cm') || str_starts_with($du, 'cent') ? 'cm' : (str_starts_with($du, 'mm') ? 'mm' : 'in');
+        }
+
+        $barcode = null;
+        $rawIds = is_array($raw['identifiers'] ?? null) ? $raw['identifiers'] : [];
+        foreach (['upc', 'ean', 'gtin'] as $idKey) {
+            $cand = $rawIds[$idKey] ?? ($raw['details'][$idKey] ?? null);
+            if (is_array($cand)) {
+                $cand = $cand[0] ?? null;
+            }
+            if (is_scalar($cand) && trim((string) $cand) !== '') {
+                $barcode = trim((string) $cand);
+                break;
             }
         }
 
@@ -1207,6 +1297,11 @@ class AmazonCustomScraperService
             'categories' => $raw['categories'] ?? [],
             'weight' => $weight,
             'weight_unit' => $weightUnit,
+            'width' => $width,
+            'width_unit' => $dimUnit,
+            'height' => $height,
+            'height_unit' => $dimUnit,
+            'barcode' => $barcode,
             'variations_meta' => [
                 'parent_asin' => $variationsRaw['parent_asin'] ?? null,
                 'count' => (int) ($variationsRaw['count'] ?? count($variants)),
@@ -1452,30 +1547,37 @@ class AmazonCustomScraperService
             unset($v);
         }
 
-        // Step 2b: Populate per-variant gallery images for child variants missing a full gallery (up to 20 ASINs, cached)
+        // Step 2b: Fetch per-variant details (true availability text to catch delayed shipping like
+        // "Usually ships within 1 to 2 months", real quantity_left, and full gallery images) in parallel 10-ASIN chunks.
         if (!empty($normalized['variants']) && is_array($normalized['variants'])) {
-            $needGalleryAsins = [];
-            foreach ($normalized['variants'] as $v) {
-                $vAsin = strtoupper(trim((string) ($v['asin'] ?? '')));
-                $existingGallery = is_array($v['images'] ?? null) ? $v['images'] : [];
-                if ($vAsin !== '' && count($existingGallery) < 2) {
-                    $needGalleryAsins[] = $vAsin;
-                }
-            }
-            $needGalleryAsins = array_slice(array_values(array_unique($needGalleryAsins)), 0, 20);
-            if (!empty($needGalleryAsins)) {
-                $galleryMap = $this->fetchVariantGalleryImagesBatch($needGalleryAsins, $country, [
+            $detailTargetAsins = array_slice($variantAsins, 0, 60);
+            if (!empty($detailTargetAsins)) {
+                $detailsMap = $this->fetchVariantDetailsBatch($detailTargetAsins, $country, [
                     'postal_code' => $postalCode,
                     'limit' => 8,
-                    'timeout' => 20,
+                    'timeout' => 25,
                 ]);
                 foreach ($normalized['variants'] as &$v) {
                     $vAsin = strtoupper(trim((string) ($v['asin'] ?? '')));
-                    if ($vAsin !== '' && !empty($galleryMap[$vAsin])) {
-                        $v['images'] = $galleryMap[$vAsin];
+                    if ($vAsin === '' || empty($detailsMap[$vAsin])) {
+                        continue;
+                    }
+                    $det = $detailsMap[$vAsin];
+                    if (!empty($det['images']) && count(is_array($v['images'] ?? null) ? $v['images'] : []) < 2) {
+                        $v['images'] = $det['images'];
                         if (empty($v['image'])) {
-                            $v['image'] = $galleryMap[$vAsin][0];
+                            $v['image'] = $det['images'][0];
                         }
+                    }
+                    if (!empty($det['availability_text'])) {
+                        $v['availability_text'] = $det['availability_text'];
+                    }
+                    if (!empty($det['is_delayed']) || $det['is_in_stock'] === false) {
+                        $v['available'] = false;
+                        $v['stock'] = 0;
+                        $v['is_delayed'] = !empty($det['is_delayed']);
+                    } elseif (!empty($v['available']) && !empty($det['quantity_left'])) {
+                        $v['stock'] = (int) $det['quantity_left'];
                     }
                 }
                 unset($v);

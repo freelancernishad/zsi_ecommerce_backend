@@ -431,7 +431,7 @@ class ProductController extends Controller
         }
 
         $products->load([
-            'variants:id,product_id,sku,title,combination_label,color,size,price,discount_price,image,images,available_quantity,stock',
+            'variants:id,product_id,sku,title,combination_label,color,size,price,discount_price,image,available_quantity,stock',
         ]);
 
         $titleResolver = app(\App\Services\AmazonVariantTitleResolver::class);

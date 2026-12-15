@@ -1,0 +1,98 @@
+<?php
+
+namespace Tests\Unit;
+
+use Amazon\Services\AmazonCustomScraperService;
+use Amazon\Services\AmazonImportService;
+use Tests\TestCase;
+
+class AmazonSyncFixesTest extends TestCase
+{
+    public function test_delayed_shipping_availability_detection(): void
+    {
+        $service = new AmazonCustomScraperService($this->createMock(AmazonImportService::class));
+
+        // Must flag delayed / backorder / out-of-stock texts as unavailable
+        $this->assertTrue($service->isDelayedOrUnavailableAvailability('Usually ships within 1 to 2 months'));
+        $this->assertTrue($service->isDelayedOrUnavailableAvailability('Usually ships within 2 to 4 weeks.'));
+        $this->assertTrue($service->isDelayedOrUnavailableAvailability('Available to ship in 1-2 weeks'));
+        $this->assertTrue($service->isDelayedOrUnavailableAvailability('Temporarily out of stock.'));
+        $this->assertTrue($service->isDelayedOrUnavailableAvailability('Currently unavailable.'));
+        $this->assertTrue($service->isDelayedOrUnavailableAvailability('In stock soon.'));
+        $this->assertTrue($service->isDelayedOrUnavailableAvailability('Pre-order now'));
+
+        // Must NOT flag genuine in-stock texts
+        $this->assertFalse($service->isDelayedOrUnavailableAvailability('In Stock'));
+        $this->assertFalse($service->isDelayedOrUnavailableAvailability('In Stock.'));
+        $this->assertFalse($service->isDelayedOrUnavailableAvailability('Only 3 left in stock - order soon.'));
+        $this->assertFalse($service->isDelayedOrUnavailableAvailability('Only 1 left in stock (more on the way).'));
+        $this->assertFalse($service->isDelayedOrUnavailableAvailability(''));
+        $this->assertFalse($service->isDelayedOrUnavailableAvailability(null));
+    }
+
+    public function test_normalize_full_product_marks_delayed_variant_unavailable_and_extracts_dimensions_and_barcode(): void
+    {
+        $service = new AmazonCustomScraperService($this->createMock(AmazonImportService::class));
+
+        $raw = [
+            'asin' => 'B000XZA09I',
+            'title' => 'Blue Buffalo Life Protection Formula Fish Adult Dry Dog Food, 15 lb',
+            'brand' => 'Blue Buffalo',
+            'price' => ['amount' => 43.98, 'currency' => 'USD'],
+            'availability' => [
+                'text' => 'Usually ships within 1 to 2 months',
+                'is_in_stock' => true,
+                'quantity_left' => null,
+            ],
+            'details' => [
+                'item_weight' => '15 Pounds',
+                'product_dimensions' => '20 x 14 x 5 inches',
+            ],
+            'identifiers' => [
+                'upc' => '840243100123',
+            ],
+            'variations' => [
+                'dimensions' => [
+                    ['key' => 'flavor_name', 'name' => 'Flavor Name'],
+                    ['key' => 'size_name', 'name' => 'Size'],
+                ],
+                'products' => [
+                    [
+                        'asin' => 'B000XZA09I',
+                        'is_current' => true,
+                        'attributes' => ['Flavor Name' => 'Fish & Brown Rice', 'Size' => '15 Pound (Pack of 1)'],
+                        'price' => 43.98,
+                        'availability' => ['text' => 'Usually ships within 1 to 2 months', 'is_in_stock' => true],
+                    ],
+                    [
+                        'asin' => 'B0GQW5RRXY',
+                        'is_current' => false,
+                        'attributes' => ['Flavor Name' => 'Lamb', 'Size' => '40 Pound (Pack of 1)'],
+                        'price' => 59.54,
+                        'availability' => ['text' => 'In Stock', 'is_in_stock' => true],
+                    ],
+                ],
+            ],
+        ];
+
+        $norm = $service->normalizeFullProduct($raw, 20);
+
+        $this->assertFalse($norm['available']);
+        $this->assertSame(0, $norm['stock']);
+        $this->assertSame(15.0, $norm['weight']);
+        $this->assertSame('lb', $norm['weight_unit']);
+        $this->assertSame(14.0, $norm['width']);
+        $this->assertSame(5.0, $norm['height']);
+        $this->assertSame('840243100123', $norm['barcode']);
+
+        $fish15 = collect($norm['variants'])->firstWhere('asin', 'B000XZA09I');
+        $lamb40 = collect($norm['variants'])->firstWhere('asin', 'B0GQW5RRXY');
+
+        $this->assertFalse($fish15['available']);
+        $this->assertSame(0, $fish15['stock']);
+        $this->assertTrue($lamb40['available']);
+        $this->assertSame(20, $lamb40['stock']);
+        $this->assertSame('Lamb / 40 Pound (Pack of 1)', $lamb40['title']);
+    }
+}
+
