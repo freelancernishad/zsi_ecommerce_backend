@@ -1421,8 +1421,8 @@ class AmazonSmartSyncService
     }
 
     /**
-     * Stage 1 detail-view sync: fetch the primary/leader variant + up to 9 unsynced siblings (group of 10)
-     * in a single /products/price-stock call so clicking any of those 10 variants is instant (0ms, no loader).
+     * Stage 1 detail-view sync: fetch ONLY the single active/primary variant (~1.0s live, ~1ms cached)
+     * so initial page load is ultra-fast; frontend then silently prefetches the next 9 variants in background.
      */
     protected function syncPrimaryVariantOnDetailView(Product $product, array $config): array
     {
@@ -1436,13 +1436,9 @@ class AmazonSmartSyncService
 
         try {
             $asinDataMap = [];
-            $remainingAfter = 0;
 
-            if ($this->hasCustomScraperApi($config) && $product->variants->count() > 1) {
-                $groupInfo = $this->resolveDetailViewVariantGroup($product, $primaryAsin, $tenant, self::DETAIL_VIEW_VARIANT_GROUP_SIZE);
-                $groupAsins = $groupInfo['group_asins'];
-                $remainingAfter = $groupInfo['remaining_after'];
-                $batchMap = $this->fetchBatchViaCustomScraperApi($groupAsins, $config, false);
+            if ($this->hasCustomScraperApi($config) && $primaryAsin !== '') {
+                $batchMap = $this->fetchBatchViaCustomScraperApi([$primaryAsin], $config, false);
                 if (!empty($batchMap)) {
                     $this->recordApiRequests(1);
                     $provider = 'custom_scraper_api';
@@ -1479,9 +1475,16 @@ class AmazonSmartSyncService
                         }
                     }
                 }
-                $allValidCount = $product->variants->pluck('amazon_asin')->filter()->unique()->count();
-                $remainingAfter = max(0, $allValidCount - count($asinDataMap));
             }
+
+            $allValidAsins = $product->variants
+                ->pluck('amazon_asin')
+                ->map(fn($a) => strtoupper(trim((string) $a)))
+                ->filter(fn($a) => strlen($a) === 10 && preg_match('/^[A-Z0-9]{10}$/', $a))
+                ->unique()
+                ->values()
+                ->all();
+            $remainingAfter = count(array_diff($allValidAsins, array_keys($asinDataMap)));
 
             $allDone = $remainingAfter === 0;
             $updateRes = $this->applyVariantPriceStockMap($product, $asinDataMap, $config, $allDone);
@@ -1508,7 +1511,7 @@ class AmazonSmartSyncService
                 'old_price' => $updateRes['old_price'],
                 'new_price' => $updateRes['new_price'],
                 'details' => [
-                    'engine' => 'amazon_detail_view_primary_group',
+                    'engine' => 'amazon_detail_view_primary',
                     'provider' => $provider,
                     'trigger' => 'detail_view',
                     'stage' => 'primary',
@@ -1523,7 +1526,7 @@ class AmazonSmartSyncService
                 'repaired' => false,
                 'supplier' => 'amazon',
                 'stage' => 'primary',
-                'has_remaining' => false,
+                'has_remaining' => $remainingAfter > 0,
                 'synced_asins' => $syncedAsins,
                 'synced_variant_ids' => $syncedVariantIds,
                 'product_id' => $product->id,
@@ -1593,14 +1596,20 @@ class AmazonSmartSyncService
                 $excludeAsins
             ))));
 
-            $remainingAsins = $product->variants
+            // Silent Stage 2 prefetch: take up to 9 unsynced variants (completing Group 1 = 1 + 9 = 10 total)
+            // in ONE single /products/price-stock call; any further groups of 10 load lazily on click.
+            $allUnsyncedRemaining = $product->variants
                 ->pluck('amazon_asin')
                 ->map(fn($a) => strtoupper(trim((string) $a)))
-                ->filter(fn($a) => strlen($a) === 10 && preg_match('/^[A-Z0-9]{10}$/', $a) && !isset($excludedMap[$a]))
+                ->filter(fn($a) => strlen($a) === 10 && preg_match('/^[A-Z0-9]{10}$/', $a) && !isset($excludedMap[$a]) && !Cache::has("{$tenant}_detail_view_asin_recent_{$product->id}_{$a}"))
                 ->unique()
-                ->take(19)
                 ->values()
                 ->all();
+            $remainingAsins = array_slice($allUnsyncedRemaining, 0, max(1, self::DETAIL_VIEW_VARIANT_GROUP_SIZE - 1));
+            $stillUnsyncedAfter = max(0, count($allUnsyncedRemaining) - count($remainingAsins));
+            if ($this->hasCustomScraperApi($config)) {
+                $provider = 'custom_scraper_api';
+            }
 
             if (empty($remainingAsins)) {
                 $product->amazon_synced_at = SyncClock::nowForDb();
@@ -1733,8 +1742,15 @@ class AmazonSmartSyncService
                 $this->recordApiRequests($apiCalls);
             }
 
-            $updateRes = $this->applyVariantPriceStockMap($product, $asinDataMap, $config, true);
-            Cache::put("{$tenant}_detail_view_sync_recent_{$product->id}", true, now()->addHours(self::DETAIL_VIEW_COOLDOWN_HOURS));
+            $allDone = $stillUnsyncedAfter === 0;
+            $cooldownHours = $this->resolveDetailViewCooldownHours($config);
+            $updateRes = $this->applyVariantPriceStockMap($product, $asinDataMap, $config, $allDone);
+            foreach (array_keys($asinDataMap) as $sAsin) {
+                Cache::put("{$tenant}_detail_view_asin_recent_{$product->id}_{$sAsin}", true, now()->addHours($cooldownHours));
+            }
+            if ($allDone) {
+                Cache::put("{$tenant}_detail_view_sync_recent_{$product->id}", true, now()->addHours($cooldownHours));
+            }
 
             InventorySyncLog::create([
                 'product_id' => $product->id,
