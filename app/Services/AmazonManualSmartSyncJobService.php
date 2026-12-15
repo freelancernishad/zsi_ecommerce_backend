@@ -144,7 +144,20 @@ class AmazonManualSmartSyncJobService
         $saved = $this->saveJobState($state, $tenant);
 
         RunAmazonSmartSyncJob::dispatch($jobId, $limit, $tier, $force, $tenant, $mode);
-        $this->spawnImmediateBackgroundRunner($jobId, $tenant);
+        $spawned = $this->spawnImmediateBackgroundRunner($jobId, $tenant);
+        // Never overwrite a state that the spawned runner already transitioned to 'running'
+        $latestAfterSpawn = $this->getLatestJobState($tenant);
+        if ($latestAfterSpawn && ($latestAfterSpawn['job_id'] ?? '') === $jobId) {
+            if (($latestAfterSpawn['status'] ?? '') === 'queued') {
+                $latestAfterSpawn['runner_mode'] = $spawned ? 'cli_spawn' : 'cron_fallback';
+                $latestAfterSpawn['message'] = $spawned
+                    ? 'Starting background sync...'
+                    : 'Queued in background (waiting for cron worker)...';
+                $saved = $this->saveJobState($latestAfterSpawn, $tenant);
+            } else {
+                $saved = $latestAfterSpawn;
+            }
+        }
 
         return [
             'already_running' => false,
@@ -203,7 +216,16 @@ class AmazonManualSmartSyncJobService
             $tenant,
             (string) ($saved['mode'] ?? 'full')
         );
-        $this->spawnImmediateBackgroundRunner((string) $saved['job_id'], $tenant);
+        $spawned = $this->spawnImmediateBackgroundRunner((string) $saved['job_id'], $tenant);
+        $latestAfterSpawn = $this->getLatestJobState($tenant);
+        if ($latestAfterSpawn && ($latestAfterSpawn['job_id'] ?? '') === ($saved['job_id'] ?? '')) {
+            if (($latestAfterSpawn['status'] ?? '') === 'queued') {
+                $latestAfterSpawn['runner_mode'] = $spawned ? 'cli_spawn' : 'cron_fallback';
+                $saved = $this->saveJobState($latestAfterSpawn, $tenant);
+            } else {
+                $saved = $latestAfterSpawn;
+            }
+        }
 
         return $saved;
     }
@@ -358,7 +380,10 @@ class AmazonManualSmartSyncJobService
                     $state['message'] = "Cancelling ({$state['total_checked']}/{$state['total_target']} checked)...";
                 } else {
                     $modeLabel = ($state['mode'] ?? 'full') === 'price_stock' ? 'Price & Stock' : 'Full Resync';
-                    $state['message'] = "Syncing {$modeLabel} in background ({$state['total_checked']}/{$state['total_target']} checked)...";
+                    $currentInfo = !empty($progress['current_product'])
+                        ? ' — ' . \Illuminate\Support\Str::limit((string) $progress['current_product'], 48)
+                        : '';
+                    $state['message'] = "Syncing {$modeLabel} ({$state['total_checked']}/{$state['total_target']} checked){$currentInfo}";
                 }
                 $state = $this->saveJobState($state, $tenant);
             };
@@ -548,6 +573,7 @@ class AmazonManualSmartSyncJobService
             escapeshellarg($safeTenant)
         );
 
+        $logFile = storage_path('logs/amazon_manual_sync_runner.log');
         $disabled = array_map('trim', explode(',', (string) (ini_get('disable_functions') ?: '')));
 
         try {
@@ -558,14 +584,16 @@ class AmazonManualSmartSyncJobService
                     return true;
                 }
             } else {
+                $escapedLog = escapeshellarg($logFile);
+                $bgCmd = "nohup {$cmd} >> {$escapedLog} 2>&1 < /dev/null &";
                 if (!in_array('exec', $disabled, true) && function_exists('exec')) {
-                    @exec("{$cmd} > /dev/null 2>&1 &");
+                    @exec($bgCmd);
                     return true;
                 } elseif (!in_array('shell_exec', $disabled, true) && function_exists('shell_exec')) {
-                    @shell_exec("{$cmd} > /dev/null 2>&1 &");
+                    @shell_exec($bgCmd);
                     return true;
                 } elseif (!in_array('popen', $disabled, true) && function_exists('popen')) {
-                    @pclose(@popen("{$cmd} > /dev/null 2>&1 &", 'r'));
+                    @pclose(@popen($bgCmd, 'r'));
                     return true;
                 }
             }

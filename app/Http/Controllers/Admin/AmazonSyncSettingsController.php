@@ -181,7 +181,8 @@ class AmazonSyncSettingsController extends Controller
             return response()->json([
                 'success' => true,
                 'data' => $this->manualJobService->getLatestJobState(),
-            ]);
+            ])->header('Cache-Control', 'no-store, no-cache, must-revalidate, max-age=0')
+              ->header('Pragma', 'no-cache');
         } catch (Exception $e) {
             return response()->json([
                 'success' => false,
