@@ -455,6 +455,19 @@ class AmazonImportService
                     return $cache[$db];
                 })();
 
+                $hasVariantDescriptionCol = (static function (): bool {
+                    static $cache = [];
+                    $db = (string) config('database.connections.mysql.database', 'default');
+                    if (!array_key_exists($db, $cache)) {
+                        try {
+                            $cache[$db] = \Illuminate\Support\Facades\Schema::hasColumn('product_variants', 'description');
+                        } catch (\Throwable) {
+                            $cache[$db] = false;
+                        }
+                    }
+                    return $cache[$db];
+                })();
+
                 $keptIds = [];
                 $addedVariants = [];
                 $softDisabledVariants = [];
@@ -578,6 +591,15 @@ class AmazonImportService
                     ];
                     if ($hasVariantImagesCol) {
                         $payload['images'] = count($vImages) > 1 ? $vImages : null;
+                    }
+                    if ($hasVariantDescriptionCol && !empty($v['description']) && is_string($v['description'])) {
+                        $vCleanDesc = $sanitizer->sanitizeDescriptionForProduct(
+                            (string) $v['description'],
+                            (string) ($vProductTitle ?: $amazonData['title'] ?? '')
+                        );
+                        if ($vCleanDesc !== '') {
+                            $payload['description'] = $vCleanDesc;
+                        }
                     }
 
                     $matched = null;

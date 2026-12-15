@@ -2168,6 +2168,18 @@ class AmazonSmartSyncService
                 ],
             ]);
 
+            $descriptionsUpdated = $product->variants->filter(fn($v) => trim((string) ($v->description ?? '')) !== '')->count();
+            $unavailableCount = $product->variants->filter(fn($v) => (int) ($v->available_quantity ?? $v->stock ?? 0) <= 0)->count();
+            $priceNullCount = $product->variants->filter(fn($v) => (float) ($v->price ?? 0) <= 0)->count();
+            $syncReport = [
+                'provider' => $usedProvider,
+                'variants_total' => $product->variants->count(),
+                'descriptions_updated' => $descriptionsUpdated,
+                'unavailable_count' => $unavailableCount,
+                'price_null_count' => $priceNullCount,
+                'removed_or_disabled' => count($variantChanges['soft_disabled'] ?? []),
+            ];
+
             return [
                 'synced' => true,
                 'repaired' => $isBroken,
@@ -2176,6 +2188,7 @@ class AmazonSmartSyncService
                 'changes_detected' => $changesDetected,
                 'sync_duration_ms' => $syncDurationMs,
                 'provider' => $usedProvider,
+                'sync_report' => $syncReport,
                 'fallback_mode' => false,
                 'source' => 'live_scraper',
                 'snapshot_date' => now()->toIso8601String(),
@@ -2374,6 +2387,8 @@ class AmazonSmartSyncService
                 'variant_changes' => $syncRes['variant_changes'] ?? ['added' => [], 'soft_disabled' => [], 'blank_image_variants' => []],
                 'background_job' => $syncRes['background_job'] ?? null,
                 'fallback_mode' => (bool) ($syncRes['fallback_mode'] ?? false),
+                'provider' => $syncRes['provider'] ?? null,
+                'sync_report' => $syncRes['sync_report'] ?? null,
                 'source' => $syncRes['source'] ?? ($syncRes['background_job']['source'] ?? null),
                 'snapshot_date' => $syncRes['snapshot_date'] ?? ($syncRes['background_job']['snapshot_date'] ?? null),
                 'upstream_error' => $syncRes['upstream_error'] ?? ($syncRes['background_job']['upstream_error'] ?? null),

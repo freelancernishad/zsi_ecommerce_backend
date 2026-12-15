@@ -632,8 +632,13 @@ class AmazonCustomScraperService
                     : (array_key_exists('is_in_stock', $stockSummary) ? (bool) $stockSummary['is_in_stock'] : null);
                 $qtyLeft = $avail['quantity_left'] ?? $stockSummary['quantity_left'] ?? null;
 
+                $vDescHtml = $this->buildDescriptionHtml($item);
                 $result[$asin] = [
                     'images' => $this->extractImageUrls($item, $limit),
+                    'description' => $vDescHtml !== '' ? $vDescHtml : null,
+                    'title' => !empty($item['title']) && is_string($item['title']) ? trim($item['title']) : null,
+                    'weight' => is_scalar($item['weight'] ?? null) ? trim((string) $item['weight']) : null,
+                    'dimensions' => is_scalar($item['dimensions'] ?? null) ? trim((string) $item['dimensions']) : null,
                     'availability_text' => $availText !== '' ? $availText : null,
                     'is_in_stock' => $isInStock,
                     'quantity_left' => is_numeric($qtyLeft) && (int) $qtyLeft > 0 ? (int) $qtyLeft : null,
@@ -1180,12 +1185,14 @@ class AmazonCustomScraperService
                 $vImages = array_slice($vImages, 0, 8);
             }
 
+            $vDescHtml = $this->buildDescriptionHtml($vp);
             $variants[] = [
                 'id' => $vAsin,
                 'asin' => $vAsin,
                 'sku' => 'AMZ-' . $vAsin,
                 'title' => $vLabel,
                 'product_title' => $vProductTitle,
+                'description' => $vDescHtml !== '' ? $vDescHtml : null,
                 'attributes' => $vAttrs,
                 'price' => $vPrice,
                 'available' => $vInStock,
@@ -1333,6 +1340,11 @@ class AmazonCustomScraperService
         ];
     }
 
+    /**
+     * Build clean product or per-variant HTML description from bullets[] + description only.
+     * Never merges aplus_description (which contains Amazon storefront nav like "From the brand / Visit the Store")
+     * and omits redundant "About this item" heading (rendered by the storefront UI).
+     */
     protected function buildDescriptionHtml(array $raw): string
     {
         $parts = [];
@@ -1341,31 +1353,18 @@ class AmazonCustomScraperService
             $liItems = [];
             foreach ($raw['bullets'] as $bullet) {
                 $b = trim((string) $bullet);
-                if ($b !== '') {
+                if ($b !== '' && !preg_match('/^the\s+information\s+below\s+is\s+per-?pack\s+only$/i', $b)) {
                     $liItems[] = '<li>' . e($b) . '</li>';
                 }
             }
             if (!empty($liItems)) {
-                $parts[] = '<h3>About this item</h3><ul>' . implode('', $liItems) . '</ul>';
+                $parts[] = '<ul>' . implode('', $liItems) . '</ul>';
             }
         }
 
         $desc = trim((string) ($raw['description'] ?? ''));
         if ($desc !== '') {
             $parts[] = '<p>' . nl2br(e($desc)) . '</p>';
-        }
-
-        $aplus = trim((string) ($raw['aplus_description'] ?? ''));
-        if ($aplus !== '' && $aplus !== $desc) {
-            // Strip Amazon A+ storefront navigation boilerplate ("From the brand Shop ... Visit the Store ...")
-            $aplusCleaned = trim((string) preg_replace(
-                '/From\s+the\s+brand\b[\s\S]*?Visit\s+the\s+Store(?:\s+Shop\b[\s\S]*?Visit\s+the\s+Store)*/i',
-                '',
-                $aplus
-            ));
-            if ($aplusCleaned !== '') {
-                $parts[] = '<div>' . nl2br(e($aplusCleaned)) . '</div>';
-            }
         }
 
         return implode("\n", $parts);
@@ -1594,6 +1593,12 @@ class AmazonCustomScraperService
                         if (empty($v['image'])) {
                             $v['image'] = $det['images'][0];
                         }
+                    }
+                    if (!empty($det['description'])) {
+                        $v['description'] = $det['description'];
+                    }
+                    if (!empty($det['title']) && empty($v['product_title'])) {
+                        $v['product_title'] = $det['title'];
                     }
                     if (!empty($det['availability_text'])) {
                         $v['availability_text'] = $det['availability_text'];

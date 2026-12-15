@@ -14,6 +14,7 @@ class ProductVariant extends Model
         'product_id', 
         'combination_label', 
         'title',
+        'description',
         'price', 
         'discount_price', 
         'sku', 

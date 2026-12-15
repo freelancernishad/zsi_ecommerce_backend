@@ -113,6 +113,29 @@ class AmazonAuditSyncDefectsCommand extends Command
             ->where('available_quantity', '>', 0)
             ->count();
 
+        // 8. Per-variant description, SEO spacing, and duplicated title segment counts
+        $hasVarDescCol = \Illuminate\Support\Facades\Schema::hasColumn('product_variants', 'description');
+        $variantsMissingOwnDesc = $hasVarDescCol
+            ? ProductVariant::whereHas('product', fn ($q) => $q->where('is_amazon_product', true))
+                ->where(fn ($q) => $q->whereNull('description')->orWhere('description', ''))
+                ->count()
+            : $totalAmazonVariants;
+
+        $productsSpacelessSeo = Product::where('is_amazon_product', true)
+            ->where(function ($q) {
+                $q->where('short_description', 'like', 'About this item%')
+                    ->orWhere('short_description', 'like', '%BiscuitsCRUNCHY%');
+            })
+            ->count();
+
+        $variantsDupTitle = ProductVariant::whereHas('product', fn ($q) => $q->where('is_amazon_product', true))
+            ->where(function ($q) {
+                $q->where('title', 'like', '% - Variety:%')
+                    ->orWhere('title', 'like', '% -, %')
+                    ->orWhere('title', 'like', '%Boxes - Puppy,%');
+            })
+            ->count();
+
         $report = [
             'database' => config('database.connections.mysql.database'),
             'total_amazon_products' => $totalAmazonProducts,
@@ -134,6 +157,9 @@ class AmazonAuditSyncDefectsCommand extends Command
             'missing_barcode_products' => $missingBarcode,
             'variants_price_zero_stock_zero' => $zeroPriceStockZero,
             'variants_price_zero_stock_gt_zero_CRITICAL' => $zeroPriceStockPositive,
+            'variants_missing_own_description' => $variantsMissingOwnDesc,
+            'products_spaceless_seo_description' => $productsSpacelessSeo,
+            'variants_duplicated_title_segments' => $variantsDupTitle,
         ];
 
         if ($this->option('json')) {
