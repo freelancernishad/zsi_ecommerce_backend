@@ -315,11 +315,14 @@ class AmazonImportService
             $plainForShort = html_entity_decode(strip_tags($plainForShort), ENT_QUOTES | ENT_HTML5, 'UTF-8');
             $plainForShort = trim((string) preg_replace('/\s+/', ' ', $plainForShort));
 
+            $seoDescriptionAuto = $plainForShort !== '' ? Str::limit($plainForShort, 160, '') : null;
+
             $productPayload = [
                 'name' => $amazonData['title'],
                 'slug' => $slug,
                 'description' => $cleanDescription,
                 'short_description' => Str::limit($plainForShort, 160),
+                'seo_description' => $existingAmazonProduct?->seo_description ?: $seoDescriptionAuto,
                 'price' => $salePrice,
                 'original_price' => $originalPrice,
                 'cost_per_item' => $costPrice,
@@ -442,31 +445,28 @@ class AmazonImportService
                 }
                 $fallbackProductImage = !empty($amazonData['images'][0]) ? trim((string) $amazonData['images'][0]) : null;
 
-                $hasVariantImagesCol = (static function (): bool {
+                $hasVariantCol = static function (string $col): bool {
                     static $cache = [];
                     $db = (string) config('database.connections.mysql.database', 'default');
-                    if (!array_key_exists($db, $cache)) {
+                    $key = $db . ':' . $col;
+                    if (!array_key_exists($key, $cache)) {
                         try {
-                            $cache[$db] = \Illuminate\Support\Facades\Schema::hasColumn('product_variants', 'images');
+                            $cache[$key] = \Illuminate\Support\Facades\Schema::hasColumn('product_variants', $col);
                         } catch (\Throwable) {
-                            $cache[$db] = false;
+                            $cache[$key] = false;
                         }
                     }
-                    return $cache[$db];
-                })();
-
-                $hasVariantDescriptionCol = (static function (): bool {
-                    static $cache = [];
-                    $db = (string) config('database.connections.mysql.database', 'default');
-                    if (!array_key_exists($db, $cache)) {
-                        try {
-                            $cache[$db] = \Illuminate\Support\Facades\Schema::hasColumn('product_variants', 'description');
-                        } catch (\Throwable) {
-                            $cache[$db] = false;
-                        }
-                    }
-                    return $cache[$db];
-                })();
+                    return $cache[$key];
+                };
+                $hasVariantImagesCol = $hasVariantCol('images');
+                $hasVariantDescriptionCol = $hasVariantCol('description');
+                $hasVariantAplusCol = $hasVariantCol('aplus_description');
+                $hasVariantRatingCol = $hasVariantCol('rating');
+                $hasVariantReviewCountCol = $hasVariantCol('review_count');
+                $hasVariantRatingScopeCol = $hasVariantCol('rating_scope');
+                $hasVariantAvailTextCol = $hasVariantCol('availability_text');
+                $hasVariantWeightCol = $hasVariantCol('weight');
+                $hasVariantDimsCol = $hasVariantCol('dimensions');
 
                 $keptIds = [];
                 $addedVariants = [];
@@ -590,16 +590,42 @@ class AmazonImportService
                         'amazon_variant_sku' => $vSku,
                     ];
                     if ($hasVariantImagesCol) {
-                        $payload['images'] = count($vImages) > 1 ? $vImages : null;
+                        $payload['images'] = !empty($vImages) ? $vImages : null;
                     }
-                    if ($hasVariantDescriptionCol && !empty($v['description']) && is_string($v['description'])) {
-                        $vCleanDesc = $sanitizer->sanitizeDescriptionForProduct(
-                            (string) $v['description'],
-                            (string) ($vProductTitle ?: $amazonData['title'] ?? '')
-                        );
-                        if ($vCleanDesc !== '') {
-                            $payload['description'] = $vCleanDesc;
+                    if ($hasVariantDescriptionCol) {
+                        if (!empty($v['asin_mismatch'])) {
+                            // Never retain or copy parent/sibling description on an ASIN-mismatched redirect
+                            $payload['description'] = null;
+                        } elseif (!empty($v['description']) && is_string($v['description'])) {
+                            $vCleanDesc = $sanitizer->sanitizeDescriptionForProduct(
+                                (string) $v['description'],
+                                (string) ($vProductTitle ?: $amazonData['title'] ?? '')
+                            );
+                            if ($vCleanDesc !== '') {
+                                $payload['description'] = $vCleanDesc;
+                            }
                         }
+                    }
+                    if ($hasVariantAplusCol && !empty($v['aplus_description']) && is_string($v['aplus_description'])) {
+                        $payload['aplus_description'] = trim((string) $v['aplus_description']);
+                    }
+                    if ($hasVariantRatingCol && isset($v['rating']) && is_numeric($v['rating']) && (float) $v['rating'] > 0) {
+                        $payload['rating'] = round((float) $v['rating'], 2);
+                    }
+                    if ($hasVariantReviewCountCol && isset($v['review_count']) && is_numeric($v['review_count'])) {
+                        $payload['review_count'] = max(0, (int) $v['review_count']);
+                    }
+                    if ($hasVariantRatingScopeCol && isset($v['rating_scope']) && in_array($v['rating_scope'], ['variant', 'parent'], true)) {
+                        $payload['rating_scope'] = $v['rating_scope'];
+                    }
+                    if ($hasVariantAvailTextCol && !empty($v['availability_text']) && is_string($v['availability_text'])) {
+                        $payload['availability_text'] = Str::limit(trim((string) $v['availability_text']), 255, '');
+                    }
+                    if ($hasVariantWeightCol && !empty($v['weight']) && is_string($v['weight'])) {
+                        $payload['weight'] = Str::limit(trim((string) $v['weight']), 64, '');
+                    }
+                    if ($hasVariantDimsCol && !empty($v['dimensions']) && is_string($v['dimensions'])) {
+                        $payload['dimensions'] = Str::limit(trim((string) $v['dimensions']), 128, '');
                     }
 
                     $matched = null;
@@ -730,6 +756,9 @@ class AmazonImportService
                     'blank_image_variants' => $blankImageVariants,
                     'deferred_variants' => $deferredVariants,
                 ];
+
+                // Prune orphan option values from variant_options so removed/$0 variants never leave dead buttons
+                $this->pruneOrphanVariantOptions($product);
             }
 
             $product->syncLowestVariantPrice();
@@ -799,5 +828,66 @@ class AmazonImportService
         }
 
         return $formatted;
+    }
+
+    /**
+     * Prune orphan option values from $product->variant_options so removed/$0 soft-deleted
+     * variants never leave unclickable/dead option buttons on the storefront.
+     */
+    protected function pruneOrphanVariantOptions(Product $product): void
+    {
+        $rawOptions = $product->variant_options;
+        if (!is_array($rawOptions) || empty($rawOptions)) {
+            return;
+        }
+
+        $activeVariants = $product->variants()->get(['combination_label', 'color', 'size']);
+        if ($activeVariants->isEmpty()) {
+            return;
+        }
+
+        $activeTokens = [];
+        foreach ($activeVariants as $av) {
+            foreach ([$av->color, $av->size] as $directVal) {
+                $clean = strtolower(trim((string) $directVal));
+                if ($clean !== '') {
+                    $activeTokens[$clean] = true;
+                }
+            }
+            $label = trim((string) ($av->combination_label ?? ''));
+            if ($label !== '') {
+                $activeTokens[strtolower($label)] = true;
+                foreach (preg_split('/\s+\/\s+|\s*\|\s*/', $label) ?: [] as $seg) {
+                    $segClean = strtolower(trim((string) $seg));
+                    if ($segClean !== '') {
+                        $activeTokens[$segClean] = true;
+                    }
+                }
+            }
+        }
+
+        $pruned = [];
+        foreach ($rawOptions as $group) {
+            if (!is_array($group) || empty($group['name']) || !is_array($group['values'] ?? null)) {
+                continue;
+            }
+            $keptValues = [];
+            foreach ($group['values'] as $val) {
+                $valStr = trim((string) $val);
+                if ($valStr !== '' && isset($activeTokens[strtolower($valStr)])) {
+                    $keptValues[] = $valStr;
+                }
+            }
+            if (!empty($keptValues)) {
+                $pruned[] = [
+                    'name' => $group['name'],
+                    'values' => array_values($keptValues),
+                ];
+            }
+        }
+
+        if ($pruned !== $rawOptions) {
+            $product->update(['variant_options' => !empty($pruned) ? $pruned : null]);
+        }
     }
 }

@@ -624,21 +624,43 @@ class AmazonCustomScraperService
                     continue;
                 }
 
+                $asinMismatch = !empty($item['asin_mismatch']);
                 $avail = is_array($item['availability'] ?? null) ? $item['availability'] : [];
                 $stockSummary = is_array($item['stock_summary'] ?? null) ? $item['stock_summary'] : [];
                 $availText = trim((string) ($avail['text'] ?? $stockSummary['status_text'] ?? ''));
-                $isInStock = array_key_exists('is_in_stock', $avail)
-                    ? (bool) $avail['is_in_stock']
-                    : (array_key_exists('is_in_stock', $stockSummary) ? (bool) $stockSummary['is_in_stock'] : null);
+                $isInStock = array_key_exists('available', $item) && $item['available'] === false
+                    ? false
+                    : (array_key_exists('is_in_stock', $item)
+                        ? (bool) $item['is_in_stock']
+                        : (array_key_exists('is_in_stock', $avail)
+                            ? (bool) $avail['is_in_stock']
+                            : (array_key_exists('is_in_stock', $stockSummary) ? (bool) $stockSummary['is_in_stock'] : null)));
+                if ($asinMismatch || $this->isDelayedOrUnavailableAvailability($availText)) {
+                    $isInStock = false;
+                }
                 $qtyLeft = $avail['quantity_left'] ?? $stockSummary['quantity_left'] ?? null;
 
-                $vDescHtml = $this->buildDescriptionHtml($item);
+                $vDescHtml = $asinMismatch ? '' : $this->buildDescriptionHtml($item);
+                $vAplus = (!$asinMismatch && !empty($item['aplus_description']) && is_string($item['aplus_description']))
+                    ? trim($item['aplus_description'])
+                    : null;
+                $vRatingRaw = is_array($item['rating'] ?? null) ? ($item['rating']['average'] ?? null) : ($item['rating'] ?? null);
+                $vReviewCountRaw = $item['review_count'] ?? (is_array($item['rating'] ?? null) ? ($item['rating']['count'] ?? null) : null);
+                $vRatingScope = is_string($item['rating_scope'] ?? null) && in_array($item['rating_scope'], ['variant', 'parent'], true)
+                    ? $item['rating_scope']
+                    : null;
+
                 $result[$asin] = [
-                    'images' => $this->extractImageUrls($item, $limit),
+                    'asin_mismatch' => $asinMismatch,
+                    'images' => $asinMismatch ? [] : $this->extractImageUrls($item, $limit),
                     'description' => $vDescHtml !== '' ? $vDescHtml : null,
-                    'title' => !empty($item['title']) && is_string($item['title']) ? trim($item['title']) : null,
-                    'weight' => is_scalar($item['weight'] ?? null) ? trim((string) $item['weight']) : null,
-                    'dimensions' => is_scalar($item['dimensions'] ?? null) ? trim((string) $item['dimensions']) : null,
+                    'aplus_description' => $vAplus !== '' ? $vAplus : null,
+                    'title' => (!$asinMismatch && !empty($item['title']) && is_string($item['title'])) ? trim($item['title']) : null,
+                    'weight' => (!$asinMismatch && is_scalar($item['weight'] ?? null)) ? trim((string) $item['weight']) : null,
+                    'dimensions' => (!$asinMismatch && is_scalar($item['dimensions'] ?? null)) ? trim((string) $item['dimensions']) : null,
+                    'rating' => is_numeric($vRatingRaw) && (float) $vRatingRaw > 0 ? round((float) $vRatingRaw, 2) : null,
+                    'review_count' => is_numeric($vReviewCountRaw) && (int) $vReviewCountRaw >= 0 ? (int) $vReviewCountRaw : null,
+                    'rating_scope' => $vRatingScope,
                     'availability_text' => $availText !== '' ? $availText : null,
                     'is_in_stock' => $isInStock,
                     'quantity_left' => is_numeric($qtyLeft) && (int) $qtyLeft > 0 ? (int) $qtyLeft : null,
@@ -1136,19 +1158,30 @@ class AmazonCustomScraperService
                 $vAttrs['Option'] = $vLabel;
             }
 
+            $vAsinMismatch = !empty($vp['asin_mismatch']);
+
             $vPriceRaw = is_array($vp['price'] ?? null)
                 ? ($vp['price']['amount'] ?? null)
                 : ($vp['price'] ?? null);
-            $vPrice = (is_numeric($vPriceRaw) && (float) $vPriceRaw > 0)
+            $vPrice = (!$vAsinMismatch && is_numeric($vPriceRaw) && (float) $vPriceRaw > 0)
                 ? round((float) $vPriceRaw, 2)
-                : ($isCurrent && $currentPrice !== null ? $currentPrice : 0.0);
+                : (!$vAsinMismatch && $isCurrent && $currentPrice !== null ? $currentPrice : 0.0);
+
+            $vListPriceRaw = is_array($vp['list_price'] ?? null)
+                ? ($vp['list_price']['amount'] ?? null)
+                : ($vp['list_price'] ?? null);
+            $vListPrice = (!$vAsinMismatch && is_numeric($vListPriceRaw) && (float) $vListPriceRaw > 0)
+                ? round((float) $vListPriceRaw, 2)
+                : null;
 
             $vAvail = is_array($vp['availability'] ?? null) ? $vp['availability'] : [];
-            $vAvailText = (string) ($vAvail['text'] ?? '');
-            $vInStock = array_key_exists('is_in_stock', $vp)
-                ? (bool) $vp['is_in_stock']
-                : (array_key_exists('is_in_stock', $vAvail) ? (bool) $vAvail['is_in_stock'] : ($isCurrent ? $isInStock : ($vPrice > 0)));
-            if ($this->isDelayedOrUnavailableAvailability($vAvailText)) {
+            $vAvailText = trim((string) ($vAvail['text'] ?? ''));
+            $vInStock = array_key_exists('available', $vp) && $vp['available'] === false
+                ? false
+                : (array_key_exists('is_in_stock', $vp)
+                    ? (bool) $vp['is_in_stock']
+                    : (array_key_exists('is_in_stock', $vAvail) ? (bool) $vAvail['is_in_stock'] : ($isCurrent ? $isInStock : ($vPrice > 0))));
+            if ($vAsinMismatch || $this->isDelayedOrUnavailableAvailability($vAvailText)) {
                 $vInStock = false;
             }
 
@@ -1157,49 +1190,74 @@ class AmazonCustomScraperService
                 ? 0
                 : (is_numeric($vQtyLeft) && (int) $vQtyLeft > 0 ? (int) $vQtyLeft : $defaultStock);
 
-            $vImage = trim((string) ($vp['image'] ?? ''));
-            if ($vImage === '' && $isCurrent && !empty($images[0])) {
+            $vImage = $vAsinMismatch ? '' : trim((string) ($vp['image'] ?? ''));
+            if ($vImage === '' && !$vAsinMismatch && $isCurrent && !empty($images[0])) {
                 $vImage = $images[0];
             }
 
             // Variant-specific product title (uses variant's own title, or parent title for current ASIN)
-            $vProductTitle = !empty($vp['title'])
+            $vProductTitle = (!$vAsinMismatch && !empty($vp['title']))
                 ? trim((string) $vp['title'])
-                : ($isCurrent && $title !== '' ? $title : null);
+                : (!$vAsinMismatch && $isCurrent && $title !== '' ? $title : null);
 
-            $vPriceFetched = (bool) ($vp['price_fetched'] ?? false) || ($isCurrent && $currentPrice !== null) || $vPrice > 0;
-            $vHasBuybox = $isCurrent
-                ? $hasBuybox
-                : (array_key_exists('has_buybox', $vp) && is_bool($vp['has_buybox'])
-                    ? $vp['has_buybox']
-                    : ($vPriceFetched ? ($vPrice > 0) : null));
+            $vPriceFetched = !$vAsinMismatch && ((bool) ($vp['price_fetched'] ?? false) || ($isCurrent && $currentPrice !== null) || $vPrice > 0);
+            $vHasBuybox = $vAsinMismatch
+                ? false
+                : ($isCurrent
+                    ? $hasBuybox
+                    : (array_key_exists('has_buybox', $vp) && is_bool($vp['has_buybox'])
+                        ? $vp['has_buybox']
+                        : ($vPriceFetched ? ($vPrice > 0) : null)));
             $vPriceSource = $isCurrent
                 ? $priceSource
                 : (isset($vp['price_source']) && is_string($vp['price_source']) ? trim($vp['price_source']) : null);
 
-            $vImages = $this->extractImageUrls(is_array($vp) ? $vp : [], 8);
-            if (empty($vImages) && $isCurrent && !empty($images)) {
+            $vImages = $vAsinMismatch ? [] : $this->extractImageUrls(is_array($vp) ? $vp : [], 8);
+            if (empty($vImages) && !$vAsinMismatch && $isCurrent && !empty($images)) {
                 $vImages = array_slice($images, 0, 8);
-            } elseif ($vImage !== '' && !in_array($vImage, $vImages, true)) {
+            } elseif (!$vAsinMismatch && $vImage !== '' && !in_array($vImage, $vImages, true)) {
                 array_unshift($vImages, $vImage);
                 $vImages = array_slice($vImages, 0, 8);
             }
 
-            $vDescHtml = $this->buildDescriptionHtml($vp);
+            $vDescHtml = $vAsinMismatch ? '' : $this->buildDescriptionHtml($vp);
+            $vAplusDesc = (!$vAsinMismatch && !empty($vp['aplus_description']) && is_string($vp['aplus_description']))
+                ? trim($vp['aplus_description'])
+                : null;
+            $vRatingRaw = is_array($vp['rating'] ?? null) ? ($vp['rating']['average'] ?? null) : ($vp['rating'] ?? null);
+            $vReviewCountRaw = $vp['review_count'] ?? (is_array($vp['rating'] ?? null) ? ($vp['rating']['count'] ?? null) : null);
+            $vRatingScope = is_string($vp['rating_scope'] ?? null) && in_array($vp['rating_scope'], ['variant', 'parent'], true)
+                ? $vp['rating_scope']
+                : null;
+            $vWeight = (!$vAsinMismatch && is_scalar($vp['weight'] ?? null) && trim((string) $vp['weight']) !== '')
+                ? trim((string) $vp['weight'])
+                : null;
+            $vDimensions = (!$vAsinMismatch && is_scalar($vp['dimensions'] ?? null) && trim((string) $vp['dimensions']) !== '')
+                ? trim((string) $vp['dimensions'])
+                : null;
+
             $variants[] = [
                 'id' => $vAsin,
                 'asin' => $vAsin,
+                'asin_mismatch' => $vAsinMismatch,
                 'sku' => 'AMZ-' . $vAsin,
                 'title' => $vLabel,
                 'product_title' => $vProductTitle,
                 'description' => $vDescHtml !== '' ? $vDescHtml : null,
+                'aplus_description' => $vAplusDesc !== '' ? $vAplusDesc : null,
                 'attributes' => $vAttrs,
                 'price' => $vPrice,
+                'list_price' => $vListPrice,
                 'available' => $vInStock,
                 'stock' => $vStock,
-                'availability_text' => (string) ($vAvail['text'] ?? ($vInStock ? 'In Stock' : 'Out of Stock')),
+                'availability_text' => $vAvailText !== '' ? $vAvailText : ($vInStock ? 'In Stock' : 'Out of Stock'),
                 'has_buybox' => $vHasBuybox,
                 'price_source' => $vPriceSource,
+                'rating' => (!$vAsinMismatch && is_numeric($vRatingRaw) && (float) $vRatingRaw > 0) ? round((float) $vRatingRaw, 2) : null,
+                'review_count' => (!$vAsinMismatch && is_numeric($vReviewCountRaw) && (int) $vReviewCountRaw >= 0) ? (int) $vReviewCountRaw : null,
+                'rating_scope' => $vAsinMismatch ? null : $vRatingScope,
+                'weight' => $vWeight,
+                'dimensions' => $vDimensions,
                 'image' => $vImage !== '' ? $vImage : null,
                 'images' => !empty($vImages) ? $vImages : null,
                 'link' => $vp['link'] ?? null,
@@ -1235,10 +1293,18 @@ class AmazonCustomScraperService
         $ratingAvg = (float) ($raw['rating']['average'] ?? 0.0);
         $ratingCount = (int) ($raw['rating']['count'] ?? 0);
 
-        // Weight, dimensions & barcode extraction (optional)
+        // Weight, dimensions & barcode extraction (prioritize package/shipping weight over single-unit item weight)
         $weight = null;
         $weightUnit = 'kg';
-        $rawWeight = (string) ($raw['details']['item_weight'] ?? $raw['overview']['item_weight'] ?? '');
+        $rawWeight = (string) (
+            $raw['details']['package_weight']
+            ?? $raw['details']['item_package_weight']
+            ?? $raw['details']['shipping_weight']
+            ?? (is_scalar($raw['weight'] ?? null) ? $raw['weight'] : null)
+            ?? $raw['details']['item_weight']
+            ?? $raw['overview']['item_weight']
+            ?? ''
+        );
         if ($rawWeight !== '' && preg_match('/([\d.]+)\s*(pounds?|lbs?|ounces?|oz|kilograms?|kg|grams?|g)/i', $rawWeight, $wm)) {
             $weight = (float) $wm[1];
             $u = strtolower($wm[2]);
@@ -1588,7 +1654,16 @@ class AmazonCustomScraperService
                         continue;
                     }
                     $det = $detailsMap[$vAsin];
-                    if (!empty($det['images']) && count(is_array($v['images'] ?? null) ? $v['images'] : []) < 2) {
+                    if (!empty($det['asin_mismatch'])) {
+                        $v['asin_mismatch'] = true;
+                        $v['description'] = null;
+                        $v['aplus_description'] = null;
+                        $v['images'] = [];
+                        $v['available'] = false;
+                        $v['stock'] = 0;
+                        continue;
+                    }
+                    if (!empty($det['images']) && count($det['images']) > count(is_array($v['images'] ?? null) ? $v['images'] : [])) {
                         $v['images'] = $det['images'];
                         if (empty($v['image'])) {
                             $v['image'] = $det['images'][0];
@@ -1597,8 +1672,26 @@ class AmazonCustomScraperService
                     if (!empty($det['description'])) {
                         $v['description'] = $det['description'];
                     }
+                    if (!empty($det['aplus_description'])) {
+                        $v['aplus_description'] = $det['aplus_description'];
+                    }
                     if (!empty($det['title']) && empty($v['product_title'])) {
                         $v['product_title'] = $det['title'];
+                    }
+                    if (!empty($det['rating']) && empty($v['rating'])) {
+                        $v['rating'] = $det['rating'];
+                    }
+                    if (isset($det['review_count']) && $det['review_count'] !== null && ($v['review_count'] ?? null) === null) {
+                        $v['review_count'] = $det['review_count'];
+                    }
+                    if (!empty($det['rating_scope']) && empty($v['rating_scope'])) {
+                        $v['rating_scope'] = $det['rating_scope'];
+                    }
+                    if (!empty($det['weight']) && empty($v['weight'])) {
+                        $v['weight'] = $det['weight'];
+                    }
+                    if (!empty($det['dimensions']) && empty($v['dimensions'])) {
+                        $v['dimensions'] = $det['dimensions'];
                     }
                     if (!empty($det['availability_text'])) {
                         $v['availability_text'] = $det['availability_text'];

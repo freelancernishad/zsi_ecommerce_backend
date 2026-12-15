@@ -122,6 +122,88 @@ class AmazonSyncFixesTest extends TestCase
             [['Large', 'Medium', 'Small', 'Mini', 'Puppy'], ['10 Pound (Pack of 1)', '4 Pound (Pack of 2)']]
         );
         $this->assertSame('Milk-Bone Original Biscuits Large Dog Treats, 2 (4 Lb.) Boxes', $large2x4['title']);
+
+        // Comma spacing and bundle flavor preservation
+        $bundle = $resolver->resolve(
+            'Milk-Bone Variety Dog Treats,Chicken and Beef Bundle, 24 Oz.',
+            'Milk-Bone Original Dog Treats, Chicken, 24 Oz.',
+            ['Variety: Chicken and Beef', '24 Ounce (Pack of 1)'],
+            [['Chicken', 'Beef', 'Variety: Chicken and Beef'], ['24 Ounce (Pack of 1)']]
+        );
+        $this->assertStringContainsString('Chicken and Beef', $bundle['title']);
+        $this->assertStringContainsString(', Chicken', $bundle['title']);
+    }
+
+    public function test_normalize_full_product_handles_asin_mismatch_rating_scope_and_separate_aplus(): void
+    {
+        $service = new \Amazon\Services\AmazonCustomScraperService(
+            $this->createMock(\Amazon\Services\AmazonImportService::class)
+        );
+
+        $raw = [
+            'asin' => 'B0018CLXTG',
+            'title' => 'Milk-Bone Original Biscuits Large Dog Treats, 10 Lb.',
+            'price' => ['amount' => 19.99, 'currency' => 'USD'],
+            'stock_summary' => ['is_in_stock' => true, 'status_text' => 'In Stock'],
+            'bullets' => ['Parent bullet'],
+            'aplus_description' => 'From the brand Visit the Store',
+            'details' => [
+                'package_weight' => '10.4 Pounds',
+                'item_weight' => '1.21 ounces',
+            ],
+            'variations' => [
+                'dimensions' => ['Style', 'Size'],
+                'products' => [
+                    [
+                        'asin' => 'B01N6WKDYF',
+                        'title' => 'Milk-Bone Puppy Biscuits, 6 Boxes',
+                        'attributes' => ['Style' => 'Puppy', 'Size' => '16 Ounce (Pack of 6)'],
+                        'price' => ['amount' => 28.18, 'currency' => 'USD'],
+                        'bullets' => ['MADE WITH DHA: Brain development'],
+                        'aplus_description' => 'Brand story content',
+                        'rating' => 4.9,
+                        'review_count' => 722,
+                        'rating_scope' => 'variant',
+                        'weight' => '6.2 Pounds',
+                        'availability' => ['text' => 'In Stock', 'is_in_stock' => true],
+                    ],
+                    [
+                        'asin' => 'B0HDPQHX63',
+                        'asin_mismatch' => true,
+                        'title' => 'Wrong Redirected Parent Title',
+                        'attributes' => ['Style' => 'Large', 'Size' => '24 Ounce (Pack of 12)'],
+                        'price' => ['amount' => 19.99, 'currency' => 'USD'],
+                        'bullets' => ['Should never be copied'],
+                        'images' => ['https://example.com/wrong.jpg'],
+                        'available' => false,
+                        'is_in_stock' => false,
+                        'availability' => ['text' => 'Currently unavailable.', 'is_in_stock' => false],
+                    ],
+                ],
+            ],
+        ];
+
+        $norm = $service->normalizeFullProduct($raw, 20);
+
+        $this->assertSame(10.4, $norm['weight']);
+        $this->assertSame('lb', $norm['weight_unit']);
+        $this->assertStringNotContainsString('Visit the Store', (string) $norm['description']);
+
+        $puppy = collect($norm['variants'])->firstWhere('asin', 'B01N6WKDYF');
+        $mismatched = collect($norm['variants'])->firstWhere('asin', 'B0HDPQHX63');
+
+        $this->assertSame('variant', $puppy['rating_scope']);
+        $this->assertSame(722, $puppy['review_count']);
+        $this->assertSame('6.2 Pounds', $puppy['weight']);
+        $this->assertSame('Brand story content', $puppy['aplus_description']);
+        $this->assertStringNotContainsString('Brand story content', (string) $puppy['description']);
+
+        $this->assertTrue($mismatched['asin_mismatch']);
+        $this->assertNull($mismatched['description']);
+        $this->assertNull($mismatched['images']);
+        $this->assertFalse($mismatched['available']);
+        $this->assertSame(0, $mismatched['stock']);
+        $this->assertSame(0.0, $mismatched['price']);
     }
 }
 

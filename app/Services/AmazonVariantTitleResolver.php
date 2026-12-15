@@ -133,7 +133,7 @@ class AmazonVariantTitleResolver
             // Require ALL selected option values to be reflected (fixes Boean Pink / ERGONOV Pink where Amazon child title omitted "Pink")
             if ($validation['valid'] && $this->containsAllOptions($cleanFetched, $cleanSelected)) {
                 return [
-                    'title' => $cleanFetched,
+                    'title' => $this->cleanPunctuation($cleanFetched),
                     'source' => 'asin',
                     'replaced_conflict' => false,
                 ];
@@ -259,7 +259,12 @@ class AmazonVariantTitleResolver
         }
 
         // Final cleanup pass: remove any lingering conflicting sibling tokens in the same dimension
+        // Skip for multi-flavor/bundle options ("Variety", "Assorted", "Bundle", "Combo", "A & B", "A and B")
+        // because bundle titles legitimately name multiple sibling flavors.
         foreach ($indexedSelected as $entry) {
+            if (preg_match('/\b(?:variety|bundle|assorted|combo|mixed|sampler)\b|\s+(?:and|&|\+|with)\s+/i', $entry['value'])) {
+                continue;
+            }
             $dimSiblings = $this->resolveDimensionSiblings($entry['value'], $entry['dim'], $cleanSelected, $siblingOptionsByDim);
             $cleaned = $this->stripRemainingDimensionConflicts($base, $entry['value'], $dimSiblings);
             if ($cleaned !== $base) {
@@ -532,6 +537,7 @@ class AmazonVariantTitleResolver
         $text = (string) preg_replace('/(\([^)]{2,30}\))(?:\s*,?\s*\1)+/i', '$1', $text);
         $text = (string) preg_replace('/\s*[-–—]\s*,/', ',', $text);
         $text = (string) preg_replace('/\s*,\s*,\s*/', ', ', $text);
+        $text = (string) preg_replace('/,(?=[A-Za-z])/', ', ', $text);
         $text = (string) preg_replace('/\s+([,;])/', '$1', $text);
         $text = (string) preg_replace('/\(\s*\)/', '', $text);
         $text = (string) preg_replace('/\(\s*\d+\s+Packs?\s+of\s*\)/i', '', $text);
