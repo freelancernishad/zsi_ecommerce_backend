@@ -347,6 +347,7 @@ class AmazonSyncSettingsController extends Controller
     public function syncProducts(Request $request)
     {
         $isBackground = $request->boolean('background', false);
+        $skipRecentHours = max(0, min(720, (int) $request->input('skip_recent_hours', 0)));
         $validated = $request->validate([
             'product_ids' => $isBackground ? 'required|array|min:1|max:500' : 'required|array|min:1|max:50',
             'product_ids.*' => 'integer',
@@ -355,17 +356,45 @@ class AmazonSyncSettingsController extends Controller
         try {
             if ($isBackground) {
                 $ids = array_values(array_unique(array_map('intval', $validated['product_ids'])));
+                $skippedCount = 0;
+                if ($skipRecentHours > 0 && !empty($ids)) {
+                    $cutoff = now()->subHours($skipRecentHours);
+                    $recentIds = \App\Models\Product::whereIn('id', $ids)
+                        ->whereNotNull('amazon_synced_at')
+                        ->where('amazon_synced_at', '>', $cutoff)
+                        ->pluck('id')
+                        ->map(fn($id) => (int) $id)
+                        ->all();
+                    if (!empty($recentIds)) {
+                        $recentSet = array_flip($recentIds);
+                        $ids = array_values(array_filter($ids, fn($id) => !isset($recentSet[$id])));
+                        $skippedCount = count($recentIds);
+                    }
+                }
+
+                if (empty($ids)) {
+                    return response()->json([
+                        'success' => true,
+                        'queued' => false,
+                        'skipped' => $skippedCount,
+                        'message' => "All {$skippedCount} product(s) were already synced within the last {$skipRecentHours}h — nothing queued.",
+                        'data' => null,
+                    ]);
+                }
+
                 $result = $this->manualJobService->enqueue(count($ids), 'all', true, null, 'full', $ids);
                 $job = $result['job'];
                 $alreadyRunning = (bool) ($result['already_running'] ?? false);
+                $skipSuffix = $skippedCount > 0 ? " (skipped {$skippedCount} synced within {$skipRecentHours}h)" : "";
 
                 return response()->json([
                     'success' => true,
                     'queued' => true,
                     'already_running' => $alreadyRunning,
+                    'skipped' => $skippedCount,
                     'message' => $alreadyRunning
                         ? 'A background Amazon sync batch is already running. Pause or cancel it first.'
-                        : "Queued " . count($ids) . " Amazon product(s) for background full resync (safe to reload or close tab).",
+                        : "Queued " . count($ids) . " Amazon product(s) for background full resync{$skipSuffix} — safe to reload or close tab.",
                     'data' => $job,
                 ], 202);
             }
