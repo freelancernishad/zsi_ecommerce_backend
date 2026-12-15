@@ -486,6 +486,7 @@ class AmazonImportService
                 $hasVariantAvailTextCol = $hasVariantCol('availability_text');
                 $hasVariantWeightCol = $hasVariantCol('weight');
                 $hasVariantDimsCol = $hasVariantCol('dimensions');
+                $hasVariantLastSyncedCol = $hasVariantCol('last_synced_at');
 
                 $keptIds = [];
                 $addedVariants = [];
@@ -645,6 +646,9 @@ class AmazonImportService
                     }
                     if ($hasVariantDimsCol && !empty($v['dimensions']) && is_string($v['dimensions'])) {
                         $payload['dimensions'] = Str::limit(trim((string) $v['dimensions']), 128, '');
+                    }
+                    if ($hasVariantLastSyncedCol && empty($v['preserve_stock_on_error'])) {
+                        $payload['last_synced_at'] = now();
                     }
 
                     $matched = null;

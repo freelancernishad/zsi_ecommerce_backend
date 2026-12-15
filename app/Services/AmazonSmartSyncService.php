@@ -1721,6 +1721,8 @@ class AmazonSmartSyncService
 
             $titleResolver = app(AmazonVariantTitleResolver::class);
             $siblingDims = $titleResolver->extractSiblingOptionsByDimension($product);
+            $hasVariantLastSyncedCol = \Illuminate\Support\Facades\Schema::hasColumn('product_variants', 'last_synced_at');
+            $hasVariantAvailTextCol = \Illuminate\Support\Facades\Schema::hasColumn('product_variants', 'availability_text');
 
             if ($product->variants->isNotEmpty()) {
                 $totalStock = 0;
@@ -1777,8 +1779,11 @@ class AmazonSmartSyncService
                         $variant->stock = $newVarStock;
                         $variant->available_quantity = $newVarStock;
                         $variant->price = $newVarPrice;
-                        if (!empty($vInfo['availability_text']) && \Illuminate\Support\Facades\Schema::hasColumn('product_variants', 'availability_text')) {
+                        if ($hasVariantAvailTextCol && !empty($vInfo['availability_text'])) {
                             $variant->availability_text = \Illuminate\Support\Str::limit(trim((string) $vInfo['availability_text']), 255, '');
+                        }
+                        if ($hasVariantLastSyncedCol) {
+                            $variant->last_synced_at = SyncClock::nowForDb();
                         }
                         $optVals = $titleResolver->extractVariantOptionValues($variant);
                         $resolvedTitle = $titleResolver->resolve(
@@ -1917,6 +1922,15 @@ class AmazonSmartSyncService
             ->values()
             ->all();
 
+        $cooldownHours = $this->resolveDetailViewCooldownHours($this->getConfig());
+        $syncedByAsin = [];
+        foreach ($product->variants as $v) {
+            $va = strtoupper(trim((string) ($v->amazon_asin ?? '')));
+            if ($va !== '' && !empty($v->last_synced_at) && SyncClock::isFresh($v->last_synced_at, $cooldownHours)) {
+                $syncedByAsin[$va] = true;
+            }
+        }
+
         $unsynced = [];
         if ($leader !== '') {
             $unsynced[] = $leader;
@@ -1925,7 +1939,7 @@ class AmazonSmartSyncService
             if ($asin === $leader) {
                 continue;
             }
-            if (!Cache::has("{$tenant}_detail_view_asin_recent_{$product->id}_{$asin}")) {
+            if (!Cache::has("{$tenant}_detail_view_asin_recent_{$product->id}_{$asin}") && empty($syncedByAsin[$asin])) {
                 $unsynced[] = $asin;
             }
         }
@@ -2595,7 +2609,17 @@ class AmazonSmartSyncService
         $parentAsin = strtoupper(trim((string) $product->amazon_asin));
         $targetAsin = strtoupper(trim((string) ($variant->amazon_asin ?: $parentAsin)));
 
-        if (Cache::has("{$tenant}_detail_view_asin_recent_{$product->id}_{$targetAsin}")) {
+        $variantFreshInDb = !$variantCurrentlyUnavailable
+            && !empty($variant->last_synced_at)
+            && SyncClock::isFresh($variant->last_synced_at, $cooldownHours);
+
+        if (
+            !$variantCurrentlyUnavailable
+            && (
+                $variantFreshInDb
+                || Cache::has("{$tenant}_detail_view_asin_recent_{$product->id}_{$targetAsin}")
+            )
+        ) {
             $galleryAdded = $this->ensureVariantGalleryImages($product, $variant, $config);
             return [
                 'synced' => $galleryAdded,
@@ -4914,6 +4938,7 @@ class AmazonSmartSyncService
             $minAnyPrice = null;
 
             if ($hasVariants) {
+                $hasVariantLastSyncedCol = \Illuminate\Support\Facades\Schema::hasColumn('product_variants', 'last_synced_at');
                 foreach ($product->variants as $variant) {
                     $vAsin = strtoupper(trim((string) ($variant->amazon_asin ?: $product->amazon_asin)));
                     $oldVarStock = (int) ($variant->stock ?? $variant->available_quantity ?? 0);
@@ -4964,6 +4989,9 @@ class AmazonSmartSyncService
                     $variant->stock = $newVarStock;
                     $variant->available_quantity = $newVarStock;
                     $variant->price = $newVarPrice;
+                    if ($hasVariantLastSyncedCol && (isset($variantDataMap[$vAsin]) || $vAsin === $parentAsin || $product->variants->count() === 1)) {
+                        $variant->last_synced_at = SyncClock::nowForDb();
+                    }
                     $variant->save();
 
                     $effectiveVarPrice = ((float) ($variant->discount_price ?? 0) > 0)

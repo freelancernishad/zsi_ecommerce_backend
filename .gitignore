@@ -29,6 +29,4 @@ api.js
 init
 
 config.bat
-.env
-.env.*
 !.env.example

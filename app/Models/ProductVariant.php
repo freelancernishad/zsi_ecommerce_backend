@@ -44,10 +44,12 @@ class ProductVariant extends Model
         'alibaba_sku_id',
         'alibaba_variant_sku',
         'supplier_shipping_cost',
+        'last_synced_at',
     ];
 
     protected $casts = [
         'images' => 'array',
+        'last_synced_at' => 'datetime',
     ];
 
     public function product()
