@@ -308,21 +308,53 @@ class AmazonImportService
                 $cleanDescription
             ));
 
-            // Build properly spaced short/SEO description (never concatenate tags like "About this itemCONTAINS:")
+            // Build properly spaced short/SEO description (bullet-separated, decoded entities, sentence/word boundary)
             $plainForShort = (string) preg_replace('/<h[1-6]\b[^>]*>\s*About\s+this\s+item\s*<\/h[1-6]>/i', '', $cleanDescription);
+            $plainForShort = (string) preg_replace('/<\/li>\s*<li\b[^>]*>/i', ' · ', $plainForShort);
             $plainForShort = (string) preg_replace('/<\/(?:li|p|div|h[1-6]|tr)>/i', ' ', $plainForShort);
             $plainForShort = (string) preg_replace('/<br\s*\/?>/i', ' ', $plainForShort);
-            $plainForShort = html_entity_decode(strip_tags($plainForShort), ENT_QUOTES | ENT_HTML5, 'UTF-8');
+            $plainForShort = html_entity_decode(html_entity_decode(strip_tags($plainForShort), ENT_QUOTES | ENT_HTML5, 'UTF-8'), ENT_QUOTES | ENT_HTML5, 'UTF-8');
+            $plainForShort = trim((string) preg_replace('/^\s*About\s+this\s+item\s*:?\s*/i', '', $plainForShort));
             $plainForShort = trim((string) preg_replace('/\s+/', ' ', $plainForShort));
 
-            $seoDescriptionAuto = $plainForShort !== '' ? Str::limit($plainForShort, 160, '') : null;
+            $truncateAtBoundary = static function (string $text, int $maxLen): string {
+                $clean = trim($text);
+                if (mb_strlen($clean) <= $maxLen) {
+                    return $clean;
+                }
+                $slice = mb_substr($clean, 0, $maxLen);
+                // Prefer ending at a clean sentence boundary if >= 65% of budget
+                if (preg_match('/^(.+[\.\!\?])(?:\s|$)/u', $slice, $sm) && mb_strlen($sm[1]) >= (int) ($maxLen * 0.65)) {
+                    return trim($sm[1]);
+                }
+                // Otherwise end at the last word boundary (never cut mid-word)
+                $lastSpace = mb_strrpos($slice, ' ');
+                if ($lastSpace !== false && $lastSpace >= (int) ($maxLen * 0.5)) {
+                    $slice = mb_substr($slice, 0, $lastSpace);
+                }
+                return rtrim($slice, " \t\n\r\0\x0B,;:-·");
+            };
+
+            $seoTitleAuto = $truncateAtBoundary(
+                html_entity_decode((string) ($amazonData['title'] ?? ''), ENT_QUOTES | ENT_HTML5, 'UTF-8'),
+                70
+            );
+            $seoDescriptionAuto = $plainForShort !== '' ? $truncateAtBoundary($plainForShort, 160) : null;
+
+            $resolvedSeoTitle = trim((string) ($existingAmazonProduct?->seo_title ?? '')) !== ''
+                ? $existingAmazonProduct->seo_title
+                : ($seoTitleAuto !== '' ? $seoTitleAuto : null);
+            $resolvedSeoDescription = trim((string) ($existingAmazonProduct?->seo_description ?? '')) !== ''
+                ? $existingAmazonProduct->seo_description
+                : $seoDescriptionAuto;
 
             $productPayload = [
                 'name' => $amazonData['title'],
                 'slug' => $slug,
                 'description' => $cleanDescription,
-                'short_description' => Str::limit($plainForShort, 160),
-                'seo_description' => $existingAmazonProduct?->seo_description ?: $seoDescriptionAuto,
+                'short_description' => $seoDescriptionAuto ?? Str::limit($plainForShort, 160),
+                'seo_title' => $resolvedSeoTitle,
+                'seo_description' => $resolvedSeoDescription,
                 'price' => $salePrice,
                 'original_price' => $originalPrice,
                 'cost_per_item' => $costPrice,
@@ -366,6 +398,8 @@ class AmazonImportService
                         'name' => $amazonData['title'],
                         'description' => $productPayload['description'],
                         'short_description' => $productPayload['short_description'],
+                        'seo_title' => trim((string) ($existingProduct->seo_title ?? '')) !== '' ? $existingProduct->seo_title : $seoTitleAuto,
+                        'seo_description' => trim((string) ($existingProduct->seo_description ?? '')) !== '' ? $existingProduct->seo_description : $seoDescriptionAuto,
                         'price' => $salePrice,
                         'original_price' => $originalPrice,
                         'cost_per_item' => $costPrice,

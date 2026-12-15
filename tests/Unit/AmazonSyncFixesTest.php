@@ -132,6 +132,32 @@ class AmazonSyncFixesTest extends TestCase
         );
         $this->assertStringContainsString('Chicken and Beef', $bundle['title']);
         $this->assertStringContainsString(', Chicken', $bundle['title']);
+
+        // #1626 Food,15 comma-digit spacing + 15 lb Bag container equivalence (no triple duplication)
+        $salmon15 = $resolver->resolve(
+            'Purina Pro Plan Complete Essentials Shredded Blend Dry Dog Food,15 lb. Bag',
+            'Purina Pro Plan Complete Essentials Shredded Blend Dry Dog Food, 35 lb. Bag',
+            ['Salmon & Rice', '15 lb Bag (Pack of 1)'],
+            [['Salmon & Rice', 'Chicken & Rice'], ['15 lb Bag (Pack of 1)', '35 Pound (Pack of 1)']]
+        );
+        $this->assertSame('Purina Pro Plan Complete Essentials Shredded Blend Dry Dog Food, 15 lb. Bag - Salmon & Rice', $salmon15['title']);
+
+        // #403 XL / X-Large equivalence & trailing comma / Small, Small dedup
+        $woofXl = $resolver->resolve(
+            'WOOF Pupsicle Peanut Butter & Beef Refill Pops Dog Treats, XL, 5 Count',
+            'WOOF Pupsicle Peanut Butter & Beef Refill Pops Dog Treats, Large, 7 Count',
+            ['Beef', 'X-Large 5 Count'],
+            [['Chicken', 'Beef', 'Birthday'], ['X-Large 5 Count', 'Large 7 Count']]
+        );
+        $this->assertSame('WOOF Pupsicle Peanut Butter & Beef Refill Pops Dog Treats, XL, 5 Count', $woofXl['title']);
+
+        $woofSmall = $resolver->resolve(
+            'WOOF Pupsicle Chicken Refill Pops Dog Treats, Small, Small 20 Count,',
+            'WOOF Pupsicle Peanut Butter & Beef Refill Pops Dog Treats, Large, 7 Count',
+            ['Chicken', 'Small 20 Count'],
+            [['Chicken', 'Beef'], ['Small 20 Count', 'Large 7 Count']]
+        );
+        $this->assertSame('WOOF Pupsicle Chicken Refill Pops Dog Treats, Small 20 Count', $woofSmall['title']);
     }
 
     public function test_normalize_full_product_handles_asin_mismatch_rating_scope_and_separate_aplus(): void

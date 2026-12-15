@@ -535,14 +535,20 @@ class AmazonVariantTitleResolver
     {
         // Deduplicate repeated parenthetical option tokens like "(Pack of 10) (Pack of 10)"
         $text = (string) preg_replace('/(\([^)]{2,30}\))(?:\s*,?\s*\1)+/i', '$1', $text);
+        // Deduplicate repeated trailing " - <seg> - <seg>" suffixes (e.g. "- 15 lb Bag - 15 lb Bag")
+        $text = (string) preg_replace('/(\s-\s[^-]{2,50})(?:\1)+/i', '$1', $text);
+        // Deduplicate immediately repeated size/style words like "Small, Small 20 Count"
+        $text = (string) preg_replace('/\b(Small|Medium|Large|X-Large|XL|Mini|Puppy)\s*,\s*\1\b/i', '$1', $text);
         $text = (string) preg_replace('/\s*[-–—]\s*,/', ',', $text);
         $text = (string) preg_replace('/\s*,\s*,\s*/', ', ', $text);
+        // Ensure space after comma before letters or digits when preceded by a letter (fixes "Food,15" without touching "1,000")
+        $text = (string) preg_replace('/(?<=[A-Za-z]),(?=[A-Za-z0-9])/', ', ', $text);
         $text = (string) preg_replace('/,(?=[A-Za-z])/', ', ', $text);
         $text = (string) preg_replace('/\s+([,;])/', '$1', $text);
         $text = (string) preg_replace('/\(\s*\)/', '', $text);
         $text = (string) preg_replace('/\(\s*\d+\s+Packs?\s+of\s*\)/i', '', $text);
         $text = (string) preg_replace('/\(\s*\d+\s*-\s*lbs?\s*\)/i', '', $text);
-        return $this->normalizeWhitespace($text);
+        return rtrim($this->normalizeWhitespace($text), " ,;-–—");
     }
 
     protected function titleContainsToken(string $title, string $token): bool
@@ -583,14 +589,28 @@ class AmazonVariantTitleResolver
             }
         }
 
-        // Handle "Label: Value" options such as "Variety: Chicken and Peanut Butter" where
-        // the Amazon title already has "Variety Pack ... - Chicken and Peanut Butter"
+        // Handle "Label: Value" options such as "Variety: Chicken and Peanut Butter" or "Bundle: Chicken + Bacon"
+        // where the Amazon title already names the prefix or all constituent flavor words.
         if (str_contains($opt, ':')) {
             [$prefixPart, $valuePart] = array_map('trim', explode(':', $opt, 2));
             if ($valuePart !== '' && $this->titleContainsToken($title, $valuePart)) {
                 if ($prefixPart === '' || $this->titleContainsToken($title, $prefixPart)) {
                     return true;
                 }
+            }
+            if ($valuePart !== '' && preg_match('/\s*(?:\+|&|\band\b)\s*/i', $valuePart)) {
+                $parts = array_values(array_filter(array_map('trim', preg_split('/\s*(?:\+|&|\band\b)\s*/i', $valuePart) ?: [])));
+                if (count($parts) >= 2 && collect($parts)->every(fn($p) => $this->titleContainsToken($title, $p))) {
+                    return true;
+                }
+            }
+        }
+
+        // Size abbreviation equivalence (e.g. "XL, 5 Count" satisfies "X-Large 5 Count")
+        if (preg_match('/^(X-?Large|Extra\s+Large)\s+(.+)$/i', $cleanOpt, $xlm)) {
+            if (($this->titleContainsToken($title, 'XL') || $this->titleContainsToken($title, 'X-Large'))
+                && $this->titleSatisfiesOption($title, trim($xlm[2]))) {
+                return true;
             }
         }
 
@@ -600,6 +620,9 @@ class AmazonVariantTitleResolver
     protected function titleContainsEquivalentMeasurement(string $title, string $opt): bool
     {
         $working = $this->normalizeWhitespace($opt);
+        // Strip trailing packaging nouns (e.g. "15 lb Bag" -> "15 lb") so "15 lb. Bag" satisfies "15 lb Bag (Pack of 1)"
+        $working = $this->normalizeWhitespace((string) preg_replace('/\s+(?:Bags?|Boxes?|Cans?|Pouches?|Canisters?|Jars?|Bottles?|Tubs?|Tubes?|Packs?)$/i', '', $working));
+
         if ($working === '') {
             return false;
         }
@@ -613,6 +636,9 @@ class AmazonVariantTitleResolver
             }
             $working = $this->normalizeWhitespace((string) preg_replace('/\(?\s*Pack\s+of\s+\d+\s*\)?/i', '', $working));
         }
+
+        // Strip trailing packaging nouns (e.g. "15 lb Bag" -> "15 lb") so "15 lb. Bag" satisfies "15 lb Bag (Pack of 1)"
+        $working = $this->normalizeWhitespace((string) preg_replace('/\s+(?:Bags?|Boxes?|Cans?|Pouches?|Canisters?|Jars?|Bottles?|Tubs?|Tubes?|Packs?)$/i', '', $working));
 
         if ($working === '') {
             return false;
