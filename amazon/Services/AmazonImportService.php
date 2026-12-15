@@ -665,10 +665,19 @@ class AmazonImportService
                     }
 
                     if ($matched) {
-                        // Guard against $0.00 sellable/ghost variants when Amazon has no current offer:
-                        // - If the variant previously had a valid positive price, keep it at stock=0 with its last known price.
-                        // - If it had NO valid price (already $0.00) and still has no Amazon offer, soft-delete it so no $0.00 variant remains.
-                        if ($isNoOfferZeroPrice) {
+                        // Transient scrape failure (503 dogs page / captcha / timeout):
+                        // preserve existing price, stock, and availability instead of falsely marking Out of Stock.
+                        if (!empty($v['preserve_stock_on_error'])) {
+                            $payload['price'] = (float) ($matched->price ?? $payload['price']);
+                            $payload['stock'] = (int) ($matched->stock ?? $matched->available_quantity ?? 0);
+                            $payload['available_quantity'] = $payload['stock'];
+                            if ($hasVariantAvailTextCol && !empty($matched->availability_text)) {
+                                $payload['availability_text'] = $matched->availability_text;
+                            }
+                        } elseif ($isNoOfferZeroPrice) {
+                            // Guard against $0.00 sellable/ghost variants when Amazon has no current offer:
+                            // - If the variant previously had a valid positive price, keep it at stock=0 with its last known price.
+                            // - If it had NO valid price (already $0.00) and still has no Amazon offer, soft-delete it so no $0.00 variant remains.
                             $existingPrice = (float) ($matched->price ?? 0);
                             if ($existingPrice > 0) {
                                 $payload['price'] = $existingPrice;
@@ -778,6 +787,14 @@ class AmazonImportService
 
                 // Prune orphan option values from variant_options so removed/$0 variants never leave dead buttons
                 $this->pruneOrphanVariantOptions($product);
+
+                // Recompute parent stock_quantity from the actual saved variant stocks
+                // (so preserved stocks from transient 503/captcha errors are reflected on the parent too).
+                $actualVariantStockSum = (int) ProductVariant::where('product_id', $product->id)->sum('stock');
+                if ((int) ($product->stock_quantity ?? 0) !== $actualVariantStockSum) {
+                    $product->stock_quantity = $actualVariantStockSum;
+                    $product->save();
+                }
             }
 
             $product->syncLowestVariantPrice();

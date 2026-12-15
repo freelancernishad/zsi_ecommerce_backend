@@ -1602,13 +1602,28 @@ class AmazonCustomScraperService
             ]);
 
             $psByAsin = [];
+            $psErrorsByAsin = [];
             foreach (($psResult['results'] ?? []) as $psRow) {
-                if (!is_array($psRow) || !empty($psRow['error'])) {
+                if (!is_array($psRow)) {
                     continue;
                 }
                 $rAsin = strtoupper(trim((string) ($psRow['asin'] ?? '')));
+                if (!empty($psRow['error'])) {
+                    if ($rAsin !== '') {
+                        $psErrorsByAsin[$rAsin] = (string) $psRow['error'];
+                    }
+                    continue;
+                }
                 if ($rAsin !== '') {
                     $psByAsin[$rAsin] = $psRow;
+                }
+            }
+            foreach (($psResult['chunk_errors'] ?? []) as $chunkErr) {
+                foreach (($chunkErr['products'] ?? []) as $errAsin) {
+                    $rAsin = strtoupper(trim((string) $errAsin));
+                    if ($rAsin !== '') {
+                        $psErrorsByAsin[$rAsin] = (string) ($chunkErr['error'] ?? 'price_stock_chunk_error');
+                    }
                 }
             }
 
@@ -1626,6 +1641,7 @@ class AmazonCustomScraperService
                     $v['price'] = $vPrice;
                     $v['has_buybox'] = $vHasBuybox;
                     $v['price_fetched'] = true;
+                    $v['preserve_stock_on_error'] = false;
 
                     if (!empty($ps['title']) && is_string($ps['title'])) {
                         $v['product_title'] = trim($ps['title']);
@@ -1639,6 +1655,11 @@ class AmazonCustomScraperService
                     $v['stock'] = $vAvailable
                         ? (is_numeric($vQtyLeft) && (int) $vQtyLeft > 0 ? (int) $vQtyLeft : $defaultStock)
                         : 0;
+                } elseif (isset($psErrorsByAsin[$vAsin])) {
+                    // Transient upstream scrape failure (e.g. 503 dogs page / captcha / timeout):
+                    // NEVER wipe existing variant stock or price to 0 on a scrape error.
+                    $v['preserve_stock_on_error'] = true;
+                    $v['scrape_error'] = $psErrorsByAsin[$vAsin];
                 } elseif ($markNoBuyboxUnavailable && array_key_exists('has_buybox', $v) && $v['has_buybox'] === false) {
                     $v['available'] = false;
                     $v['stock'] = 0;
@@ -1647,10 +1668,22 @@ class AmazonCustomScraperService
             unset($v);
         }
 
-        // Step 2b: Fetch per-variant details (true availability text to catch delayed shipping like
-        // "Usually ships within 1 to 2 months", real quantity_left, and full gallery images) in parallel 10-ASIN chunks.
+        // Step 2b: Fetch per-variant details ONLY for variants still missing description or gallery images
+        // (avoids redundant Amazon hits & CAPTCHAs when Step 1 /products/details already returned per-variant data).
         if (!empty($normalized['variants']) && is_array($normalized['variants'])) {
-            $detailTargetAsins = array_slice($variantAsins, 0, 60);
+            $needDetailAsins = [];
+            foreach ($normalized['variants'] as $vCheck) {
+                $vAsinCheck = strtoupper(trim((string) ($vCheck['asin'] ?? '')));
+                if ($vAsinCheck === '') {
+                    continue;
+                }
+                $hasDesc = !empty($vCheck['description']) && is_string($vCheck['description']);
+                $hasGallery = !empty($vCheck['images']) && is_array($vCheck['images']) && count($vCheck['images']) > 1;
+                if (!$hasDesc || !$hasGallery) {
+                    $needDetailAsins[] = $vAsinCheck;
+                }
+            }
+            $detailTargetAsins = array_slice(array_values(array_unique($needDetailAsins)), 0, 60);
             if (!empty($detailTargetAsins)) {
                 $detailsMap = $this->fetchVariantDetailsBatch($detailTargetAsins, $country, [
                     'postal_code' => $postalCode,

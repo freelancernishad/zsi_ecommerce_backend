@@ -969,7 +969,10 @@ class AmazonSmartSyncService
             $onProgress($summary);
         }
 
-        foreach ($products as $product) {
+        foreach ($products as $pIdx => $product) {
+            if ($pIdx > 0) {
+                $this->throttleAutoSyncGap();
+            }
             if ($controlCheck) {
                 $signal = $controlCheck();
                 if ($signal === 'cancelled' || $signal === 'paused') {
