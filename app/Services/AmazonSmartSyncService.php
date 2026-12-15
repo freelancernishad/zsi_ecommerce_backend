@@ -1741,13 +1741,15 @@ class AmazonSmartSyncService
                                 );
                                 $isStaleFallbackCopy = $hasSiblingWithSamePrice && $vCalc > 0 && $vCalc < ($oldVarPrice * 0.75);
 
+                                $isFixedPriceTracking = (string) ($product->amazon_markup_type ?? '') === 'fixed'
+                                    && is_numeric($product->amazon_markup_value ?? null);
                                 if ($oldVarPrice <= 0) {
                                     $newVarPrice = $vCalc;
                                     $priceChanged = true;
-                                } elseif ($vCalc > $oldVarPrice && $config['price_increase_action'] === 'auto_update_markup') {
+                                } elseif ($vCalc > $oldVarPrice && ($config['price_increase_action'] === 'auto_update_markup' || $isFixedPriceTracking)) {
                                     $newVarPrice = $vCalc;
                                     $priceChanged = true;
-                                } elseif ($vCalc < $oldVarPrice && ($config['price_decrease_action'] === 'update_lower_price' || $isStaleFallbackCopy)) {
+                                } elseif ($vCalc < $oldVarPrice && ($config['price_decrease_action'] === 'update_lower_price' || $isStaleFallbackCopy || $isFixedPriceTracking)) {
                                     $newVarPrice = $vCalc;
                                     $priceChanged = true;
                                 }
@@ -1757,6 +1759,9 @@ class AmazonSmartSyncService
                         $variant->stock = $newVarStock;
                         $variant->available_quantity = $newVarStock;
                         $variant->price = $newVarPrice;
+                        if (!empty($vInfo['availability_text']) && \Illuminate\Support\Facades\Schema::hasColumn('product_variants', 'availability_text')) {
+                            $variant->availability_text = \Illuminate\Support\Str::limit(trim((string) $vInfo['availability_text']), 255, '');
+                        }
                         $optVals = $titleResolver->extractVariantOptionValues($variant);
                         $resolvedTitle = $titleResolver->resolve(
                             !empty($vInfo['title']) ? (string) $vInfo['title'] : ($variant->title ?: null),
@@ -2401,9 +2406,15 @@ class AmazonSmartSyncService
             ];
         }
 
+        $variantCurrentlyUnavailable = ((int) ($variant->stock ?? 0) <= 0 && (int) ($variant->available_quantity ?? 0) <= 0)
+            || (float) ($variant->price ?? 0) <= 0;
+
         if (
-            Cache::has("{$tenant}_detail_view_sync_recent_{$product->id}")
-            || SyncClock::isFresh($product->amazon_synced_at, $cooldownHours)
+            !$variantCurrentlyUnavailable
+            && (
+                Cache::has("{$tenant}_detail_view_sync_recent_{$product->id}")
+                || SyncClock::isFresh($product->amazon_synced_at, $cooldownHours)
+            )
         ) {
             $galleryAdded = $this->ensureVariantGalleryImages($product, $variant, $config);
             return [
@@ -2466,36 +2477,41 @@ class AmazonSmartSyncService
                 }
             }
 
-            if (empty($asinDataMap)) {
+            // If the clicked variant itself was missing from the batch (e.g. 503/captcha on that ASIN),
+            // ALWAYS fall back to single-ASIN fetch (Primary -> Secondary) so the clicked variant actually updates!
+            if (empty($asinDataMap[$targetAsin])) {
                 $fetchRes = $this->fetchSingleAsinPriceStockWithFallback($targetAsin, $product->amazon_url, $config);
                 if (($fetchRes['api_calls'] ?? 0) > 0) {
                     $this->recordApiRequests((int) $fetchRes['api_calls']);
                 }
                 $provider = (string) ($fetchRes['provider'] ?? $provider);
                 $data = $fetchRes['data'] ?? null;
-                if (!$data) {
+                if (!$data && empty($asinDataMap)) {
                     throw new Exception("Unable to fetch variant price/stock for ASIN {$targetAsin} via {$provider}.");
                 }
 
-                $asinDataMap = [
-                    $targetAsin => [
+                if ($data) {
+                    $asinDataMap[$targetAsin] = [
                         'price' => (float) ($data['price'] ?? 0),
                         'stock' => (int) ($data['stock'] ?? 0),
                         'available' => !empty($data['available']),
+                        'availability_text' => $data['availability_text'] ?? (!empty($data['available']) ? 'In Stock' : 'Out of Stock'),
                         'title' => $data['title'] ?? null,
-                    ],
-                ];
+                    ];
 
-                if (!empty($data['variants']) && is_array($data['variants'])) {
-                    foreach ($data['variants'] as $vAsin => $vInfo) {
-                        $cleanAsin = strtoupper(trim((string) $vAsin));
-                        $vPrice = (float) ($vInfo['price'] ?? 0);
-                        if (strlen($cleanAsin) === 10 && $cleanAsin !== $targetAsin && $vPrice > 0) {
-                            $asinDataMap[$cleanAsin] = $vInfo;
+                    if (!empty($data['variants']) && is_array($data['variants'])) {
+                        foreach ($data['variants'] as $vAsin => $vInfo) {
+                            $cleanAsin = strtoupper(trim((string) $vAsin));
+                            $vPrice = (float) ($vInfo['price'] ?? 0);
+                            if (strlen($cleanAsin) === 10 && $cleanAsin !== $targetAsin && $vPrice > 0 && empty($asinDataMap[$cleanAsin])) {
+                                $asinDataMap[$cleanAsin] = $vInfo;
+                            }
                         }
                     }
                 }
-                $remainingAfter = 1;
+                if ($remainingAfter === 0 && empty($asinDataMap[$targetAsin])) {
+                    $remainingAfter = 1;
+                }
             }
 
             $allDone = $remainingAfter === 0;
