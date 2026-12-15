@@ -726,7 +726,7 @@ class ProductController extends Controller
         return response()->json([
             'status' => 'success',
             'data' => $this->attachSyncTimestampsUtc($product)
-        ]);
+        ])->header('Cache-Control', 'no-store, no-cache, must-revalidate, max-age=0');
     }
 
     /**
