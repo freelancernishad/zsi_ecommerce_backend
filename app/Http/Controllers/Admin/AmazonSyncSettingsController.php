@@ -294,9 +294,15 @@ class AmazonSyncSettingsController extends Controller
                 'per_page' => $request->query('per_page', 20),
             ]);
 
+            $runHistory = json_decode((string) SiteSetting::getValue('auto_sync_run_history', '[]', 'amazon_sync'), true);
+            if (!is_array($runHistory)) {
+                $runHistory = [];
+            }
+
             return response()->json([
                 'success' => true,
                 'data' => $data,
+                'run_history' => $runHistory,
             ]);
         } catch (Exception $e) {
             return response()->json([
@@ -401,9 +407,15 @@ class AmazonSyncSettingsController extends Controller
                 'per_page' => $request->query('per_page', 20),
             ]);
 
+            $runHistory = json_decode((string) SiteSetting::getValue('auto_sync_run_history', '[]', 'amazon_sync'), true);
+            if (!is_array($runHistory)) {
+                $runHistory = [];
+            }
+
             return response()->json([
                 'success' => true,
                 'data' => $data,
+                'run_history' => $runHistory,
             ]);
         } catch (Exception $e) {
             return response()->json([

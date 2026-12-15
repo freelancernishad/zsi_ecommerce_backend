@@ -379,6 +379,42 @@ class AmazonManualSmartSyncJobService
                 $state['message'] = "Full Amazon Resync completed ({$state['successful']}/{$state['total_checked']} synced).";
             }
 
+            if ((int) ($state['total_checked'] ?? 0) > 0) {
+                try {
+                    $existingHistory = json_decode((string) \App\Models\SiteSetting::getValue('auto_sync_run_history', '[]', 'amazon_sync'), true);
+                    if (!is_array($existingHistory)) {
+                        $existingHistory = [];
+                    }
+                    // Replace existing entry for the same job_id (e.g. pause -> resume -> completed)
+                    $existingHistory = array_values(array_filter(
+                        $existingHistory,
+                        fn($row) => ($row['job_id'] ?? null) !== $jobId
+                    ));
+                    array_unshift($existingHistory, [
+                        'job_id' => $jobId,
+                        'run_type' => 'manual_full_resync',
+                        'status' => $state['status'],
+                        'started_at' => $state['started_at'] ?? now()->toIso8601String(),
+                        'finished_at' => $state['finished_at'] ?? now()->toIso8601String(),
+                        'provider' => $state['provider'] ?? 'custom_scraper_api',
+                        'total_checked' => (int) ($state['total_checked'] ?? 0),
+                        'successful' => (int) ($state['successful'] ?? 0),
+                        'failed' => (int) ($state['failed'] ?? 0),
+                        'api_requests_made' => (int) ($state['api_requests_made'] ?? 0),
+                        'price_changes' => (int) ($state['price_changes'] ?? 0),
+                        'stock_changes' => (int) ($state['stock_changes'] ?? 0),
+                        'message' => $state['message'] ?? null,
+                    ]);
+                    \App\Models\SiteSetting::setValue(
+                        'auto_sync_run_history',
+                        json_encode(array_slice($existingHistory, 0, 30), JSON_UNESCAPED_SLASHES),
+                        'amazon_sync'
+                    );
+                } catch (\Throwable) {
+                    // Never fail job completion on history persistence
+                }
+            }
+
             return $this->saveJobState($state, $tenant);
         } catch (\Throwable $e) {
             $state = $this->getLatestJobState($tenant) ?? [
