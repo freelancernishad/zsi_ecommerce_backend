@@ -63,6 +63,14 @@ class AmazonVariantSyncJobService
         return $state;
     }
 
+    public function clearJobState(int $productId, ?string $tenantDb = null): void
+    {
+        $path = $this->jobPath($productId, $tenantDb);
+        if (Storage::disk('local')->exists($path)) {
+            Storage::disk('local')->delete($path);
+        }
+    }
+
     /**
      * Queue remaining/deferred variants for automatic background completion.
      * Idempotent: merges cleanly if a job is already queued for this product.
@@ -246,10 +254,14 @@ class AmazonVariantSyncJobService
                     }
                 }
                 if (!empty($batchAsins)) {
-                    $batchLiveMap = $smartSync->fetchLiveVariantBatchForAsins($batchAsins);
+                    $batchErr = null;
+                    $batchLiveMap = $smartSync->fetchLiveVariantBatchForAsins($batchAsins, null, $batchErr);
                     if (!empty($batchLiveMap)) {
                         $smartSync->applyLiveVariantBatchMap($product, $batchLiveMap, false);
                         $product->load('variants');
+                    } elseif ($batchErr && empty($state['upstream_error'])) {
+                        $state['upstream_error'] = Str::limit(trim($batchErr), 240);
+                        $state['last_error'] = $state['upstream_error'];
                     }
                 }
             }

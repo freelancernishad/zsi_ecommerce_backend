@@ -83,7 +83,10 @@ class AmazonSmartSyncService
             'detail_view_secondary_provider' => (string) $val('detail_view_secondary_provider', ''),
 
             // Phase 3: Provider Credentials
-            'custom_scraper_api_url' => (string) $val('custom_scraper_api_url', config('amazon.custom_scraper_api_url', 'https://amazon-scraper-api.goldenmarkstore.com')),
+            // If SiteSetting saved an empty string '', fall back to config/default URL (matches AmazonCustomScraperService::getBaseUrl())
+            'custom_scraper_api_url' => trim((string) $val('custom_scraper_api_url', '')) !== ''
+                ? trim((string) $val('custom_scraper_api_url', ''))
+                : trim((string) config('amazon.custom_scraper_api_url', 'https://amazon-scraper-api.goldenmarkstore.com')),
             'paapi_access_key' => (string) $val('paapi_access_key', ''),
             'paapi_secret_key' => (string) $val('paapi_secret_key', ''),
             'paapi_partner_tag' => (string) $val('paapi_partner_tag', ''),
@@ -1976,7 +1979,7 @@ class AmazonSmartSyncService
             $syncStart = microtime(true);
             $importService = app(\Amazon\Services\AmazonImportService::class);
             $providers = $this->resolveDetailViewProviders($config);
-            $hasCustomScraper = trim((string) ($config['custom_scraper_api_url'] ?? config('amazon.custom_scraper_api_url', ''))) !== '';
+            $hasCustomScraper = $this->hasCustomScraperApi($config);
             $rawChain = ($trigger === 'manual' && $hasCustomScraper)
                 ? ['custom_scraper_api', $providers['primary'], $providers['secondary']]
                 : [$providers['primary'], $providers['secondary'], $hasCustomScraper ? 'custom_scraper_api' : null];
@@ -2282,7 +2285,7 @@ class AmazonSmartSyncService
         $isWebRequest = PHP_SAPI !== 'cli';
         $variantCount = $product->variants->count();
         $providers = $this->resolveDetailViewProviders($config);
-        $hasCustomScraper = trim((string) ($config['custom_scraper_api_url'] ?? config('amazon.custom_scraper_api_url', ''))) !== '';
+        $hasCustomScraper = $this->hasCustomScraperApi($config);
         $asyncVariantThreshold = ($providers['primary'] === 'custom_scraper_api' || $hasCustomScraper) ? 60 : 15;
         if ($isWebRequest && $variantCount >= $asyncVariantThreshold && !app()->runningUnitTests()) {
             $allVariantIds = $product->variants->pluck('id')->map(fn($id) => (int) $id)->values()->all();
@@ -2327,6 +2330,9 @@ class AmazonSmartSyncService
             $isSnapshotFallback = !empty($syncRes['fallback_mode']) || ($syncRes['source'] ?? '') === 'stored_snapshot';
             if (!$isSnapshotFallback) {
                 Cache::put("{$tenant}_detail_view_sync_recent_{$product->id}", true, now()->addHours(self::DETAIL_VIEW_COOLDOWN_HOURS));
+                if (empty($syncRes['background_job'])) {
+                    app(AmazonVariantSyncJobService::class)->clearJobState((int) $product->id);
+                }
             }
 
             $resolvedStatus = $syncRes['status_override']
@@ -2559,15 +2565,24 @@ class AmazonSmartSyncService
         ];
     }
 
+    protected function hasCustomScraperApi(array $config): bool
+    {
+        $cfgUrl = trim((string) ($config['custom_scraper_api_url'] ?? ''));
+        if ($cfgUrl !== '') {
+            return true;
+        }
+        return trim(app(\Amazon\Services\AmazonCustomScraperService::class)->getBaseUrl()) !== '';
+    }
+
     /**
      * Batch-fetch live price/stock for multiple variants via Custom Scraper API (fresh=true)
      * for fast, live background continuation without falling back to stale snapshots.
      */
-    public function fetchLiveVariantBatchForAsins(array $asins, ?array $config = null): array
+    public function fetchLiveVariantBatchForAsins(array $asins, ?array $config = null, ?string &$errorOut = null): array
     {
         $config = $config ?? $this->getConfig();
-        $hasCustomScraper = trim((string) ($config['custom_scraper_api_url'] ?? config('amazon.custom_scraper_api_url', ''))) !== '';
-        if (!$hasCustomScraper || empty($asins)) {
+        if (!$this->hasCustomScraperApi($config) || empty($asins)) {
+            $errorOut = 'Custom Scraper API URL is not configured.';
             return [];
         }
 
@@ -2575,9 +2590,12 @@ class AmazonSmartSyncService
             $map = $this->fetchBatchViaCustomScraperApi($asins, $config, true);
             if (!empty($map)) {
                 $this->recordApiRequests(1);
+            } else {
+                $errorOut = 'Custom Scraper API returned empty price-stock results.';
             }
             return $map;
         } catch (\Throwable $e) {
+            $errorOut = $e->getMessage();
             Log::warning('fetchLiveVariantBatchForAsins via custom_scraper_api failed: ' . $e->getMessage());
             return [];
         }
@@ -2599,8 +2617,7 @@ class AmazonSmartSyncService
         }
 
         // Prefer self-hosted Custom Scraper API (live fresh=true) when configured — avoids Amazon CAPTCHAs on direct_http
-        $hasCustomScraper = trim((string) ($config['custom_scraper_api_url'] ?? config('amazon.custom_scraper_api_url', ''))) !== '';
-        if ($hasCustomScraper) {
+        if ($this->hasCustomScraperApi($config)) {
             try {
                 $batch = $this->fetchBatchViaCustomScraperApi([$asin], $config, true);
                 if (!empty($batch[$asin])) {
