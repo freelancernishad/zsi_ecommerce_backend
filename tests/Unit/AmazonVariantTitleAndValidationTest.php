@@ -607,6 +607,8 @@ class AmazonVariantTitleAndValidationTest extends TestCase
         $this->assertSame('Neutrogena', \Amazon\Services\AmazonCustomScraperService::extractBrandName(['brand' => null, 'specifications' => [['name' => 'Brand', 'value' => 'Neutrogena']]]));
         $this->assertSame('Melissa & Doug', \Amazon\Services\AmazonCustomScraperService::extractBrandName(['brand' => 'Generic', 'byline' => 'Visit the Melissa & Doug Store']));
         $this->assertSame('Kitsch', \Amazon\Services\AmazonCustomScraperService::extractBrandName(['details' => ['manufacturer' => 'Kitsch']]));
+        $this->assertSame('', \Amazon\Services\AmazonCustomScraperService::extractBrandName(['details' => ['manufacturer' => 'Johnson & Johnson']], false));
+        $this->assertSame('Johnson & Johnson', \Amazon\Services\AmazonCustomScraperService::extractManufacturerName(['details' => ['manufacturer' => 'Johnson & Johnson']]));
         $this->assertSame('', \Amazon\Services\AmazonCustomScraperService::extractBrandName(['brand' => 'Generic']));
     }
 }

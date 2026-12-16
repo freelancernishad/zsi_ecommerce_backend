@@ -1032,7 +1032,7 @@ class AmazonCustomScraperService
      * Extract a clean brand name from a raw Amazon scraper payload, falling back to
      * details/overview/specifications/byline/manufacturer when top-level `brand` is blank.
      */
-    public static function extractBrandName(array $raw): string
+    public static function extractBrandName(array $raw, bool $includeManufacturer = true): string
     {
         $candidates = [];
 
@@ -1073,6 +1073,30 @@ class AmazonCustomScraperService
             }
         }
 
+        foreach ($candidates as $cand) {
+            $clean = self::cleanBrandString($cand);
+            if ($clean !== '') {
+                return $clean;
+            }
+        }
+
+        if ($includeManufacturer) {
+            return self::extractManufacturerName($raw);
+        }
+
+        return '';
+    }
+
+    /**
+     * Extract manufacturer name separately so callers can prefer known title-prefix
+     * product brands (e.g. "Neutrogena") over corporate parent companies (e.g. "Johnson & Johnson").
+     */
+    public static function extractManufacturerName(array $raw): string
+    {
+        $candidates = [];
+        if (is_scalar($raw['manufacturer'] ?? null)) {
+            $candidates[] = (string) $raw['manufacturer'];
+        }
         foreach (['details', 'overview', 'product_overview'] as $section) {
             if (!empty($raw[$section]) && is_array($raw[$section])) {
                 foreach (['manufacturer', 'Manufacturer'] as $k) {
@@ -1082,7 +1106,6 @@ class AmazonCustomScraperService
                 }
             }
         }
-
         foreach ($candidates as $cand) {
             $clean = self::cleanBrandString($cand);
             if ($clean !== '') {
@@ -1126,7 +1149,8 @@ class AmazonCustomScraperService
     {
         $asin = strtoupper(trim((string) ($raw['asin'] ?? '')));
         $title = trim((string) ($raw['title'] ?? ''));
-        $brandName = self::extractBrandName($raw);
+        $brandName = self::extractBrandName($raw, false);
+        $manufacturerName = self::extractManufacturerName($raw);
 
         $currentPrice = $this->extractCurrentPrice($raw);
         $hasBuybox = $this->detectHasBuybox($raw, $currentPrice);
@@ -1385,29 +1409,51 @@ class AmazonCustomScraperService
         $ratingAvg = (float) ($raw['rating']['average'] ?? 0.0);
         $ratingCount = (int) ($raw['rating']['count'] ?? 0);
 
-        // Weight, dimensions & barcode extraction (prioritize package/shipping weight over single-unit item weight)
+        // Weight, dimensions & barcode extraction (prioritize package/shipping weight over single-unit item weight,
+        // skipping bogus tiny placeholder weights like "0.01 ounces" and checking dimension strings as fallback)
         $weight = null;
         $weightUnit = 'kg';
-        $rawWeight = (string) (
-            $raw['details']['package_weight']
-            ?? $raw['details']['item_package_weight']
-            ?? $raw['details']['shipping_weight']
-            ?? (is_scalar($raw['weight'] ?? null) ? $raw['weight'] : null)
-            ?? $raw['details']['item_weight']
-            ?? $raw['overview']['item_weight']
-            ?? ''
-        );
-        if ($rawWeight !== '' && preg_match('/([\d.]+)\s*(pounds?|lbs?|ounces?|oz|kilograms?|kg|grams?|g)/i', $rawWeight, $wm)) {
-            $weight = (float) $wm[1];
-            $u = strtolower($wm[2]);
-            if (str_starts_with($u, 'lb') || str_starts_with($u, 'pound')) {
-                $weightUnit = 'lb';
-            } elseif (str_starts_with($u, 'oz') || str_starts_with($u, 'ounce')) {
-                $weightUnit = 'oz';
-            } elseif ($u === 'g' || str_starts_with($u, 'gram')) {
-                $weightUnit = 'g';
-            } else {
-                $weightUnit = 'kg';
+        $weightCandidates = [
+            $raw['details']['package_weight'] ?? null,
+            $raw['details']['item_package_weight'] ?? null,
+            $raw['details']['shipping_weight'] ?? null,
+            is_scalar($raw['weight'] ?? null) ? $raw['weight'] : null,
+            $raw['details']['item_weight'] ?? null,
+            $raw['overview']['item_weight'] ?? null,
+            $raw['details']['package_dimensions'] ?? null,
+            $raw['details']['product_dimensions'] ?? null,
+        ];
+        foreach ($weightCandidates as $wCand) {
+            $wStr = trim((string) $wCand);
+            if ($wStr === '') {
+                continue;
+            }
+            if (preg_match('/(?<!fl\s)(?<!fl\.\s)(?<!fluid\s)(?<![a-zA-Z0-9])([\d.]+)\s*(pounds?|lbs?|ounces?|oz|kilograms?|kg|grams?|g)\b/i', $wStr, $wm)) {
+                $val = (float) $wm[1];
+                if ($val <= 0) {
+                    continue;
+                }
+                $u = strtolower($wm[2]);
+                if (str_starts_with($u, 'lb') || str_starts_with($u, 'pound')) {
+                    $unit = 'lb';
+                    $ozEquiv = $val * 16.0;
+                } elseif (str_starts_with($u, 'oz') || str_starts_with($u, 'ounce')) {
+                    $unit = 'oz';
+                    $ozEquiv = $val;
+                } elseif ($u === 'g' || str_starts_with($u, 'gram')) {
+                    $unit = 'g';
+                    $ozEquiv = $val / 28.3495;
+                } else {
+                    $unit = 'kg';
+                    $ozEquiv = $val * 35.274;
+                }
+                // Skip bogus Amazon placeholder weights (< 0.1 oz, e.g. "0.01 oz" on #4611 / #412)
+                if ($ozEquiv < 0.1) {
+                    continue;
+                }
+                $weight = $val;
+                $weightUnit = $unit;
+                break;
             }
         }
 
@@ -1442,6 +1488,7 @@ class AmazonCustomScraperService
             'title' => $title,
             'url' => (string) ($raw['link'] ?? ($asin !== '' ? "https://www.amazon.com/dp/{$asin}" : '')),
             'brand' => $brandName,
+            'manufacturer' => $manufacturerName,
             'price' => $currentPrice ?? 0.0,
             'current_price' => $currentPrice,
             'has_buybox' => $hasBuybox,

@@ -383,6 +383,22 @@ class AmazonImportService
 
             $shortDescAuto = $plainForShort !== '' ? $truncateAtBoundary($plainForShort, 160) : null;
 
+            // Sanitize parent product weight so bogus tiny placeholders (e.g. "0.01 oz" on #4611)
+            // are explicitly cleared instead of persisted or carried over from stale DB values.
+            $sanitizedParentWeight = $amazonData['weight'] ?? null;
+            $sanitizedParentWeightUnit = $amazonData['weight_unit'] ?? 'kg';
+            if ($sanitizedParentWeight !== null && is_numeric($sanitizedParentWeight)) {
+                $parentWeightStr = trim((string) $sanitizedParentWeight) . ' ' . $sanitizedParentWeightUnit;
+                $checkedParentWeight = $sanitizer->sanitizeVariantWeight(
+                    $parentWeightStr,
+                    null,
+                    (string) ($amazonData['title'] ?? '')
+                );
+                if ($checkedParentWeight === null) {
+                    $sanitizedParentWeight = null;
+                }
+            }
+
             $productPayload = [
                 'name' => $amazonData['title'],
                 'slug' => $slug,
@@ -403,8 +419,8 @@ class AmazonImportService
                 'review_count' => $reviewCount,
                 'imported_rating' => $rating,
                 'imported_review_count' => $reviewCount,
-                'weight' => $amazonData['weight'] ?? null,
-                'weight_unit' => $amazonData['weight_unit'] ?? 'kg',
+                'weight' => $sanitizedParentWeight,
+                'weight_unit' => $sanitizedParentWeightUnit,
                 'width' => $amazonData['width'] ?? null,
                 'width_unit' => $amazonData['width_unit'] ?? 'in',
                 'height' => $amazonData['height'] ?? null,
@@ -442,7 +458,7 @@ class AmazonImportService
                         'review_count' => $reviewCount,
                         'imported_rating' => $rating,
                         'imported_review_count' => $reviewCount,
-                        'weight' => $productPayload['weight'] ?? $existingProduct->weight,
+                        'weight' => $productPayload['weight'],
                         'weight_unit' => $productPayload['weight_unit'],
                         'width' => $productPayload['width'] ?? $existingProduct->width,
                         'width_unit' => $productPayload['width_unit'],
@@ -1029,10 +1045,10 @@ class AmazonImportService
      */
     public function resolveBrandId(array $amazonData, ?Product $existingProduct = null): ?int
     {
+        // 1. Explicit Amazon brand (brand / details.brand / specifications['Brand'] / byline)
         $rawBrand = AmazonCustomScraperService::cleanBrandString((string) ($amazonData['brand'] ?? ''));
-
         if ($rawBrand === '') {
-            $rawBrand = AmazonCustomScraperService::extractBrandName($amazonData);
+            $rawBrand = AmazonCustomScraperService::extractBrandName($amazonData, false);
         }
 
         if ($rawBrand !== '') {
@@ -1047,17 +1063,33 @@ class AmazonImportService
             }
         }
 
-        if ($existingProduct && !empty($existingProduct->brand_id)) {
-            return (int) $existingProduct->brand_id;
-        }
-
-        // Safe fallback: match product title prefix against existing active brands in DB
+        // 2. Known active brand matching product title prefix (e.g. "Neutrogena ..." beats
+        //    corporate parent company manufacturer like "Johnson & Johnson")
         $title = trim((string) ($amazonData['title'] ?? ''));
         if ($title !== '') {
             $matchedId = $this->matchExistingBrandFromTitlePrefix($title);
             if ($matchedId !== null) {
                 return $matchedId;
             }
+        }
+
+        // 3. Manufacturer fallback when neither explicit brand nor title-prefix brand matched
+        $rawMfg = AmazonCustomScraperService::extractManufacturerName($amazonData);
+        if ($rawMfg !== '') {
+            $mfgName = Str::limit($rawMfg, 180, '');
+            $mfgSlug = Str::slug($mfgName);
+            if ($mfgSlug !== '') {
+                $brand = Brand::firstOrCreate(
+                    ['slug' => $mfgSlug],
+                    ['name' => $mfgName, 'status' => 'active']
+                );
+                return $brand->id;
+            }
+        }
+
+        // 4. Preserve existing product brand_id if present
+        if ($existingProduct && !empty($existingProduct->brand_id)) {
+            return (int) $existingProduct->brand_id;
         }
 
         return null;
