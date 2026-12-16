@@ -626,11 +626,30 @@ class ProductController extends Controller
             }
         }
 
-        if ($search) {
-            $query->where(function ($q) use ($search) {
-                $q->where('name', 'like', "%{$search}%")
-                    ->orWhere('sku', 'like', "%{$search}%")
-                    ->orWhere('barcode', 'like', "%{$search}%");
+        if ($search !== null && trim((string) $search) !== '') {
+            $searchTerm = trim((string) $search);
+            $numericId = preg_match('/^#?(\d+)$/', $searchTerm, $idMatch) ? (int) $idMatch[1] : null;
+
+            $query->where(function ($q) use ($searchTerm, $numericId) {
+                $q->where('products.name', 'like', "%{$searchTerm}%")
+                    ->orWhere('products.sku', 'like', "%{$searchTerm}%")
+                    ->orWhere('products.barcode', 'like', "%{$searchTerm}%")
+                    ->orWhere('products.amazon_asin', 'like', "%{$searchTerm}%")
+                    ->orWhereHas('variants', function ($vq) use ($searchTerm) {
+                        $vq->where('sku', 'like', "%{$searchTerm}%")
+                            ->orWhere('amazon_asin', 'like', "%{$searchTerm}%")
+                            ->orWhere('amazon_variant_sku', 'like', "%{$searchTerm}%")
+                            ->orWhere('cj_variant_sku', 'like', "%{$searchTerm}%")
+                            ->orWhere('aliexpress_variant_sku', 'like', "%{$searchTerm}%")
+                            ->orWhere('walmart_variant_sku', 'like', "%{$searchTerm}%")
+                            ->orWhere('alibaba_variant_sku', 'like', "%{$searchTerm}%")
+                            ->orWhere('title', 'like', "%{$searchTerm}%")
+                            ->orWhere('combination_label', 'like', "%{$searchTerm}%");
+                    });
+
+                if ($numericId !== null && $numericId > 0) {
+                    $q->orWhere('products.id', $numericId);
+                }
             });
         }
 
