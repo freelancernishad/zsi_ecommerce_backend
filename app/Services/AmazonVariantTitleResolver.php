@@ -569,8 +569,9 @@ class AmazonVariantTitleResolver
         if (preg_match('/\b([2-9]|\d{2,})\s*-?\s*(?:pk|packs?)\b/i', $text)) {
             $text = (string) preg_replace('/\s*\(\s*Pack\s+of\s+1\s*\)/i', '', $text);
         }
-        // Deduplicate immediately repeated size/style words like "Small, Small 20 Count" or "Standard Standard"
-        $text = (string) preg_replace('/\b(Small|Medium|Large|X-Large|XL|Mini|Puppy|Standard)\s*,?\s*\1\b/i', '$1', $text);
+        // Deduplicate immediately repeated size/style words like "Small, Small 20 Count", "Large - Large 7 Count", "XL, X-Large" (#403)
+        $text = (string) preg_replace('/\b(Small|Medium|Large|X-Large|XL|Mini|Puppy|Standard)\s*[,–—-]\s*\1\b/i', '$1', $text);
+        $text = (string) preg_replace('/\bXL\s*[,–—-]\s*X-Large\b/i', 'X-Large', $text);
         $text = (string) preg_replace('/\s*[-–—]\s*,/', ',', $text);
         $text = (string) preg_replace('/\s*,\s*,\s*/', ', ', $text);
         // Ensure space after comma before letters or digits when preceded by a letter (fixes "Food,15" without touching "1,000")
@@ -652,6 +653,18 @@ class AmazonVariantTitleResolver
             }
         }
 
+        // Strip Amazon seller sort-code prefix on colors (e.g. "D-Black" -> "Black", "B-dark Blue" -> "Dark Blue" #410)
+        if (preg_match('/^[A-Z]-([a-zA-Z][\w\s]{1,25})$/', $cleanOpt, $cm)) {
+            if ($this->titleContainsToken($title, trim($cm[1]))) {
+                return true;
+            }
+        }
+
+        // "Variety Pack" is satisfied when title already contains "Variety" (#381)
+        if (strcasecmp($cleanOpt, 'Variety Pack') === 0 && $this->titleContainsToken($title, 'Variety')) {
+            return true;
+        }
+
         // Size abbreviation equivalence (e.g. "XL, 5 Count" satisfies "X-Large 5 Count")
         if (preg_match('/^(X-?Large|Extra\s+Large)\s+(.+)$/i', $cleanOpt, $xlm)) {
             if (($this->titleContainsToken($title, 'XL') || $this->titleContainsToken($title, 'X-Large'))
@@ -713,6 +726,28 @@ class AmazonVariantTitleResolver
                         }
                     }
                 }
+                // Check fl_oz <-> oz equivalence (e.g. "16 oz" / "128 oz" satisfies "16 Fl Oz" / "128 Fl Oz" #394)
+                if ($unitKey === 'fl_oz') {
+                    $ozRe = '/(?<![a-zA-Z0-9])(\d+(?:\.\d+)?)[\s-]*(?:ounces?|oz\.?)(?![a-zA-Z0-9])/i';
+                    if (preg_match_all($ozRe, $title, $ozM, PREG_SET_ORDER)) {
+                        foreach ($ozM as $om) {
+                            if (abs((float) $om[1] - $optNum) <= 0.0001) {
+                                return true;
+                            }
+                        }
+                    }
+                }
+                // Check count <-> pack equivalence (e.g. "60-Pack" / "30-Pack" satisfies "60 Count" / "30 Count" #391)
+                if ($unitKey === 'count') {
+                    $pkRe = '/(?<![a-zA-Z0-9])(\d+(?:\.\d+)?)[\s-]*(?:packs?|pk)(?![a-zA-Z0-9])/i';
+                    if (preg_match_all($pkRe, $title, $pkM, PREG_SET_ORDER)) {
+                        foreach ($pkM as $pm2) {
+                            if (abs((float) $pm2[1] - $optNum) <= 0.0001) {
+                                return true;
+                            }
+                        }
+                    }
+                }
                 // Check oz <-> lb equivalence (e.g. "25 oz" == "1.56 Pound", "18 oz" == "1.13 Pound", "30 lb" == "480 Ounce")
                 if ($unitKey === 'lb') {
                     $ozPattern = '/(?<!fl\s)(?<!fl\.\s)(?<!fluid\s)(?<![a-zA-Z0-9])(\d+(?:\.\d+)?)[\s-]*(?:ounces?|oz\.?)(?![a-zA-Z0-9])/i';
@@ -760,7 +795,7 @@ class AmazonVariantTitleResolver
             return true;
         }
         $n = (string) $count;
-        $containers = 'Packs?|Pk|Boxes?|Bags?|Cans?|Bottles?|Jars?|Pouches?|Tubes?|Tubs?|Cases?|Cartons?';
+        $containers = 'Packs?|Pk|Count|Ct\.?|Boxes?|Bags?|Cans?|Bottles?|Jars?|Pouches?|Tubes?|Tubs?|Cases?|Cartons?';
         $pattern = '/(?<![a-zA-Z0-9])(?:'
             . 'Pack\s+of\s+' . $n
             . '|' . $n . '[\s-]*(?:' . $containers . ')'

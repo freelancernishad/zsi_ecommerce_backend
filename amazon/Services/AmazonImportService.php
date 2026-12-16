@@ -739,9 +739,8 @@ class AmazonImportService
                             (string) ($vSize ?: $vLabel),
                             (string) ($vProductTitle ?: $amazonData['title'] ?? '')
                         );
-                        if ($sanitizedWeight !== null) {
-                            $payload['weight'] = Str::limit($sanitizedWeight, 64, '');
-                        }
+                        // Explicitly clear bogus weights (e.g. 0.01 oz clippers #412, 1.12 oz 30-pack pads #391) on resync
+                        $payload['weight'] = $sanitizedWeight !== null ? Str::limit($sanitizedWeight, 64, '') : null;
                     }
                     if ($hasVariantDimsCol && !empty($v['dimensions']) && is_string($v['dimensions'])) {
                         $sanitizedDims = $sanitizer->sanitizeVariantDimensions(

@@ -203,12 +203,23 @@ class AmazonContentSanitizer
             return $html;
         }
 
-        return (string) preg_replace_callback(
+        $html = (string) preg_replace_callback(
             '/\b(Contains:?)\s+(?:one\s*\(\s*1\s*\)|1\s*\(\s*1\s*\)|one|1)\s*(\(?[^<;,]{1,28}?(?:oz\.?|ounces?|lbs?\.?|pounds?|ct\.?|count)(?![a-zA-Z])[^<;,]{0,12}\)?)\s+(bag|pouch|canister|box|can|tub|jar|pack|bottle|container)\b/i',
             static function (array $m) use ($packCount): string {
                 $container = $m[3];
                 $plural = preg_match('/(?:s|x|ch|sh)$/i', $container) ? $container . 'es' : $container . 's';
                 return $m[1] . ' ' . $packCount . ' ' . trim($m[2]) . ' ' . $plural;
+            },
+            $html
+        );
+
+        // Also align standalone "One (1) 3.5 LB Bag" without leading "Contains" (#362)
+        return (string) preg_replace_callback(
+            '/(?<![a-zA-Z0-9])One\s*\(\s*1\s*\)\s+(\d+(?:\.\d+)?\s*(?:oz\.?|ounces?|lbs?\.?|pounds?))\s+(bag|pouch|canister|box|can|tub|jar|pack|bottle|container)\b/i',
+            static function (array $m) use ($packCount): string {
+                $container = $m[2];
+                $plural = preg_match('/(?:s|x|ch|sh)$/i', $container) ? $container . 'es' : $container . 's';
+                return $packCount . ' (' . trim($m[1]) . ') ' . $plural;
             },
             $html
         );
@@ -291,10 +302,10 @@ class AmazonContentSanitizer
             return null;
         }
 
-        // Case 4: Bulk pads/poop bags (>= 50 pads or >= 100 bags) reporting < 3 oz
+        // Case 4: Bulk pads/poop bags (>= 25 pads or >= 100 bags) reporting < 3 oz (#391, #427, #352)
         if ($rawOz !== null && $rawOz < 3.0 && preg_match('/\b(?:poop\s+bags?|pee\s+pads?|training\s+pads?)\b/i', $context)) {
-            if (preg_match('/\b([1-9]\d{2,}|[5-9]\d)\s*(?:Count|Ct|Bags?|Pads?|Pack)\b/i', $context)
-                || preg_match('/Pack\s+of\s+(?:[1-9]\d{2,}|[5-9]\d)\b/i', $context)) {
+            if (preg_match('/\b([1-9]\d{2,}|[2-9]\d)\s*-?\s*(?:Count|Ct|Bags?|Pads?|Pack)\b/i', $context)
+                || preg_match('/Pack\s+of\s+(?:[1-9]\d{2,}|[2-9]\d)\b/i', $context)) {
                 return null;
             }
         }
