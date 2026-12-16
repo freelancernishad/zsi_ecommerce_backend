@@ -543,6 +543,7 @@ class AmazonVariantTitleAndValidationTest extends TestCase
         $sanitizer = new \App\Services\AmazonContentSanitizer();
         $this->assertSame('5.63 pounds', $sanitizer->sanitizeVariantWeight('3 ounces', '3 Ounce (Pack of 30)'));
         $this->assertSame('5 pounds', $sanitizer->sanitizeVariantWeight('1.12 ounces', '5 Pound (Pack of 1)'));
+        $this->assertSame('35 pounds', $sanitizer->sanitizeVariantWeight('18.5 pounds', '35 Pound (Pack of 1)'));
         $this->assertNull($sanitizer->sanitizeVariantWeight('0.01 ounces', 'Small', 'gonicc Dog Nail Clippers'));
         $this->assertNull($sanitizer->sanitizeVariantWeight('2.08 ounces', '60 Count', 'Amazon Basics Pee Pads 60-Pack'));
         $this->assertNull($sanitizer->sanitizeVariantDimensions('1 x 1 x 1 inches; 4.5 pounds', '4.5 pounds', 'Fancy Feast'));

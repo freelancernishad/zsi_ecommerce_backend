@@ -273,8 +273,8 @@ class AmazonContentSanitizer
             if ($packCount > 1 && $statedUnitOz !== null && abs($rawOz - $statedUnitOz) <= max(0.25, $statedUnitOz * 0.15)) {
                 return $this->formatOuncesHuman($expectedTotalOz);
             }
-            // Case 2: Scraped weight is less than 50% of stated net weight (e.g. 1.12 oz for 5 lb bag, 18.5 lb for 35 lb bag)
-            if ($rawOz < $expectedTotalOz * 0.5) {
+            // Case 2: Scraped weight is less than 65% of stated net weight (e.g. 1.12 oz for 5 lb bag, 18.5 lb for 35 lb bag #1626)
+            if ($rawOz < $expectedTotalOz * 0.65) {
                 return $this->formatOuncesHuman($expectedTotalOz);
             }
         }
