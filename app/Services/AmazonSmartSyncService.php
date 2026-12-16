@@ -2556,9 +2556,8 @@ class AmazonSmartSyncService
 
         if (count($gallery) >= 2) {
             $variant->images = $gallery;
-            if (empty($variant->image)) {
-                $variant->image = $gallery[0];
-            }
+            // Always prefer the child ASIN's freshly fetched hero image over any stale/parent-inherited thumbnail
+            $variant->image = $gallery[0];
             $variant->save();
             return true;
         }

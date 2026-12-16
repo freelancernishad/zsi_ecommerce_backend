@@ -47,10 +47,31 @@ class AmazonContentSanitizer
             '/\}\s*\)+;\s*\}\s*\)+;?/',
             '/(?:<(?:p|div|span|a|li)\b[^>]*>\s*)?(?:[›»>]\s*)?See\s+more\s+product\s+details(?:\s*<\/(?:p|div|span|a|li)>)?/iu',
             '/(?:<(?:p|div|span|a|li)\b[^>]*>\s*)?Report\s+an\s+issue\s+with\s+this\s+product(?:\s*<\/(?:p|div|span|a|li)>)?/iu',
+            // Strip Amazon / marketplace / app promo boilerplate
+            '/<(?:li|p|div)\b[^>]*>[^<]*\b(?:myPurina|Order\s+from\s+Amazon\.com|Amazon\'?s\s+guarantee)\b[\s\S]*?<\/(?:li|p|div)>/i',
+            '/<(?:li|p|div)\b[^>]*>\s*(?:An\s+Amazon\s+Brand\.?|From\s+(?:the\s+)?Manufacturer\.?)\s*<\/(?:li|p|div)>/i',
+            '/\bAn\s+Amazon\s+Brand\.?\s*/i',
+            '/\bFrom\s+(?:the\s+)?Manufacturer\.?\s*/i',
+            '/\bVisit\s+the\s+[^<.\n]{2,60}\s+Store\.?\s*/i',
+            '/\bOrder\s+from\s+Amazon\.com[^<.\n]*\.?\s*/i',
+            '/<(?:li|p)\b[^>]*>\s*(?:Frequently\s+Asked\s+Questions|Q:\s+[\s\S]{5,400}\bA:\s+)[\s\S]*?<\/(?:li|p)>/i',
+            '/<(?:li|p)\b[^>]*>\s*(?:UPC[:\s]+\d{10,14}|Package:\s*\d+\s*\*\s*\d+)[\s\S]*?<\/(?:li|p)>/i',
         ];
 
-        $cleaned = preg_replace($patterns, '', $html);
-        return trim((string) $cleaned);
+        $cleaned = (string) preg_replace($patterns, '', $html);
+
+        // Normalize Mathematical Bold/Italic Unicode letters (U+1D400-U+1D7FF) to plain ASCII
+        if (preg_match('/[\x{1D400}-\x{1D7FF}]/u', $cleaned) && class_exists(\Normalizer::class)) {
+            $normalized = \Normalizer::normalize($cleaned, \Normalizer::FORM_KC);
+            if (is_string($normalized) && $normalized !== '') {
+                $cleaned = $normalized;
+            }
+        }
+
+        // Fix common Amazon OCR/source split-number typos (e.g. "60 0D oxford" -> "600D oxford")
+        $cleaned = (string) preg_replace('/\b60\s+0D\b/i', '600D', $cleaned);
+
+        return trim($cleaned);
     }
 
     /**
@@ -74,6 +95,18 @@ class AmazonContentSanitizer
         }
         if (stripos($html, 'Report an issue with this product') !== false) {
             $flags[] = 'report_issue_boilerplate';
+        }
+        if (preg_match('/\bmyPurina\b/i', $html)) {
+            $flags[] = 'mypurina_promo';
+        }
+        if (preg_match('/\b(?:An\s+Amazon\s+Brand|From\s+(?:the\s+)?Manufacturer)\b/i', $html)) {
+            $flags[] = 'amazon_brand_boilerplate';
+        }
+        if (preg_match('/\b(?:Visit\s+the\s+.{2,50}\s+Store|Order\s+from\s+Amazon\.com|Amazon\'?s\s+guarantee)\b/i', $html)) {
+            $flags[] = 'amazon_store_cta';
+        }
+        if (preg_match('/[\x{1D400}-\x{1D7FF}]/u', $html)) {
+            $flags[] = 'unicode_math_bold';
         }
 
         return $flags;
@@ -148,7 +181,37 @@ class AmazonContentSanitizer
         if ($this->isMismatchedProductDescription($productTitle, $cleaned)) {
             return '<p>' . e(trim($productTitle)) . '</p>';
         }
-        return $cleaned;
+        return $this->alignPackCountInDescription($cleaned, $productTitle);
+    }
+
+    /**
+     * When a variant title indicates a multi-pack (e.g. "Pack of 3", "6-Pack"), fix contradictory
+     * single-unit copy inherited from Amazon's parent listing ("Contains One (1) 36-oz bag" -> "Contains 3 (36-oz) bags").
+     */
+    public function alignPackCountInDescription(string $html, string $contextTitle): string
+    {
+        if ($html === '' || $contextTitle === '') {
+            return $html;
+        }
+        $packCount = 1;
+        if (preg_match('/\bPack\s+of\s+(\d+)\b/i', $contextTitle, $pm)) {
+            $packCount = (int) $pm[1];
+        } elseif (preg_match('/\b(\d+)\s*-?\s*(?:Pack|Pk)\b/i', $contextTitle, $pm)) {
+            $packCount = (int) $pm[1];
+        }
+        if ($packCount <= 1 || $packCount > 100) {
+            return $html;
+        }
+
+        return (string) preg_replace_callback(
+            '/\b(Contains)\s+(?:one\s*\(\s*1\s*\)|1\s*\(\s*1\s*\)|one|1)\s*(\(?[^<.;,]{1,28}?\b(?:oz\.?|ounce|ounces|lb\.?|lbs\.?|pound|pounds|ct\.?|count)\b[^<.;,]{0,12}\)?)\s+(bag|pouch|canister|box|can|tub|jar|pack|bottle|container)\b/i',
+            static function (array $m) use ($packCount): string {
+                $container = $m[3];
+                $plural = preg_match('/(?:s|x|ch|sh)$/i', $container) ? $container . 'es' : $container . 's';
+                return $m[1] . ' ' . $packCount . ' ' . trim($m[2]) . ' ' . $plural;
+            },
+            $html
+        );
     }
 
     /**
@@ -178,6 +241,141 @@ class AmazonContentSanitizer
             return null;
         }
         return $v;
+    }
+
+    /**
+     * Validate and normalize a scraped variant weight against its stated size/pack label.
+     * Fixes Amazon single-unit weights on multi-packs (e.g. "3 ounces" for "3 Ounce (Pack of 30)"),
+     * gross seller typos (e.g. "1.12 ounces" for "5 Pound"), and bogus tiny weights ("0.01 ounces").
+     */
+    public function sanitizeVariantWeight(?string $rawWeight, string $label, string $title = ''): ?string
+    {
+        $raw = trim((string) ($rawWeight ?? ''));
+        $rawOz = $this->parseWeightToOunces($raw);
+
+        $context = trim($label . ' ' . $title);
+        $packCount = 1;
+        if (preg_match('/\bPack\s+of\s+(\d+)\b/i', $label, $pm)) {
+            $packCount = max(1, (int) $pm[1]);
+        } elseif (preg_match('/\b(\d+)\s*-?\s*(?:Pack|Pk)\b/i', $label, $pm)) {
+            $packCount = max(1, (int) $pm[1]);
+        }
+
+        // Extract stated unit weight from label first (most authoritative for the selected variant)
+        $statedUnitOz = $this->parseWeightToOunces($label);
+        $expectedTotalOz = $statedUnitOz !== null ? ($statedUnitOz * $packCount) : null;
+
+        if ($expectedTotalOz !== null && $expectedTotalOz > 0) {
+            if ($rawOz === null) {
+                return $this->formatOuncesHuman($expectedTotalOz);
+            }
+            // Case 1: Multi-pack where scraped weight equals single-unit weight (±15%)
+            if ($packCount > 1 && $statedUnitOz !== null && abs($rawOz - $statedUnitOz) <= max(0.25, $statedUnitOz * 0.15)) {
+                return $this->formatOuncesHuman($expectedTotalOz);
+            }
+            // Case 2: Scraped weight is less than 50% of stated net weight (e.g. 1.12 oz for 5 lb bag, 18.5 lb for 35 lb bag)
+            if ($rawOz < $expectedTotalOz * 0.5) {
+                return $this->formatOuncesHuman($expectedTotalOz);
+            }
+        }
+
+        // Case 3: Bogus tiny weight (< 0.1 oz) on physical pet products (e.g. "0.01 ounces" clippers)
+        if ($rawOz !== null && $rawOz > 0 && $rawOz < 0.1) {
+            return null;
+        }
+
+        // Case 4: Bulk pads/poop bags (>= 50 pads or >= 100 bags) reporting < 3 oz
+        if ($rawOz !== null && $rawOz < 3.0 && preg_match('/\b(?:poop\s+bags?|pee\s+pads?|training\s+pads?)\b/i', $context)) {
+            if (preg_match('/\b([1-9]\d{2,}|[5-9]\d)\s*(?:Count|Ct|Bags?|Pads?|Pack)\b/i', $context)
+                || preg_match('/Pack\s+of\s+(?:[1-9]\d{2,}|[5-9]\d)\b/i', $context)) {
+                return null;
+            }
+        }
+
+        return $raw !== '' ? $raw : null;
+    }
+
+    /**
+     * Validate scraped variant dimensions: reject 1x1x1 / 3x3x3 placeholders, incomplete 2D dimensions
+     * on 3D items, and strip conflicting trailing "; <bad weight>" suffixes.
+     */
+    public function sanitizeVariantDimensions(?string $rawDimensions, ?string $sanitizedWeight = null, string $title = ''): ?string
+    {
+        $raw = trim((string) ($rawDimensions ?? ''));
+        if ($raw === '') {
+            return null;
+        }
+
+        // Separate trailing "; <weight>" suffix if present
+        $dimPart = $raw;
+        $weightPart = null;
+        if (str_contains($raw, ';')) {
+            [$d, $w] = array_map('trim', explode(';', $raw, 2));
+            $dimPart = $d;
+            $weightPart = $w !== '' ? $w : null;
+        }
+
+        // Reject placeholder cubes like "1 x 1 x 1 inches", "1.00 x 1.00 in", "3 x 3 x 3 inches"
+        if (preg_match('/^(?:1(?:\.0+)?\s*[x×]\s*1(?:\.0+)?(?:\s*[x×]\s*1(?:\.0+)?)?|3(?:\.0+)?\s*[x×]\s*3(?:\.0+)?\s*[x×]\s*3(?:\.0+)?)\s*(?:inches|in\.?|cm)?$/iu', $dimPart)) {
+            return null;
+        }
+
+        // Reject incomplete 2D dimensions on non-flat 3D products (cans, food bags, boxes)
+        if (preg_match('/^\d+(?:\.\d+)?\s*[x×]\s*\d+(?:\.\d+)?\s*(?:inches|in\.?|cm)?$/iu', $dimPart)) {
+            $isFlatProduct = (bool) preg_match('/\b(?:blanket|pad|pads|poop\s+bag|bags|mat|cover|hammock|liner|sheet|wipe|wipes)\b/i', $title);
+            if (!$isFlatProduct) {
+                return null;
+            }
+        }
+
+        if ($weightPart !== null && $sanitizedWeight !== null) {
+            $dimWtOz = $this->parseWeightToOunces($weightPart);
+            $cleanWtOz = $this->parseWeightToOunces($sanitizedWeight);
+            if ($dimWtOz !== null && $cleanWtOz !== null && $cleanWtOz > 0 && abs($dimWtOz - $cleanWtOz) / $cleanWtOz > 0.35) {
+                return $dimPart;
+            }
+        } elseif ($weightPart !== null && $sanitizedWeight === null) {
+            $dimWtOz = $this->parseWeightToOunces($weightPart);
+            if ($dimWtOz !== null && $dimWtOz < 0.1) {
+                return $dimPart;
+            }
+        }
+
+        return $raw;
+    }
+
+    protected function parseWeightToOunces(?string $text): ?float
+    {
+        if ($text === null || trim($text) === '') {
+            return null;
+        }
+        if (!preg_match('/(?<!fl\s)(?<!fl\.\s)(?<!fluid\s)(?<![a-zA-Z0-9])(\d+(?:\.\d+)?)\s*(pounds?|lbs?\.?|ounces?|oz\.?|kilograms?|kgs?\.?|grams?|g)(?![a-zA-Z0-9])/i', $text, $m)) {
+            return null;
+        }
+        $val = (float) $m[1];
+        $u = strtolower(rtrim($m[2], '.'));
+        if (str_starts_with($u, 'lb') || str_starts_with($u, 'pound')) {
+            return $val * 16.0;
+        }
+        if (str_starts_with($u, 'oz') || str_starts_with($u, 'ounce')) {
+            return $val;
+        }
+        if (str_starts_with($u, 'kg') || str_starts_with($u, 'kilogram')) {
+            return $val * 35.274;
+        }
+        return $val / 28.3495;
+    }
+
+    protected function formatOuncesHuman(float $ounces): string
+    {
+        if ($ounces >= 16.0) {
+            $lbs = round($ounces / 16.0, 2);
+            $lbsStr = rtrim(rtrim(number_format($lbs, 2, '.', ''), '0'), '.');
+            return $lbsStr . ($lbs == 1.0 ? ' pound' : ' pounds');
+        }
+        $oz = round($ounces, 2);
+        $ozStr = rtrim(rtrim(number_format($oz, 2, '.', ''), '0'), '.');
+        return $ozStr . ($oz == 1.0 ? ' ounce' : ' ounces');
     }
 
     /**

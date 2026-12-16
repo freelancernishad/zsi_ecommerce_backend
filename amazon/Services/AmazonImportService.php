@@ -159,6 +159,64 @@ class AmazonImportService
     }
 
     /**
+     * Find an existing non-deleted Amazon product in the store that already owns $asinOrUrl
+     * either as its primary amazon_asin or as one of its variant amazon_asins.
+     */
+    public function findExistingProductByAsin(string $asinOrUrl, array $extraVariantAsins = []): ?Product
+    {
+        $asin = strtoupper(trim($this->scraperService->extractAsin($asinOrUrl)));
+        if ($asin === '' && preg_match('/^[A-Z0-9]{10}$/', strtoupper(trim($asinOrUrl)))) {
+            $asin = strtoupper(trim($asinOrUrl));
+        }
+
+        $candidateAsins = array_values(array_unique(array_filter(array_map(
+            static fn ($a) => strtoupper(trim((string) $a)),
+            array_merge($asin !== '' ? [$asin] : [], $extraVariantAsins)
+        ))));
+
+        if (empty($candidateAsins)) {
+            return null;
+        }
+
+        // 1. Direct primary product match
+        if ($asin !== '') {
+            $direct = Product::where('amazon_asin', $asin)->first();
+            if ($direct) {
+                return $direct;
+            }
+        }
+
+        // 2. Existing product that already owns this ASIN (or a sibling ASIN) as a variant
+        $owner = Product::where('is_amazon_product', true)
+            ->whereHas('variants', fn ($q) => $q->whereIn('amazon_asin', $candidateAsins))
+            ->orderBy('id')
+            ->first();
+
+        if ($owner) {
+            return $owner;
+        }
+
+        // 3. Fallback: any candidate ASIN is already a primary product ASIN
+        return Product::whereIn('amazon_asin', $candidateAsins)->orderBy('id')->first();
+    }
+
+    /**
+     * Build a structured duplicate-product info payload with admin & storefront links.
+     */
+    public function formatExistingProductNotice(Product $existing): array
+    {
+        return [
+            'id' => $existing->id,
+            'name' => $existing->name,
+            'slug' => $existing->slug,
+            'sku' => $existing->sku,
+            'amazon_asin' => $existing->amazon_asin,
+            'admin_url' => "/products/view/{$existing->id}",
+            'edit_url' => "/products/edit/{$existing->id}",
+        ];
+    }
+
+    /**
      * Persist an already-normalized Amazon product payload into the local database.
      */
     public function persistNormalizedProduct(
@@ -545,7 +603,33 @@ class AmazonImportService
                         ? Str::limit($resolvedTitle['title'], 500, '')
                         : null;
 
+                    $vImages = [];
+                    if (!empty($v['images']) && is_array($v['images'])) {
+                        foreach ($v['images'] as $gImg) {
+                            $gUrl = is_string($gImg) ? trim($gImg) : '';
+                            if ($gUrl !== '' && str_starts_with($gUrl, 'http')) {
+                                $vImages[] = $gUrl;
+                            }
+                        }
+                    }
+
                     $vImage = !empty($v['image']) ? trim((string) $v['image']) : null;
+                    $isLowResThumb = static fn (?string $u): bool => $u !== null && (bool) preg_match('/_S[XY]\d{2,3}_|_AC_US\d+_/i', $u);
+                    $canonImg = static fn (?string $u): string => $u
+                        ? (string) preg_replace('/\._[^\/.]+_\.(jpg|jpeg|png|webp)$/i', '.$1', strtolower(explode('?', $u)[0]))
+                        : '';
+
+                    // Prefer child-ASIN gallery[0] over stale/parent-inherited or low-res twister swatch thumbnails
+                    if (!empty($vImages) && empty($v['asin_mismatch'])) {
+                        $vImageIsStaleOrThumb = $vImage === null
+                            || $vImage === ''
+                            || $isLowResThumb($vImage)
+                            || ($fallbackProductImage !== null && $vAsin !== $asin && $canonImg($vImage) === $canonImg($fallbackProductImage));
+                        if ($vImageIsStaleOrThumb) {
+                            $vImage = $vImages[0];
+                        }
+                    }
+
                     $sourceImageWasBlank = ($vImage === null || $vImage === '');
                     if ($sourceImageWasBlank) {
                         $vImage = $fallbackProductImage;
@@ -581,17 +665,23 @@ class AmazonImportService
                         }
                     }
 
-                    $vImages = [];
-                    if (!empty($v['images']) && is_array($v['images'])) {
-                        foreach ($v['images'] as $gImg) {
-                            $gUrl = is_string($gImg) ? trim($gImg) : '';
-                            if ($gUrl !== '' && str_starts_with($gUrl, 'http')) {
-                                $vImages[] = $gUrl;
+                    if (
+                        !empty($vImage)
+                        && str_starts_with((string) $vImage, 'http')
+                        && !$isLowResThumb($vImage)
+                        && !in_array($vImage, $vImages, true)
+                    ) {
+                        $alreadyCanon = false;
+                        $vImageCanon = $canonImg($vImage);
+                        foreach ($vImages as $existingG) {
+                            if ($canonImg($existingG) === $vImageCanon) {
+                                $alreadyCanon = true;
+                                break;
                             }
                         }
-                    }
-                    if (!empty($vImage) && str_starts_with((string) $vImage, 'http') && !in_array($vImage, $vImages, true)) {
-                        array_unshift($vImages, (string) $vImage);
+                        if (!$alreadyCanon) {
+                            array_unshift($vImages, (string) $vImage);
+                        }
                     }
                     $vImages = array_slice(array_values(array_unique($vImages)), 0, 8);
 
@@ -641,11 +731,25 @@ class AmazonImportService
                     if ($hasVariantAvailTextCol && !empty($v['availability_text']) && is_string($v['availability_text'])) {
                         $payload['availability_text'] = Str::limit(trim((string) $v['availability_text']), 255, '');
                     }
-                    if ($hasVariantWeightCol && !empty($v['weight']) && is_string($v['weight'])) {
-                        $payload['weight'] = Str::limit(trim((string) $v['weight']), 64, '');
+                    $sanitizedWeight = null;
+                    if ($hasVariantWeightCol) {
+                        $rawWt = (!empty($v['weight']) && is_string($v['weight'])) ? trim((string) $v['weight']) : null;
+                        $sanitizedWeight = $sanitizer->sanitizeVariantWeight(
+                            $rawWt,
+                            (string) ($vSize ?: $vLabel),
+                            (string) ($vProductTitle ?: $amazonData['title'] ?? '')
+                        );
+                        if ($sanitizedWeight !== null) {
+                            $payload['weight'] = Str::limit($sanitizedWeight, 64, '');
+                        }
                     }
                     if ($hasVariantDimsCol && !empty($v['dimensions']) && is_string($v['dimensions'])) {
-                        $payload['dimensions'] = Str::limit(trim((string) $v['dimensions']), 128, '');
+                        $sanitizedDims = $sanitizer->sanitizeVariantDimensions(
+                            trim((string) $v['dimensions']),
+                            $sanitizedWeight,
+                            (string) ($vProductTitle ?: $amazonData['title'] ?? '')
+                        );
+                        $payload['dimensions'] = $sanitizedDims !== null ? Str::limit($sanitizedDims, 128, '') : null;
                     }
                     if ($hasVariantLastSyncedCol && empty($v['preserve_stock_on_error'])) {
                         $payload['last_synced_at'] = \App\Support\SyncClock::nowForDb();

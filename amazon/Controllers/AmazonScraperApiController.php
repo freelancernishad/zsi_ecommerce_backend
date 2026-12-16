@@ -247,10 +247,30 @@ class AmazonScraperApiController extends Controller
 
         $imported = [];
         $failed = [];
+        $importService = app(\Amazon\Services\AmazonImportService::class);
 
         if (!empty($prefetched)) {
             foreach ($prefetched as $item) {
                 $asin = (string) ($item['asin'] ?? $item['url'] ?? '');
+                $variantAsins = [];
+                if (!empty($item['variants']) && is_array($item['variants'])) {
+                    foreach ($item['variants'] as $vItem) {
+                        if (!empty($vItem['asin'])) {
+                            $variantAsins[] = (string) $vItem['asin'];
+                        }
+                    }
+                }
+                $existing = $importService->findExistingProductByAsin($asin, $variantAsins);
+                if ($existing) {
+                    $failed[] = [
+                        'asin' => $asin,
+                        'title' => (string) ($item['title'] ?? $asin),
+                        'already_exists' => true,
+                        'existing_product' => $importService->formatExistingProductNotice($existing),
+                        'error' => "Product already exists in store (#{$existing->id}: {$existing->name}).",
+                    ];
+                    continue;
+                }
                 try {
                     $product = $this->scraperApi->importProduct($asin, $options, $item);
                     $imported[] = [
@@ -273,6 +293,17 @@ class AmazonScraperApiController extends Controller
             }
         } else {
             foreach ($productInputs as $idx => $input) {
+                $existing = $importService->findExistingProductByAsin($input);
+                if ($existing) {
+                    $failed[] = [
+                        'asin' => $input,
+                        'title' => $input,
+                        'already_exists' => true,
+                        'existing_product' => $importService->formatExistingProductNotice($existing),
+                        'error' => "Product already exists in store (#{$existing->id}: {$existing->name}).",
+                    ];
+                    continue;
+                }
                 if ($idx > 0) {
                     sleep(2);
                 }

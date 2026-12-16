@@ -281,6 +281,18 @@ class AmazonVariantTitleResolver
                         $item = $val;
                     }
                 }
+                // If option is "Standard (53\" x 56\")" or "X-Large (59\" x 63\")" and title already has
+                // the leading size word ("Standard" / "XL" / "X-Large"), append only the parenthetical dimensions.
+                if (preg_match('/^(Standard|Small|Medium|Large|X-?Large|Extra\s+Large|XL)\s+(\([^)]+\))$/i', $item, $szm)) {
+                    $szHead = trim($szm[1]);
+                    $szMatched = $this->titleContainsToken($base, $szHead)
+                        || (preg_match('/^X-?Large|Extra\s+Large$/i', $szHead) && $this->titleContainsToken($base, 'XL'));
+                    if ($szMatched) {
+                        $item = trim($szm[2]);
+                    }
+                }
+                // Strip placeholder " - Standard" tail when checking/appending
+                $item = $this->normalizeWhitespace((string) preg_replace('/\s*-\s*Standard$/i', '', $item));
                 // Strip redundant "(Pack of N)" suffix when the title already states the pack/box count
                 // (e.g. "6 Boxes" + "16 Ounce (Pack of 6)" -> append "16 Ounce", not "16 Ounce (Pack of 6)")
                 if (preg_match('/\(?\s*Pack\s+of\s+(\d+)\s*\)?/i', $item, $pm)) {
@@ -292,11 +304,18 @@ class AmazonVariantTitleResolver
                         }
                     }
                 }
+                // If after stripping "(Pack of 1)" or "- Standard" the title already satisfies $item, skip appending
+                if ($item === '' || $this->titleSatisfiesOption($base, $item)) {
+                    return '';
+                }
                 return $item;
             }, $missingToAppend);
-            $suffix = implode(', ', $dedupedAppend);
-            $base = rtrim($base, " \t\n\r\0\x0B-,");
-            $base .= ' - ' . $suffix;
+            $dedupedAppend = array_values(array_filter($dedupedAppend, fn($x) => $x !== ''));
+            if (!empty($dedupedAppend)) {
+                $suffix = implode(', ', $dedupedAppend);
+                $base = rtrim($base, " \t\n\r\0\x0B-,");
+                $base .= ' - ' . $suffix;
+            }
         }
 
         return [
@@ -535,12 +554,21 @@ class AmazonVariantTitleResolver
 
     protected function cleanPunctuation(string $text): string
     {
+        // Repair legacy corrupted parenthetical pack strings stored in DB:
+        // e.g. "(3 Ounce (Pack of 48) of 12)" -> "3 Ounce (Pack of 48)" and "1 Count (Pack of 270) of 15)" -> "270 Count"
+        $text = (string) preg_replace('/\(\s*([^()]+?\(Pack\s+of\s+\d+\))\s+of\s+\d+\s*\)/i', '$1', $text);
+        $text = (string) preg_replace('/\b1\s+Count\s*\(\s*Pack\s+of\s+(\d+)\s*\)\s+of\s+\d+\s*\)/i', '$1 Count', $text);
+        $text = (string) preg_replace('/(\(\s*Pack\s+of\s+\d+\s*\))\s+of\s+\d+\s*\)/i', '$1', $text);
         // Deduplicate repeated parenthetical option tokens like "(Pack of 10) (Pack of 10)"
         $text = (string) preg_replace('/(\([^)]{2,30}\))(?:\s*,?\s*\1)+/i', '$1', $text);
-        // Deduplicate repeated trailing " - <seg> - <seg>" suffixes (e.g. "- 15 lb Bag - 15 lb Bag")
-        $text = (string) preg_replace('/(\s-\s[^-]{2,50})(?:\1)+/i', '$1', $text);
-        // Deduplicate immediately repeated size/style words like "Small, Small 20 Count"
-        $text = (string) preg_replace('/\b(Small|Medium|Large|X-Large|XL|Mini|Puppy)\s*,\s*\1\b/i', '$1', $text);
+        // Deduplicate repeated trailing " - <seg> - <seg>" or multi-part " - 90 Count - Standard - 90 Count - Standard"
+        $text = (string) preg_replace('/(\s-\s[^-]{2,50}(?:\s-\s[^-]{2,50})?)(?:\1)+/i', '$1', $text);
+        // Strip contradictory "(Pack of 1)" when a multi-pack token like "4pk" or "2-Pack" is also present
+        if (preg_match('/\b([2-9]|\d{2,})\s*-?\s*(?:pk|packs?)\b/i', $text)) {
+            $text = (string) preg_replace('/\s*\(\s*Pack\s+of\s+1\s*\)/i', '', $text);
+        }
+        // Deduplicate immediately repeated size/style words like "Small, Small 20 Count" or "Standard Standard"
+        $text = (string) preg_replace('/\b(Small|Medium|Large|X-Large|XL|Mini|Puppy|Standard)\s*,?\s*\1\b/i', '$1', $text);
         $text = (string) preg_replace('/\s*[-–—]\s*,/', ',', $text);
         $text = (string) preg_replace('/\s*,\s*,\s*/', ', ', $text);
         // Ensure space after comma before letters or digits when preceded by a letter (fixes "Food,15" without touching "1,000")
@@ -636,6 +664,8 @@ class AmazonVariantTitleResolver
     protected function titleContainsEquivalentMeasurement(string $title, string $opt): bool
     {
         $working = $this->normalizeWhitespace($opt);
+        // Strip placeholder " - Standard" tail (e.g. "90 Count (Pack of 1) - Standard" -> "90 Count (Pack of 1)")
+        $working = $this->normalizeWhitespace((string) preg_replace('/\s*-\s*Standard$/i', '', $working));
         // Strip trailing packaging nouns (e.g. "15 lb Bag" -> "15 lb") so "15 lb. Bag" satisfies "15 lb Bag (Pack of 1)"
         $working = $this->normalizeWhitespace((string) preg_replace('/\s+(?:Bags?|Boxes?|Cans?|Pouches?|Canisters?|Jars?|Bottles?|Tubs?|Tubes?|Packs?)$/i', '', $working));
 
@@ -681,6 +711,26 @@ class AmazonVariantTitleResolver
                         }
                     }
                 }
+                // Check oz <-> lb equivalence (e.g. "25 oz" == "1.56 Pound", "18 oz" == "1.13 Pound", "30 lb" == "480 Ounce")
+                if ($unitKey === 'lb') {
+                    $ozPattern = '/(?<!fl\s)(?<!fl\.\s)(?<!fluid\s)(?<![a-zA-Z0-9])(\d+(?:\.\d+)?)[\s-]*(?:ounces?|oz\.?)(?![a-zA-Z0-9])/i';
+                    if (preg_match_all($ozPattern, $title, $ozMatches, PREG_SET_ORDER)) {
+                        foreach ($ozMatches as $om) {
+                            if (abs(((float) $om[1] / 16.0) - $optNum) <= 0.05) {
+                                return true;
+                            }
+                        }
+                    }
+                } elseif ($unitKey === 'oz') {
+                    $lbPattern = '/(?<![a-zA-Z0-9])(\d+(?:\.\d+)?)[\s-]*(?:lbs?\.?|pounds?)(?![a-zA-Z0-9])/i';
+                    if (preg_match_all($lbPattern, $title, $lbMatches, PREG_SET_ORDER)) {
+                        foreach ($lbMatches as $lm) {
+                            if (abs(((float) $lm[1] * 16.0) - $optNum) <= 0.5) {
+                                return true;
+                            }
+                        }
+                    }
+                }
                 // Check multi-pack product weight equivalence: e.g. "(4) 4 lb. Bags" or "4 x 4 lb" equals "16 Pound (Pack of 1)"
                 if ($requiredPack === null) {
                     $multiPackPattern = '/\(\s*(\d+)\s*\)\s*(\d+(?:\.\d+)?)[\s-]*(?:' . $unitRegex . ')(?![a-zA-Z0-9])/i';
@@ -708,14 +758,25 @@ class AmazonVariantTitleResolver
             return true;
         }
         $n = (string) $count;
-        $containers = 'Packs?|Boxes?|Bags?|Cans?|Bottles?|Jars?|Pouches?|Tubes?|Tubs?|Cases?|Cartons?';
+        $containers = 'Packs?|Pk|Boxes?|Bags?|Cans?|Bottles?|Jars?|Pouches?|Tubes?|Tubs?|Cases?|Cartons?';
         $pattern = '/(?<![a-zA-Z0-9])(?:'
             . 'Pack\s+of\s+' . $n
             . '|' . $n . '[\s-]*(?:' . $containers . ')'
             . '|' . $n . '\s*\([^)]{1,24}\)\s*(?:' . $containers . ')'
-            . '|\(\s*' . $n . '\s*\)\s*(?:\d+(?:\.\d+)?\s*[a-zA-Z.]+\s*)?(?:' . $containers . ')'
+            . '|\(\s*' . $n . '\s*\)\s*(?:\d+(?:\.\d+)?\s*[a-zA-Z.]+\s*)?(?:' . $containers . ')?'
             . ')(?![a-zA-Z0-9])/i';
-        return (bool) preg_match($pattern, $title);
+        if ((bool) preg_match($pattern, $title)) {
+            return true;
+        }
+        // Check multiplicative pack notation like "2x12 Pack" or "(2x12)" == 24
+        if (preg_match_all('/(?<![a-zA-Z0-9])(\d{1,3})\s*[x×]\s*(\d{1,3})(?![a-zA-Z0-9])/i', $title, $xm, PREG_SET_ORDER)) {
+            foreach ($xm as $m) {
+                if ((int) $m[1] * (int) $m[2] === $count) {
+                    return true;
+                }
+            }
+        }
+        return false;
     }
 
     /**
@@ -858,10 +919,11 @@ class AmazonVariantTitleResolver
 
         // Also strip any lingering conflicting measurement tokens in the same unit family
         // (e.g. "40 oz" when "30 Ounces" is selected, "(100 ml)" when "6.96Ounce" is selected, "1344 Wipes" / "50 Ct")
+        // Include optional "of <N>" inside parenthetical breakdowns like "(18 Rolls of 15)" so "of 15)" is never orphaned.
         foreach (self::UNIT_FAMILIES as $unitRegex) {
             if (preg_match('/(?<![a-zA-Z0-9])(\d+(?:\.\d+)?)\s*(?:' . $unitRegex . ')(?![a-zA-Z0-9])/i', $selectedOpt, $selMatch)) {
                 $selNum = (float) $selMatch[1];
-                $pattern = '/(?:\(\s*)?(?<![a-zA-Z0-9])(\d+(?:\.\d+)?)\s*(?:' . $unitRegex . ')(?![a-zA-Z0-9])(?:\s*\))?/i';
+                $pattern = '/(?:\(\s*)?(?<![a-zA-Z0-9])(\d+(?:\.\d+)?)\s*(?:' . $unitRegex . ')(?![a-zA-Z0-9])(?:\s+of\s+\d+)?(?:\s*\))?/i';
                 $title = (string) preg_replace_callback($pattern, function ($m) use ($selNum, $selectedOpt) {
                     $num = (float) $m[1];
                     if (abs($num - $selNum) <= 0.0001) {
@@ -960,10 +1022,23 @@ class AmazonVariantTitleResolver
             if (preg_match($pattern, $title, $tm, PREG_OFFSET_CAPTURE)) {
                 $titleNum = (float) $tm[1][0];
                 if (abs($titleNum - $selNum) > 0.0001) {
+                    $matchStr = (string) $tm[0][0];
+                    $matchPos = (int) $tm[0][1];
+                    $afterMatch = substr($title, $matchPos + strlen($matchStr));
+
+                    // NEVER corrupt parenthetical breakdowns like "(4 Packs of 12)" or "(18 Rolls of 15)"
+                    // by replacing only "4 Packs" / "18 Rolls" with "3 Ounce (Pack of 48)"!
+                    if (preg_match('/^\s+of\s+\d+\s*\)/i', $afterMatch)) {
+                        $breakdownPattern = '/\(\s*' . preg_quote($matchStr, '/') . '\s+of\s+\d+\s*\)/i';
+                        if (preg_match($breakdownPattern, $title)) {
+                            return preg_replace($breakdownPattern, $selectedOpt, $title, 1);
+                        }
+                        continue;
+                    }
+
                     // If replacing at the very start of the title and selectedOpt has extra trailing words
                     // (e.g. "20FT without wireless charging" replacing "6FT" in "6FT Power Strip..."),
                     // replace the measurement cleanly in-place and append the extra qualifier at the end.
-                    $matchPos = (int) $tm[0][1];
                     $remainder = trim(str_ireplace((string) $selCoreToken, '', $selectedOpt));
                     if ($matchPos === 0 && $remainder !== '' && mb_strlen($remainder) > 6) {
                         $replaced = preg_replace($pattern, (string) $selCoreToken, $title, 1);

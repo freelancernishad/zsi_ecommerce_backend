@@ -139,6 +139,16 @@ class AmazonController extends Controller
         $defaultStock = (int) $request->input('default_stock', 20);
         $status = $request->input('status', 'published');
 
+        $existing = $this->importService->findExistingProductByAsin($asinOrUrl);
+        if ($existing) {
+            return response()->json([
+                'success' => false,
+                'already_exists' => true,
+                'message' => "Product already exists in store (#{$existing->id}: {$existing->name}).",
+                'existing_product' => $this->importService->formatExistingProductNotice($existing),
+            ], 409);
+        }
+
         try {
             $importedProduct = $this->importService->importAmazonProduct(
                 $asinOrUrl,
