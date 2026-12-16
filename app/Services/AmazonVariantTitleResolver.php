@@ -67,12 +67,14 @@ class AmazonVariantTitleResolver
     public function sanitizeAmazonTitle(string $title): string
     {
         $clean = $this->normalizeWhitespace($title);
-        if ($clean === '' || !str_contains($clean, '|')) {
+        if ($clean === '' || !preg_match('/\s+\|\s+/', $clean)) {
             return $clean;
         }
 
-        $parts = explode('|', $clean, 2);
-        $prefix = trim($parts[0]);
+        // Only treat spaced " | " as an Amazon marketing subtitle separator so
+        // tight tokens like "Xbox X|S" are never truncated.
+        $parts = preg_split('/\s+\|\s+/', $clean, 2);
+        $prefix = trim((string) ($parts[0] ?? ''));
         $wordCount = count(array_filter(preg_split('/\s+/', $prefix) ?: []));
 
         if (mb_strlen($prefix) >= 25 && $wordCount >= 4) {
@@ -415,7 +417,7 @@ class AmazonVariantTitleResolver
         $vals = [];
         $label = trim((string) ($variant->combination_label ?? ''));
         if ($label !== '' && !$this->isPlaceholder($label)) {
-            $parts = preg_split('/\s+\/\s+|\s*\|\s*/', $label);
+            $parts = preg_split('/\s+\/\s+|\s+\|\s+/', $label);
             foreach ($parts as $part) {
                 $part = trim($part);
                 if (str_contains($part, ':')) {

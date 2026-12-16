@@ -1029,15 +1029,104 @@ class AmazonCustomScraperService
     }
 
     /**
+     * Extract a clean brand name from a raw Amazon scraper payload, falling back to
+     * details/overview/specifications/byline/manufacturer when top-level `brand` is blank.
+     */
+    public static function extractBrandName(array $raw): string
+    {
+        $candidates = [];
+
+        if (is_array($raw['brand'] ?? null)) {
+            $candidates[] = (string) ($raw['brand']['name'] ?? '');
+        } elseif (is_scalar($raw['brand'] ?? null)) {
+            $candidates[] = (string) $raw['brand'];
+        }
+
+        foreach (['details', 'overview', 'product_overview'] as $section) {
+            if (!empty($raw[$section]) && is_array($raw[$section])) {
+                foreach (['brand', 'Brand', 'brand_name', 'Brand Name'] as $k) {
+                    if (is_scalar($raw[$section][$k] ?? null)) {
+                        $candidates[] = (string) $raw[$section][$k];
+                    }
+                }
+            }
+        }
+
+        if (!empty($raw['specifications']) && is_array($raw['specifications'])) {
+            foreach ($raw['specifications'] as $k => $v) {
+                if (is_string($k) && strcasecmp(trim($k), 'brand') === 0 && is_scalar($v)) {
+                    $candidates[] = (string) $v;
+                } elseif (is_array($v)) {
+                    $specName = trim((string) ($v['name'] ?? $v['key'] ?? ''));
+                    if (strcasecmp($specName, 'brand') === 0 && is_scalar($v['value'] ?? null)) {
+                        $candidates[] = (string) $v['value'];
+                    }
+                }
+            }
+        }
+
+        foreach (['byline', 'byline_info'] as $bk) {
+            if (is_array($raw[$bk] ?? null)) {
+                $candidates[] = (string) ($raw[$bk]['text'] ?? $raw[$bk]['name'] ?? '');
+            } elseif (is_scalar($raw[$bk] ?? null)) {
+                $candidates[] = (string) $raw[$bk];
+            }
+        }
+
+        foreach (['details', 'overview', 'product_overview'] as $section) {
+            if (!empty($raw[$section]) && is_array($raw[$section])) {
+                foreach (['manufacturer', 'Manufacturer'] as $k) {
+                    if (is_scalar($raw[$section][$k] ?? null)) {
+                        $candidates[] = (string) $raw[$section][$k];
+                    }
+                }
+            }
+        }
+
+        foreach ($candidates as $cand) {
+            $clean = self::cleanBrandString($cand);
+            if ($clean !== '') {
+                return $clean;
+            }
+        }
+
+        return '';
+    }
+
+    /**
+     * Strip Amazon storefront wrappers ("Visit the X Store", "Brand: X") and reject placeholders.
+     */
+    public static function cleanBrandString(?string $raw): string
+    {
+        $val = trim((string) $raw);
+        if ($val === '') {
+            return '';
+        }
+
+        $val = (string) preg_replace('/^\s*Visit\s+the\s+(.+?)\s+Store\s*$/i', '$1', $val);
+        $val = (string) preg_replace('/^\s*(?:Brand|By)\s*:\s*/i', '', $val);
+        $val = trim((string) preg_replace('/\s+/', ' ', $val));
+
+        if ($val === '' || mb_strlen($val) > 120) {
+            return '';
+        }
+
+        $lower = strtolower($val);
+        if (in_array($lower, ['generic', 'unknown', 'n/a', 'na', 'none', 'unbranded', 'other'], true)) {
+            return '';
+        }
+
+        return $val;
+    }
+
+    /**
      * Normalize a GET /products/full payload into both preview & AmazonImportService-compatible structure.
      */
     public function normalizeFullProduct(array $raw, int $defaultStock = 20): array
     {
         $asin = strtoupper(trim((string) ($raw['asin'] ?? '')));
         $title = trim((string) ($raw['title'] ?? ''));
-        $brandName = is_array($raw['brand'] ?? null)
-            ? trim((string) ($raw['brand']['name'] ?? ''))
-            : trim((string) ($raw['brand'] ?? ''));
+        $brandName = self::extractBrandName($raw);
 
         $currentPrice = $this->extractCurrentPrice($raw);
         $hasBuybox = $this->detectHasBuybox($raw, $currentPrice);

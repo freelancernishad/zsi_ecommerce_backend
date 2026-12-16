@@ -582,4 +582,31 @@ class AmazonVariantTitleAndValidationTest extends TestCase
             $sanitizer->alignPackCountInDescription('<li>CONTAINS 1 (8-oz.) bag of Milk-Bone</li>', '8 Ounce (Pack of 2)')
         );
     }
+
+    public function test_goldenmark_tight_pipe_and_brand_extraction(): void
+    {
+        // #4263: Tight "|" in "Xbox X|S" must NOT truncate title or split variant option values
+        $g920Title = 'Logitech G920 Racing Wheel and Pedals for Xbox X|S, Xbox One, PC/Mac';
+        $this->assertSame($g920Title, $this->resolver->sanitizeAmazonTitle($g920Title));
+
+        // Spaced " | " marketing tail is still stripped
+        $this->assertSame(
+            'IAMS Proactive Health Adult Dry Dog Food, 5 lb',
+            $this->resolver->sanitizeAmazonTitle('IAMS Proactive Health Adult Dry Dog Food, 5 lb | Real Beef #1 Ingredient, No Fillers')
+        );
+
+        $xboxVariant = new ProductVariant([
+            'combination_label' => 'Xbox X|S, Xbox One, PC/Mac / Wheel + Pedal',
+        ]);
+        $extracted = $this->resolver->extractVariantOptionValues($xboxVariant);
+        $this->assertSame(['Xbox X|S, Xbox One, PC/Mac', 'Wheel + Pedal'], $extracted);
+
+        // Brand extraction fallbacks & storefront wrapper cleanup
+        $this->assertSame('Sol de Janeiro', \Amazon\Services\AmazonCustomScraperService::extractBrandName(['brand' => 'Visit the Sol de Janeiro Store']));
+        $this->assertSame('La Roche-Posay', \Amazon\Services\AmazonCustomScraperService::extractBrandName(['brand' => '', 'details' => ['brand' => 'Brand: La Roche-Posay']]));
+        $this->assertSame('Neutrogena', \Amazon\Services\AmazonCustomScraperService::extractBrandName(['brand' => null, 'specifications' => [['name' => 'Brand', 'value' => 'Neutrogena']]]));
+        $this->assertSame('Melissa & Doug', \Amazon\Services\AmazonCustomScraperService::extractBrandName(['brand' => 'Generic', 'byline' => 'Visit the Melissa & Doug Store']));
+        $this->assertSame('Kitsch', \Amazon\Services\AmazonCustomScraperService::extractBrandName(['details' => ['manufacturer' => 'Kitsch']]));
+        $this->assertSame('', \Amazon\Services\AmazonCustomScraperService::extractBrandName(['brand' => 'Generic']));
+    }
 }

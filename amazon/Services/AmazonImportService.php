@@ -305,20 +305,8 @@ class AmazonImportService
                 ?: ($existingAmazonProduct?->category_id)
                 ?: (Category::query()->value('id') ?: 1);
 
-            // Resolve Brand entity if brand name is valid
-            $brandId = $existingAmazonProduct?->brand_id ?: null;
-            $rawBrand = trim((string) ($amazonData['brand'] ?? ''));
-            if ($rawBrand !== '' && !in_array(strtolower($rawBrand), ['generic', 'unknown', 'n/a', 'unbranded'], true)) {
-                $brandName = Str::limit($rawBrand, 180, '');
-                $brandSlug = Str::slug($brandName);
-                if ($brandSlug !== '') {
-                    $brand = Brand::firstOrCreate(
-                        ['slug' => $brandSlug],
-                        ['name' => $brandName, 'status' => 'active']
-                    );
-                    $brandId = $brand->id;
-                }
-            }
+            // Resolve Brand entity from payload (brand/specs/byline/manufacturer) or known-brand title prefix
+            $brandId = $this->resolveBrandId($amazonData, $existingAmazonProduct);
 
             // Build JSON variant options array
             $variantOptions = $this->buildVariantOptions($amazonData);
@@ -590,7 +578,7 @@ class AmazonImportService
 
                     $vOptionVals = !empty($v['attributes']) && is_array($v['attributes'])
                         ? array_values(array_filter(array_map('strval', $v['attributes'])))
-                        : ($isDefaultPlaceholder ? [] : array_map('trim', preg_split('/\s+\/\s+|\s*\|\s*/', (string) $vLabel)));
+                        : ($isDefaultPlaceholder ? [] : array_map('trim', preg_split('/\s+\/\s+|\s+\|\s+/', (string) $vLabel)));
 
                     $rawProductTitle = !empty($v['product_title']) ? trim((string) $v['product_title']) : null;
                     $resolvedTitle = $titleResolver->resolve(
@@ -1000,7 +988,7 @@ class AmazonImportService
             $label = trim((string) ($av->combination_label ?? ''));
             if ($label !== '') {
                 $activeTokens[strtolower($label)] = true;
-                foreach (preg_split('/\s+\/\s+|\s*\|\s*/', $label) ?: [] as $seg) {
+                foreach (preg_split('/\s+\/\s+|\s+\|\s+/', $label) ?: [] as $seg) {
                     $segClean = strtolower(trim((string) $seg));
                     if ($segClean !== '') {
                         $activeTokens[$segClean] = true;
@@ -1032,5 +1020,77 @@ class AmazonImportService
         if ($pruned !== $rawOptions) {
             $product->update(['variant_options' => !empty($pruned) ? $pruned : null]);
         }
+    }
+
+    /**
+     * Resolve Brand ID from Amazon payload fields (brand, details, specifications, byline, manufacturer),
+     * falling back to existing product brand_id or longest word-boundary match against existing active brands
+     * at the start of the product title.
+     */
+    public function resolveBrandId(array $amazonData, ?Product $existingProduct = null): ?int
+    {
+        $rawBrand = AmazonCustomScraperService::cleanBrandString((string) ($amazonData['brand'] ?? ''));
+
+        if ($rawBrand === '') {
+            $rawBrand = AmazonCustomScraperService::extractBrandName($amazonData);
+        }
+
+        if ($rawBrand !== '') {
+            $brandName = Str::limit($rawBrand, 180, '');
+            $brandSlug = Str::slug($brandName);
+            if ($brandSlug !== '') {
+                $brand = Brand::firstOrCreate(
+                    ['slug' => $brandSlug],
+                    ['name' => $brandName, 'status' => 'active']
+                );
+                return $brand->id;
+            }
+        }
+
+        if ($existingProduct && !empty($existingProduct->brand_id)) {
+            return (int) $existingProduct->brand_id;
+        }
+
+        // Safe fallback: match product title prefix against existing active brands in DB
+        $title = trim((string) ($amazonData['title'] ?? ''));
+        if ($title !== '') {
+            $matchedId = $this->matchExistingBrandFromTitlePrefix($title);
+            if ($matchedId !== null) {
+                return $matchedId;
+            }
+        }
+
+        return null;
+    }
+
+    protected function matchExistingBrandFromTitlePrefix(string $title): ?int
+    {
+        static $cachedBrands = null;
+        if ($cachedBrands === null) {
+            try {
+                $cachedBrands = Brand::query()
+                    ->where('status', 'active')
+                    ->get(['id', 'name'])
+                    ->filter(fn($b) => mb_strlen(trim((string) $b->name)) >= 3)
+                    ->sortByDesc(fn($b) => mb_strlen(trim((string) $b->name)))
+                    ->values()
+                    ->all();
+            } catch (\Throwable) {
+                $cachedBrands = [];
+            }
+        }
+
+        foreach ($cachedBrands as $brand) {
+            $name = trim((string) $brand->name);
+            if ($name === '') {
+                continue;
+            }
+            $pattern = '/^' . preg_quote($name, '/') . '(?=$|[\s,\-–—:|\(\)\/™®])/iu';
+            if (preg_match($pattern, $title)) {
+                return (int) $brand->id;
+            }
+        }
+
+        return null;
     }
 }
