@@ -425,11 +425,25 @@ class AmazonManualSmartSyncJobService
                 $state['status'] = 'paused';
                 $state['finished_at'] = null;
                 $state['message'] = "Paused ({$state['successful']}/{$state['total_checked']} synced). Click Resume to continue.";
+            } elseif ($stoppedReason === 'daily_cap_reached') {
+                $state['status'] = 'failed';
+                $state['control'] = null;
+                $state['finished_at'] = now()->toIso8601String();
+                $capMsg = !empty($summary['message'])
+                    ? (string) $summary['message']
+                    : 'Daily request cap reached. Sync skipped to protect budget.';
+                $state['error'] = $capMsg;
+                $state['message'] = $capMsg;
             } else {
                 $state['status'] = 'completed';
                 $state['control'] = null;
                 $state['finished_at'] = now()->toIso8601String();
-                $state['message'] = "Full Amazon Resync completed ({$state['successful']}/{$state['total_checked']} synced).";
+                $defaultMsg = ($state['mode'] ?? 'full') === 'price_stock'
+                    ? "Price & Stock Sync completed ({$state['successful']}/{$state['total_checked']} synced)."
+                    : "Full Amazon Resync completed ({$state['successful']}/{$state['total_checked']} synced).";
+                $state['message'] = ($state['total_checked'] === 0 && !empty($summary['message']))
+                    ? (string) $summary['message']
+                    : $defaultMsg;
             }
 
             if ((int) ($state['total_checked'] ?? 0) > 0) {

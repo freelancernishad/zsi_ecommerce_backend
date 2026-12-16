@@ -929,7 +929,10 @@ class AmazonSmartSyncService
             'items' => [],
         ];
 
-        if ($this->isDailyCapReached($config)) {
+        // Respect daily budget cap for scheduled/non-forced runs; explicit Admin "Force" runs bypass it
+        if (!$ignoreStaleness && $this->isDailyCapReached($config)) {
+            $summary['stopped_reason'] = 'daily_cap_reached';
+            $summary['skipped_cap'] = $batchLimit;
             $summary['finished_at'] = now()->toDateTimeString();
             $summary['message'] = "Daily request cap ({$config['daily_request_cap']}) reached. Sync skipped to protect budget.";
             return $summary;
@@ -987,7 +990,7 @@ class AmazonSmartSyncService
                 }
             }
 
-            if ($this->isDailyCapReached($config)) {
+            if (!$ignoreStaleness && $this->isDailyCapReached($config)) {
                 $summary['skipped_cap']++;
                 continue;
             }
@@ -1072,7 +1075,10 @@ class AmazonSmartSyncService
             'items' => [],
         ];
 
-        if ($this->isDailyCapReached($config)) {
+        // Respect daily budget cap for scheduled/non-forced runs; explicit Admin "Force" runs bypass it
+        if (!$ignoreStaleness && $this->isDailyCapReached($config)) {
+            $summary['stopped_reason'] = 'daily_cap_reached';
+            $summary['skipped_cap'] = $batchLimit;
             $summary['finished_at'] = now()->toDateTimeString();
             $summary['message'] = "Daily request cap ({$config['daily_request_cap']}) reached. Sync skipped to protect budget.";
             return $summary;
