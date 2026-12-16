@@ -665,6 +665,13 @@ class AmazonVariantTitleResolver
             return true;
         }
 
+        // Size + count comma-equivalence: "Large, 7 Count" satisfies "Large 7 Count" (#403)
+        if (preg_match('/^(Small|Medium|Large|X-?Large|XL|Mini|Puppy)\s+(\d+\s*(?:Count|Ct\.?|Pack|Packs?))$/i', $cleanOpt, $szc)) {
+            if ($this->titleContainsToken($title, trim($szc[1])) && $this->titleSatisfiesOption($title, trim($szc[2]))) {
+                return true;
+            }
+        }
+
         // Size abbreviation equivalence (e.g. "XL, 5 Count" satisfies "X-Large 5 Count")
         if (preg_match('/^(X-?Large|Extra\s+Large)\s+(.+)$/i', $cleanOpt, $xlm)) {
             if (($this->titleContainsToken($title, 'XL') || $this->titleContainsToken($title, 'X-Large'))
@@ -843,7 +850,17 @@ class AmazonVariantTitleResolver
         }
 
         // Only prune if every part of the trailing suffix looks like one of our selected options
-        $selectedLower = array_map('strtolower', $selectedOptions);
+        // (including forms with "(Pack of 1)" or "- Standard" stripped, e.g. #394 "- 16 Fl Oz")
+        $selectedLower = [];
+        foreach ($selectedOptions as $sel) {
+            $low = strtolower($sel);
+            $selectedLower[] = $low;
+            $stripped = $this->normalizeWhitespace((string) preg_replace('/\s*-\s*standard$/i', '', (string) preg_replace('/\(?\s*pack\s+of\s+1\s*\)?/i', '', $low)));
+            if ($stripped !== '') {
+                $selectedLower[] = $stripped;
+            }
+        }
+        $selectedLower = array_values(array_unique($selectedLower));
         foreach ($suffixParts as $part) {
             if (!in_array(strtolower($part), $selectedLower, true)) {
                 return $title;
