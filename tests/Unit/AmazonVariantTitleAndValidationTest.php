@@ -556,11 +556,19 @@ class AmazonVariantTitleAndValidationTest extends TestCase
         $this->assertStringNotContainsString('An Amazon Brand', $cleanDesc);
         $this->assertStringNotContainsString('From the Manufacturer', $cleanDesc);
 
-        // Multi-pack single-unit bullet alignment (#1662, #1660, #1657)
+        // Multi-pack single-unit bullet alignment (#1662, #1660, #1659, #1657)
         $packAligned = $sanitizer->alignPackCountInDescription(
             '<li>Contains One (1) 36-oz bag of Steak dog treats</li>',
             'Blue Buffalo Nudges Grillers Steak, 36 Ounce (Pack of 3)'
         );
         $this->assertStringContainsString('Contains 3 36-oz bags', $packAligned);
+        $this->assertStringContainsString(
+            'Contains: 5 16-oz bags',
+            $sanitizer->alignPackCountInDescription('<li>Contains: One (1) 16-oz bag of Steak</li>', 'Steak / 16 Ounce (Pack of 5)')
+        );
+        $this->assertStringContainsString(
+            'CONTAINS 2 (8-oz.) bags',
+            $sanitizer->alignPackCountInDescription('<li>CONTAINS 1 (8-oz.) bag of Milk-Bone</li>', '8 Ounce (Pack of 2)')
+        );
     }
 }

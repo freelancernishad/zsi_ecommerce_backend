@@ -204,7 +204,7 @@ class AmazonContentSanitizer
         }
 
         return (string) preg_replace_callback(
-            '/\b(Contains)\s+(?:one\s*\(\s*1\s*\)|1\s*\(\s*1\s*\)|one|1)\s*(\(?[^<.;,]{1,28}?\b(?:oz\.?|ounce|ounces|lb\.?|lbs\.?|pound|pounds|ct\.?|count)\b[^<.;,]{0,12}\)?)\s+(bag|pouch|canister|box|can|tub|jar|pack|bottle|container)\b/i',
+            '/\b(Contains:?)\s+(?:one\s*\(\s*1\s*\)|1\s*\(\s*1\s*\)|one|1)\s*(\(?[^<;,]{1,28}?(?:oz\.?|ounces?|lbs?\.?|pounds?|ct\.?|count)(?![a-zA-Z])[^<;,]{0,12}\)?)\s+(bag|pouch|canister|box|can|tub|jar|pack|bottle|container)\b/i',
             static function (array $m) use ($packCount): string {
                 $container = $m[3];
                 $plural = preg_match('/(?:s|x|ch|sh)$/i', $container) ? $container . 'es' : $container . 's';
