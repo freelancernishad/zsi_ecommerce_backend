@@ -823,6 +823,14 @@ class ProductController extends Controller
         $product->setAttribute('aliexpress_synced_at_utc', SyncClock::toIsoUtc($product->aliexpress_synced_at));
         $product->setAttribute('walmart_synced_at_utc', SyncClock::toIsoUtc($product->walmart_synced_at));
 
+        if ($product->relationLoaded('variants') && $product->variants) {
+            foreach ($product->variants as $variant) {
+                if (isset($variant->last_synced_at)) {
+                    $variant->setAttribute('last_synced_at_utc', SyncClock::toIsoUtc($variant->last_synced_at));
+                }
+            }
+        }
+
         return $product;
     }
 

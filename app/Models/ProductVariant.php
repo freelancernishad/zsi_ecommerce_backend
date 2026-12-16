@@ -49,7 +49,6 @@ class ProductVariant extends Model
 
     protected $casts = [
         'images' => 'array',
-        'last_synced_at' => 'datetime',
     ];
 
     public function product()

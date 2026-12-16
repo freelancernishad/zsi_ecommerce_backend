@@ -648,7 +648,7 @@ class AmazonImportService
                         $payload['dimensions'] = Str::limit(trim((string) $v['dimensions']), 128, '');
                     }
                     if ($hasVariantLastSyncedCol && empty($v['preserve_stock_on_error'])) {
-                        $payload['last_synced_at'] = now();
+                        $payload['last_synced_at'] = \App\Support\SyncClock::nowForDb();
                     }
 
                     $matched = null;
