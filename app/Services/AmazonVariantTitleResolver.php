@@ -559,6 +559,8 @@ class AmazonVariantTitleResolver
         $text = (string) preg_replace('/\(\s*([^()]+?\(Pack\s+of\s+\d+\))\s+of\s+\d+\s*\)/i', '$1', $text);
         $text = (string) preg_replace('/\b1\s+Count\s*\(\s*Pack\s+of\s+(\d+)\s*\)\s+of\s+\d+\s*\)/i', '$1 Count', $text);
         $text = (string) preg_replace('/(\(\s*Pack\s+of\s+\d+\s*\))\s+of\s+\d+\s*\)/i', '$1', $text);
+        // Repair redundant parenthetical count repeats like "120 Plant Based Bags (120 Count (Pack of 1))" (#431)
+        $text = (string) preg_replace('/\b(\d+)\s+([^()]{2,35}?)\s*\(\s*\1\s+(?:Count|Ct\.?)\s*(?:\(\s*Pack\s+of\s+1\s*\))?\s*\)/i', '$1 $2', $text);
         // Deduplicate repeated parenthetical option tokens like "(Pack of 10) (Pack of 10)"
         $text = (string) preg_replace('/(\([^)]{2,30}\))(?:\s*,?\s*\1)+/i', '$1', $text);
         // Deduplicate repeated trailing " - <seg> - <seg>" or multi-part " - 90 Count - Standard - 90 Count - Standard"

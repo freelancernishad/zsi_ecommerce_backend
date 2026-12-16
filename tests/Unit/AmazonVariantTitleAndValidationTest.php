@@ -544,6 +544,16 @@ class AmazonVariantTitleAndValidationTest extends TestCase
         $this->assertSame('5.63 pounds', $sanitizer->sanitizeVariantWeight('3 ounces', '3 Ounce (Pack of 30)'));
         $this->assertSame('5 pounds', $sanitizer->sanitizeVariantWeight('1.12 ounces', '5 Pound (Pack of 1)'));
         $this->assertSame('35 pounds', $sanitizer->sanitizeVariantWeight('18.5 pounds', '35 Pound (Pack of 1)'));
+        $this->assertSame('15.8 ounces', $sanitizer->sanitizeVariantWeight('7.9 ounces', '60 Count (Pack of 1)', 'Greenies Pill Pockets Large 15.8 oz'));
+
+        // #431: Strips redundant "(120 Count (Pack of 1))" after "120 Plant Based Bags"
+        $res431 = $this->resolver->resolve(
+            'Certified Home Compostable Dog Poop Bags, 120 Plant Based Bags (120 Count (Pack of 1)) - Maize Yellow',
+            'Certified Home Compostable Dog Poop Bags, 270 Plant Based Bags (18 Rolls)',
+            ['Maize Yellow', '120 Count (Pack of 1)'],
+            [['Maize Yellow', 'Forest Green'], ['120 Count (Pack of 1)', '270 Count (Pack of 1)']]
+        );
+        $this->assertStringNotContainsString('(120 Count', $res431['title']);
         $this->assertNull($sanitizer->sanitizeVariantWeight('0.01 ounces', 'Small', 'gonicc Dog Nail Clippers'));
         $this->assertNull($sanitizer->sanitizeVariantWeight('2.08 ounces', '60 Count', 'Amazon Basics Pee Pads 60-Pack'));
         $this->assertNull($sanitizer->sanitizeVariantDimensions('1 x 1 x 1 inches; 4.5 pounds', '4.5 pounds', 'Fancy Feast'));

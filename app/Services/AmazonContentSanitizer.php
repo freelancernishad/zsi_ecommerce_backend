@@ -261,9 +261,16 @@ class AmazonContentSanitizer
             $packCount = max(1, (int) $pm[1]);
         }
 
-        // Extract stated unit weight from label first (most authoritative for the selected variant)
+        // Extract stated unit weight from label first; if label has only a count (e.g. #1605 "60 Count (Pack of 1)"),
+        // fall back to stated net weight in the variant title (e.g. "15.8 oz").
         $statedUnitOz = $this->parseWeightToOunces($label);
         $expectedTotalOz = $statedUnitOz !== null ? ($statedUnitOz * $packCount) : null;
+        if ($expectedTotalOz === null && $title !== '') {
+            $titleOz = $this->parseWeightToOunces($title);
+            if ($titleOz !== null && $titleOz > 0) {
+                $expectedTotalOz = $titleOz;
+            }
+        }
 
         if ($expectedTotalOz !== null && $expectedTotalOz > 0) {
             if ($rawOz === null) {
