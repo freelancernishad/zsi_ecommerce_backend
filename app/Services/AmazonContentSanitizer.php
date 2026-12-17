@@ -259,9 +259,11 @@ class AmazonContentSanitizer
      * Fixes Amazon single-unit weights on multi-packs (e.g. "3 ounces" for "3 Ounce (Pack of 30)"),
      * gross seller typos (e.g. "1.12 ounces" for "5 Pound"), and bogus tiny weights ("0.01 ounces").
      */
-    public function sanitizeVariantWeight(?string $rawWeight, string $label, string $title = ''): ?string
+    public function sanitizeVariantWeight(?string $rawWeight, ?string $label = '', ?string $title = ''): ?string
     {
         $raw = trim((string) ($rawWeight ?? ''));
+        $label = (string) ($label ?? '');
+        $title = (string) ($title ?? '');
         $rawOz = $this->parseWeightToOunces($raw);
 
         $context = trim($label . ' ' . $title);

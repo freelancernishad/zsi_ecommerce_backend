@@ -391,7 +391,7 @@ class AmazonImportService
                 $parentWeightStr = trim((string) $sanitizedParentWeight) . ' ' . $sanitizedParentWeightUnit;
                 $checkedParentWeight = $sanitizer->sanitizeVariantWeight(
                     $parentWeightStr,
-                    null,
+                    '',
                     (string) ($amazonData['title'] ?? '')
                 );
                 if ($checkedParentWeight === null) {

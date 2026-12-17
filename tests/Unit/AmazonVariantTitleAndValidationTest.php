@@ -610,5 +610,9 @@ class AmazonVariantTitleAndValidationTest extends TestCase
         $this->assertSame('', \Amazon\Services\AmazonCustomScraperService::extractBrandName(['details' => ['manufacturer' => 'Johnson & Johnson']], false));
         $this->assertSame('Johnson & Johnson', \Amazon\Services\AmazonCustomScraperService::extractManufacturerName(['details' => ['manufacturer' => 'Johnson & Johnson']]));
         $this->assertSame('', \Amazon\Services\AmazonCustomScraperService::extractBrandName(['brand' => 'Generic']));
+
+        // Parent weight sanitization with empty/null label must never throw TypeError
+        $this->assertNull($this->sanitizer->sanitizeVariantWeight('0.01 oz', null, 'Neutrogena Makeup Remover Towelettes, 20 Ct'));
+        $this->assertSame('5.6 oz', $this->sanitizer->sanitizeVariantWeight('5.6 oz', '', 'Neutrogena Makeup Remover Towelettes, 20 Ct'));
     }
 }
