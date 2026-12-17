@@ -96,13 +96,40 @@
     </div>
 
     @if(!empty($order->shipping_street_address) || !empty($order->shipping_city) || !empty($order->shipping_country))
+    @php
+        $streetLine = trim((string) ($order->shipping_street_address ?? ''));
+        $cityVal = trim((string) ($order->shipping_city ?? ''));
+        $stateVal = trim((string) ($order->shipping_state ?? ''));
+        $zipVal = trim((string) ($order->shipping_zip_code ?? ''));
+        $countryVal = trim((string) ($order->shipping_country ?? ''));
+
+        // Strip trailing city/state/zip if customer typed full address into street_address
+        if ($streetLine !== '' && ($cityVal !== '' || $zipVal !== '')) {
+            $cleanedStreet = $streetLine;
+            if ($zipVal !== '') {
+                $cleanedStreet = preg_replace('/[\s,]+' . preg_quote($zipVal, '/') . '\s*$/i', '', $cleanedStreet);
+            }
+            if ($stateVal !== '') {
+                $cleanedStreet = preg_replace('/[\s,]+' . preg_quote($stateVal, '/') . '\s*$/i', '', $cleanedStreet);
+            }
+            // Also strip 2-letter US state abbreviation (e.g. ", NY") when zip/city matched
+            if ($cityVal !== '' && preg_match('/[\s,]+' . preg_quote($cityVal, '/') . '(?:[\s,]+[A-Z]{2})?\s*$/i', $cleanedStreet)) {
+                $cleanedStreet = preg_replace('/[\s,]+' . preg_quote($cityVal, '/') . '(?:[\s,]+[A-Z]{2})?\s*$/i', '', $cleanedStreet);
+            }
+            $cleanedStreet = trim((string) preg_replace('/\s*,\s*/', ', ', trim((string) $cleanedStreet, " \t\n\r\0\x0B,")));
+            if ($cleanedStreet !== '') {
+                $streetLine = $cleanedStreet;
+            }
+        }
+        $cityStateZip = collect([$cityVal, $stateVal, $zipVal])->filter()->implode(', ');
+    @endphp
     <div class="info-box">
         <h3 style="font-size: 16px; margin-bottom: 10px; border-bottom: 1px solid #e2e8f0; padding-bottom: 8px;">Shipping Address</h3>
         <p style="margin: 0; font-size: 14px; color: #334155; line-height: 1.6;">
             <strong>{{ $customerName }}</strong><br>
-            @if(!empty($order->shipping_street_address)){{ $order->shipping_street_address }}<br>@endif
-            {{ collect([$order->shipping_city, $order->shipping_state, $order->shipping_zip_code])->filter()->implode(', ') }}@if(!empty($order->shipping_city) || !empty($order->shipping_state) || !empty($order->shipping_zip_code))<br>@endif
-            @if(!empty($order->shipping_country)){{ $order->shipping_country }}<br>@endif
+            @if($streetLine !== ''){{ $streetLine }}<br>@endif
+            @if($cityStateZip !== ''){{ $cityStateZip }}<br>@endif
+            @if($countryVal !== ''){{ $countryVal }}<br>@endif
             @if(!empty($order->shipping_phone))Phone: {{ $order->shipping_phone }}@endif
         </p>
     </div>
