@@ -574,6 +574,20 @@ class ProductController extends Controller
                       ->orWhereNotNull('aliexpress_product_id')
                       ->orWhere('sku', 'LIKE', 'ALI-%');
                 });
+            } elseif ($importSource === 'alibaba') {
+                $query->where(function ($q) {
+                    $q->where('import_source', 'alibaba')
+                      ->orWhere('is_alibaba_product', 1)
+                      ->orWhereNotNull('alibaba_product_id')
+                      ->orWhere('sku', 'LIKE', 'ALB-%');
+                });
+            } elseif ($importSource === 'walmart') {
+                $query->where(function ($q) {
+                    $q->where('import_source', 'walmart')
+                      ->orWhere('is_walmart_product', 1)
+                      ->orWhereNotNull('walmart_item_id')
+                      ->orWhere('sku', 'LIKE', 'WMT-%');
+                });
             } elseif ($importSource === 'shopify') {
                 $query->where(function ($q) {
                     $q->where('import_source', 'shopify')
