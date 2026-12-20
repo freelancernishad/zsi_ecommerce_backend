@@ -506,7 +506,7 @@ class AlibabaService
         $variants = [];
         $rawSkus = $item['skus'] ?? $item['sku']['base'] ?? [];
         foreach ((array) $rawSkus as $sku) {
-            $skuImg = $this->normalizeImageUrl((string) ($sku['image'] ?? ''));
+            $skuImg = $this->extractSkuImage((array) $sku);
             if ($skuImg !== '' && !in_array($skuImg, $images, true)) {
                 $images[] = $skuImg;
             }
@@ -587,6 +587,46 @@ class AlibabaService
         }
 
         return 0.0;
+    }
+
+    protected function extractSkuImage(array $sku): string
+    {
+        $directKeys = ['image', 'sku_image', 'image_url', 'sku_pic', 'pic_url', 'main_image', 'thumb'];
+        foreach ($directKeys as $key) {
+            $val = $sku[$key] ?? null;
+            if (is_string($val)) {
+                $norm = $this->normalizeImageUrl($val);
+                if ($norm !== '') {
+                    return $norm;
+                }
+            } elseif (is_array($val)) {
+                $first = $val['url'] ?? $val['image'] ?? ($val[0] ?? null);
+                if (is_string($first)) {
+                    $norm = $this->normalizeImageUrl($first);
+                    if ($norm !== '') {
+                        return $norm;
+                    }
+                }
+            }
+        }
+
+        $attrKeys = ['attr_value_image', 'sku_image', 'image', 'image_url', 'pic_url', 'attr_image', 'value_image'];
+        foreach ((array) ($sku['sku_attr_list'] ?? []) as $attr) {
+            if (!is_array($attr)) {
+                continue;
+            }
+            foreach ($attrKeys as $key) {
+                $val = $attr[$key] ?? null;
+                if (is_string($val)) {
+                    $norm = $this->normalizeImageUrl($val);
+                    if ($norm !== '') {
+                        return $norm;
+                    }
+                }
+            }
+        }
+
+        return '';
     }
 
     protected function normalizeImageUrl(string $url): string
