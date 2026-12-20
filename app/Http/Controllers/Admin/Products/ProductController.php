@@ -74,6 +74,12 @@ class ProductController extends Controller
             } elseif ($product->is_aliexpress_product && !empty($product->aliexpress_product_id)) {
                 $syncSupplier = 'aliexpress';
                 $rawSyncedAt = $product->aliexpress_synced_at;
+            } elseif ($product->is_alibaba_product && !empty($product->alibaba_product_id)) {
+                $syncSupplier = 'alibaba';
+                $rawSyncedAt = $product->alibaba_synced_at;
+            } elseif ($product->is_walmart_product && !empty($product->walmart_item_id)) {
+                $syncSupplier = 'walmart';
+                $rawSyncedAt = $product->walmart_synced_at;
             }
 
             $syncedCarbon = SyncClock::parseFromDb($rawSyncedAt);
@@ -612,6 +618,18 @@ class ProductController extends Controller
                             ->where(function ($a) {
                                 $a->where('is_amazon_product', 0)
                                   ->orWhereNull('is_amazon_product');
+                            })
+                            ->where(function ($al) {
+                                $al->where('is_aliexpress_product', 0)
+                                  ->orWhereNull('is_aliexpress_product');
+                            })
+                            ->where(function ($ab) {
+                                $ab->where('is_alibaba_product', 0)
+                                  ->orWhereNull('is_alibaba_product');
+                            })
+                            ->where(function ($w) {
+                                $w->where('is_walmart_product', 0)
+                                  ->orWhereNull('is_walmart_product');
                             })
                             ->where(function ($u) {
                                 $u->whereNull('url_handle')

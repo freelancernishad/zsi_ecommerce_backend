@@ -52,10 +52,12 @@ class AlibabaImportService
             }
 
             $description = (string) ($detail['description'] ?? '');
+            $cleanDescText = preg_replace('/<(style|script)\b[^>]*>.*?<\/\1>/is', ' ', $description) ?? $description;
+            $cleanDescText = trim(preg_replace('/\s+/', ' ', html_entity_decode(strip_tags($cleanDescText), ENT_QUOTES | ENT_HTML5, 'UTF-8')) ?? '');
             $product->fill([
                 'name' => Str::limit((string) ($detail['title'] ?? 'Alibaba Product #' . $alibabaId), 240),
                 'description' => $description,
-                'short_description' => Str::limit(strip_tags($description), 250),
+                'short_description' => Str::limit($cleanDescText, 250),
                 'cost_per_item' => $basePrice,
                 'supplier_shipping_cost' => round((float) ($detail['shipping_fee'] ?? 0), 2),
                 'sync_markup_type' => $resolvedMarkupType,
