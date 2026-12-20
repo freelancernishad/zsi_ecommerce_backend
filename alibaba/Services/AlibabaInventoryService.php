@@ -3,6 +3,7 @@
 namespace Alibaba\Services;
 
 use App\Models\Product;
+use App\Models\ProductImage;
 use Throwable;
 
 class AlibabaInventoryService
@@ -56,7 +57,31 @@ class AlibabaInventoryService
                 $product->supplier_shipping_cost = round((float) $live['shipping_fee'], 2);
             }
 
-            // Update per-variant live stock & price
+            // Sync missing product gallery images (including newly discovered SKU images)
+            $liveImages = array_values(array_filter(array_map('strval', (array) ($live['images'] ?? []))));
+            $imagesUpdated = 0;
+            if (!empty($liveImages)) {
+                $existingPaths = ProductImage::where('product_id', $product->id)
+                    ->pluck('image_path')
+                    ->all();
+                $hasPrimary = ProductImage::where('product_id', $product->id)
+                    ->where('is_primary', true)
+                    ->exists();
+                foreach ($liveImages as $idx => $imgUrl) {
+                    if ($imgUrl !== '' && !in_array($imgUrl, $existingPaths, true)) {
+                        ProductImage::create([
+                            'product_id' => $product->id,
+                            'image_path' => $imgUrl,
+                            'is_primary' => !$hasPrimary && $idx === 0,
+                        ]);
+                        $existingPaths[] = $imgUrl;
+                        $hasPrimary = true;
+                        $imagesUpdated++;
+                    }
+                }
+            }
+
+            // Update per-variant live stock, price, and repair/update variant image
             $variantMap = [];
             foreach ((array) ($live['variants'] ?? []) as $v) {
                 if (!empty($v['sku_id'])) {
@@ -64,6 +89,7 @@ class AlibabaInventoryService
                 }
             }
 
+            $variantImagesUpdated = 0;
             if (!empty($variantMap)) {
                 $product->loadMissing('variants');
                 foreach ($product->variants as $variant) {
@@ -75,6 +101,14 @@ class AlibabaInventoryService
                         }
                         if (isset($vData['shipping_fee'])) {
                             $variant->supplier_shipping_cost = round((float) $vData['shipping_fee'], 2);
+                        }
+                        $vImage = trim((string) ($vData['image'] ?? ''));
+                        $hasSkuImage = !empty($vData['has_sku_image']);
+                        if ($vImage !== '') {
+                            if (($hasSkuImage && $variant->image !== $vImage) || empty($variant->image)) {
+                                $variant->image = $vImage;
+                                $variantImagesUpdated++;
+                            }
                         }
                         $vStock = max(0, (int) ($vData['stock'] ?? 0));
                         $variant->stock = $vStock;
@@ -95,6 +129,8 @@ class AlibabaInventoryService
                 'product_id' => $product->id,
                 'price' => $product->price,
                 'stock' => $product->stock_quantity,
+                'images_added' => $imagesUpdated,
+                'variant_images_updated' => $variantImagesUpdated,
             ];
         } catch (Throwable $e) {
             return [

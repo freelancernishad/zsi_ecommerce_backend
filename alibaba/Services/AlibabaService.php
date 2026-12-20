@@ -293,11 +293,14 @@ class AlibabaService
             'price' => (float) ($detail['price'] ?? 0),
             'shipping_fee' => (float) ($detail['shipping_fee'] ?? 0),
             'stock' => max(0, (int) $totalStock),
+            'images' => (array) ($detail['images'] ?? []),
             'variants' => array_map(fn ($v) => [
                 'sku_id' => (string) ($v['sku_id'] ?? ''),
                 'price' => (float) ($v['price'] ?? 0),
                 'shipping_fee' => (float) ($v['shipping_fee'] ?? 0),
                 'stock' => max(0, (int) ($v['stock'] ?? 0)),
+                'image' => (string) ($v['image'] ?? ''),
+                'has_sku_image' => !empty($v['has_sku_image']),
             ], (array) ($detail['variants'] ?? [])),
         ];
     }
@@ -535,6 +538,7 @@ class AlibabaService
                 'shipping_fee' => $shippingFee,
                 'stock' => (int) ($sku['quantity'] ?? $sku['stock'] ?? 50),
                 'image' => $skuImg !== '' ? $skuImg : ($images[0] ?? ''),
+                'has_sku_image' => $skuImg !== '',
             ];
         }
 
@@ -636,7 +640,15 @@ class AlibabaService
             return '';
         }
         if (str_starts_with($trimmed, '//')) {
-            return 'https:' . $trimmed;
+            $trimmed = 'https:' . $trimmed;
+        }
+        // Strip Alibaba/AliCDN resized thumbnail suffixes (e.g. .jpg_50x50.jpg, .png_100x100q90.png, .jpg_sum.jpg)
+        if (str_contains($trimmed, 'alicdn.com')) {
+            $trimmed = preg_replace(
+                '/\.(jpe?g|png|webp|gif)_(?:\d+x\d+[^\/]*|q\d+[^\/]*|sum[^\/]*)\.(jpe?g|png|webp|gif)$/i',
+                '.$1',
+                $trimmed
+            ) ?? $trimmed;
         }
         return $trimmed;
     }
