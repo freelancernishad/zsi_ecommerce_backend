@@ -259,7 +259,7 @@ public function register(AdminRegisterRequest $request)
                 );
             }
             $newToken = JWTAuth::setToken($token)->refresh();
-            return AuthCookie::attach(
+            return AuthCookie::attachFresh(
                 response()->json(['success' => true], 200),
                 'admin_token',
                 $newToken,

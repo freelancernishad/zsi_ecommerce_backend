@@ -46,7 +46,7 @@ class AdminVerificationController extends Controller
             'tenant_db' => \App\Services\TenantDatabaseManager::currentDatabase(),
         ])->fromUser($admin);
 
-        return AuthCookie::attach(response()->json([
+        return AuthCookie::attachFresh(response()->json([
             'message' => 'Email verified successfully.',
             'admin' => [
                 'email' => $admin->email,
@@ -115,7 +115,7 @@ class AdminVerificationController extends Controller
             'tenant_db' => \App\Services\TenantDatabaseManager::currentDatabase(),
         ])->fromUser($admin);
 
-        return AuthCookie::attach(response()->json([
+        return AuthCookie::attachFresh(response()->json([
             'message' => 'Email verified successfully.',
             'admin' => [
                 'email' => $admin->email,
