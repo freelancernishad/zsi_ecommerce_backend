@@ -55,7 +55,7 @@ class VerificationController extends Controller
             'tenant_db' => \App\Services\TenantDatabaseManager::currentDatabase(),
         ])->fromUser($user);
 
-        return AuthCookie::attach(response()->json([
+        return AuthCookie::attachFresh(response()->json([
             'message' => 'Email verified successfully.',
             'user' => [
                 'email' => $user->email,
@@ -107,7 +107,7 @@ class VerificationController extends Controller
             if ($user->hasVerifiedEmail()) {
                 $token = JWTAuth::customClaims($claims)->fromUser($user);
 
-                return AuthCookie::attach(response()->json([
+                return AuthCookie::attachFresh(response()->json([
                     'message' => 'Email already verified.',
                     'user' => [
                         'email' => $user->email,
@@ -140,7 +140,7 @@ class VerificationController extends Controller
             );
 
 
-            return AuthCookie::attach(response()->json([
+            return AuthCookie::attachFresh(response()->json([
                 'message' => 'Email verified successfully.',
                 'user' => [
                     'email' => $user->email,

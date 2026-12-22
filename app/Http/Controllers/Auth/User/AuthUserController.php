@@ -111,7 +111,7 @@ public function register(RegisterRequest $request)
         $emailMessage = $otpResult['emailMessage'];
     }
 
-    return AuthCookie::attach(
+    return AuthCookie::attachFresh(
         response()->json(new LoginRegisterUserResource($user, $token, $emailMessage, !$emailSent), 201),
         'user_token',
         $token,
@@ -250,7 +250,7 @@ public function login(LoginRequest $request)
 
 
 
-        return AuthCookie::attach(
+        return AuthCookie::attachFresh(
             response()->json(new LoginRegisterUserResource($user, $token), 200),
             'user_token',
             $token,
@@ -333,7 +333,7 @@ public function login(LoginRequest $request)
             );
         }
 
-        return AuthCookie::detach(response()->json([
+        return AuthCookie::detachAll(response()->json([
             'success' => true,
             'message' => 'Logged out successfully.'
         ], 200), 'user_token');
@@ -410,20 +410,20 @@ public function login(LoginRequest $request)
                         // already invalid — cookie detach below is enough
                     }
                 }
-                return AuthCookie::detach(
+                return AuthCookie::detachAll(
                     response()->json(['message' => 'Session expired. Please log in again.'], 401),
                     'user_token'
                 );
             }
             $newToken = JWTAuth::setToken($token)->refresh();
-            return AuthCookie::attach(
+            return AuthCookie::attachFresh(
                 response()->json(['success' => true], 200),
                 'user_token',
                 $newToken,
                 AuthCookie::userMinutes()
             );
         } catch (JWTException $e) {
-            return AuthCookie::detach(
+            return AuthCookie::detachAll(
                 response()->json(['message' => 'Session expired. Please log in again.'], 401),
                 'user_token'
             );
@@ -473,7 +473,7 @@ public function login(LoginRequest $request)
             isSuccess: true
         );
 
-        return AuthCookie::attach(
+        return AuthCookie::attachFresh(
             response()->json([
                 'success' => true,
                 'user' => [
@@ -499,7 +499,7 @@ public function login(LoginRequest $request)
         if (!$token) {
             return response()->json(['message' => 'Token not provided.'], 401);
         }
-        return AuthCookie::attach(
+        return AuthCookie::attachFresh(
             response()->json(['success' => true], 200),
             'user_token',
             $token,

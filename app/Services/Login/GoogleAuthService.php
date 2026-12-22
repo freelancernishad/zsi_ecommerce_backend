@@ -119,7 +119,7 @@ class GoogleAuthService
                 ], 500);
             }
 
-            return AuthCookie::attach(response()->json([
+            return AuthCookie::attachFresh(response()->json([
                 'success' => true,
                 'user' => $userPayload,
             ], 200), 'user_token', $token, AuthCookie::userMinutes());

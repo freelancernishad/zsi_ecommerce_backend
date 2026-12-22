@@ -67,7 +67,7 @@ class AppleAuthService
                 ], 500);
             }
 
-            return AuthCookie::attach(response()->json([
+            return AuthCookie::attachFresh(response()->json([
                 'success' => true,
                 'user' => $user,
                 'profile_completion' => $user->profile_completion,
