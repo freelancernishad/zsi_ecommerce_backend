@@ -55,13 +55,23 @@ class AuthCookie
      */
     public static function detachAll(JsonResponse $response, string $name): JsonResponse
     {
-        $response->withCookie(cookie(
-            $name, '', -1, '/', null,
-            config('auth_cookie.secure'), true, false,
-            config('auth_cookie.same_site')
-        ));
-        $domain = config('auth_cookie.domain');
-        if ($domain) {
+        $domains = [null, config('auth_cookie.domain')];
+
+        // Legacy cleanup: earlier deploys scoped the cookie to the API
+        // host's parent domain. Expire that variant too so a stale
+        // duplicate cannot shadow the new host-only session. Only
+        // suffix-matching domains can be expired from this host.
+        $host = strtolower((string) request()->getHost());
+        foreach (['.goldenmarkstore.com'] as $legacy) {
+            if (str_ends_with($host, $legacy)) {
+                $domains[] = $legacy;
+            }
+        }
+
+        foreach (array_unique($domains, SORT_REGULAR) as $domain) {
+            if ($domain === '') {
+                continue;
+            }
             $response->withCookie(cookie(
                 $name, '', -1, '/', $domain,
                 config('auth_cookie.secure'), true, false,
