@@ -16,6 +16,13 @@ return [
 
     'default' => env('MAIL_MAILER', 'log'),
 
+    // Original env mailer/host, preserved for TenantSettingsLoader
+    // precedence. 'log'/'array' in env_mailer act as a kill-switch that
+    // DB settings cannot override. env_host is null when MAIL_HOST is
+    // not set, unlike mailers.smtp.host which defaults to 127.0.0.1.
+    'env_mailer' => env('MAIL_MAILER'),
+    'env_host' => env('MAIL_HOST'),
+
     /*
     |--------------------------------------------------------------------------
     | Mailer Configurations

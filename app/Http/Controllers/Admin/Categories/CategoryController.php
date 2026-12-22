@@ -93,6 +93,10 @@ class CategoryController extends Controller
     public function store(Request $request)
     {
         $request->validate([
+            'name' => 'required|string|max:255',
+            'description' => 'nullable|string|max:5000',
+            'parent_id' => 'nullable|integer|exists:categories,id',
+            'home_order' => 'nullable|integer|min:0',
             'status' => 'required|in:active,inactive',
             'show_on_home' => 'nullable|boolean',
         ]);
@@ -116,6 +120,7 @@ class CategoryController extends Controller
             'home_order' => $request->home_order ?? 0,
         ]);
 
+        app(\App\Services\FrontendRevalidateService::class)->revalidate('categories');
         return response()->json(['status' => 'success', 'data' => $category]);
     }
 
@@ -166,6 +171,7 @@ class CategoryController extends Controller
 
         $category->update($request->only(['name', 'description', 'image', 'parent_id', 'status', 'show_on_home', 'home_order']));
 
+        app(\App\Services\FrontendRevalidateService::class)->revalidate('categories');
         return response()->json([
             'status'      => 'success',
             'Message'     => 'Success',
@@ -189,6 +195,7 @@ class CategoryController extends Controller
             }
         });
 
+        app(\App\Services\FrontendRevalidateService::class)->revalidate('categories');
         return response()->json([
             'status'  => 'success',
             'Message' => 'Success',
@@ -217,6 +224,7 @@ class CategoryController extends Controller
             Category::whereIn('id', $allIds)->delete();
         });
 
+        app(\App\Services\FrontendRevalidateService::class)->revalidate('categories');
         return response()->json(['status' => 'success', 'message' => 'Category and its subcategories deleted successfully']);
     }
 

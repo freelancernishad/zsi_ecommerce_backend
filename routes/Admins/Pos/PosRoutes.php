@@ -11,6 +11,7 @@ Route::prefix('admin/pos')->middleware(AuthenticateAdmin::class)->group(function
     Route::get('/shift-summary', [PosController::class, 'getShiftSummary']);
 });
 
+// Legacy v1 alias kept for backwards compatibility with older POS clients.
 Route::prefix('v1/admin/pos')->middleware(AuthenticateAdmin::class)->group(function () {
     Route::get('/scan', [PosController::class, 'scanBarcode']);
     Route::get('/products', [PosController::class, 'getProducts']);

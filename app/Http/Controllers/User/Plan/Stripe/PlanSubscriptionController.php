@@ -110,7 +110,7 @@ class PlanSubscriptionController extends Controller
 
         // Apply Internal Coupon if provided
         if ($request->coupon_code) {
-            $coupon = \App\Models\Coupon\Coupon::where('code', $request->coupon_code)->first();
+            $coupon = \App\Models\Coupon\Coupon::findByCode($request->coupon_code);
             if ($coupon && $coupon->isValid() && !$coupon->hasUsageLimit()) {
                 $discount = $coupon->getDiscountAmount($discountedPrice);
                 

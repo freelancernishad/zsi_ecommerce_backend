@@ -48,6 +48,7 @@ class SecurityAndRegressionFixesTest extends TestCase
             'carts',
             'products',
             'taxes',
+            'shipping_methods',
             'coupons',
             'plan_subscriptions',
             'plan_features',
@@ -116,6 +117,14 @@ class SecurityAndRegressionFixesTest extends TestCase
             $table->string('country')->nullable();
             $table->string('state')->nullable();
             $table->decimal('tax_rate', 8, 4)->default(0);
+            $table->timestamps();
+        });
+
+        Schema::create('shipping_methods', function (Blueprint $table) {
+            $table->id();
+            $table->string('name');
+            $table->decimal('cost', 10, 2)->default(0);
+            $table->boolean('is_active')->default(true);
             $table->timestamps();
         });
 
@@ -258,10 +267,15 @@ class SecurityAndRegressionFixesTest extends TestCase
             $table->decimal('shipping_cost', 10, 2)->default(0);
             $table->decimal('total', 10, 2)->default(0);
             $table->string('status')->default('pending');
+            $table->string('delivery_status')->nullable();
             $table->string('payment_method')->nullable();
             $table->string('payment_method_name')->nullable();
             $table->string('payment_gateway')->nullable();
             $table->string('payment_status')->default('pending');
+            $table->boolean('stock_deducted')->default(false);
+            $table->timestamp('restocked_at')->nullable();
+            $table->string('idempotency_key', 128)->nullable()->unique();
+            $table->string('idempotency_payload_hash', 64)->nullable();
             $table->string('transaction_id')->nullable();
             $table->json('payment_details')->nullable();
             $table->string('shipping_method')->nullable();
@@ -352,6 +366,7 @@ class SecurityAndRegressionFixesTest extends TestCase
             'type' => 'payment.succeeded',
             'data' => [
                 'payment_status' => 'succeeded',
+                'amount' => 99,
                 'merchant_transaction_id' => 'ORD-ZSI-SEC-1',
                 'metadata' => [
                     'order_number' => 'ORD-ZSI-SEC-1',
@@ -517,6 +532,12 @@ class SecurityAndRegressionFixesTest extends TestCase
 
     public function test_place_order_uses_server_price_and_rejects_unverified_paid_status(): void
     {
+        \App\Models\ShippingMethod::create([
+            'name' => 'Standard Shipping',
+            'cost' => 0,
+            'is_active' => true,
+        ]);
+
         $product = Product::create([
             'name' => 'Test Widget',
             'slug' => 'test-widget',
@@ -544,7 +565,7 @@ class SecurityAndRegressionFixesTest extends TestCase
                 'state' => 'TX',
                 'postalCode' => '78701',
             ],
-            'payment_method' => 'zsipay',
+            'payment_method' => 'zsi_pay',
             'payment_gateway' => 'zsipay',
             'payment_status' => 'paid', // Client payment_status tampering attempt
             'original_subtotal' => 0.02,

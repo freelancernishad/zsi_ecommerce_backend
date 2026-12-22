@@ -374,6 +374,7 @@ class HomeController extends Controller
         $dealOfTheDay = Product::with($productWith)
             ->withCount('variants')
             ->where('status', 'published')
+            ->where('price', '>', 0)
             ->where(function($query) {
                 $query->whereColumn('original_price', '>', 'price')
                       ->orWhere(function($q) {
@@ -416,6 +417,7 @@ class HomeController extends Controller
         $exclusiveDeals = Product::with($productWith)
             ->withCount('variants')
             ->where('status', 'published')
+            ->where('price', '>', 0)
             ->where(function($query) {
                 $query->whereColumn('original_price', '>', 'price')
                       ->orWhere(function($q) {

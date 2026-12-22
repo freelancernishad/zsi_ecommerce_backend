@@ -14,10 +14,10 @@ class AdminCouponCheckRequest extends FormRequest
     public function rules(): array
     {
         return [
-            'coupon_code' => 'required|string|exists:coupons,code',
+            'coupon_code' => 'required|string',
             'user_id' => 'nullable|exists:users,id',
             'item_id' => 'nullable|integer',
-            'item_type' => 'nullable|in:user,package,service,plan',
+            'item_type' => 'nullable|in:user,package,service,plan,product',
             'product_amount' => 'required|numeric|min:0',
         ];
     }

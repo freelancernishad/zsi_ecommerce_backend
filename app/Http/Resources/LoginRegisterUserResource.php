@@ -25,7 +25,6 @@ class LoginRegisterUserResource extends JsonResource
     public function toArray(Request $request): array
     {
         return [
-            'token' => $this->token,
             'user' => [
                 'id' => $this->id,
                 'name' => $this->name,

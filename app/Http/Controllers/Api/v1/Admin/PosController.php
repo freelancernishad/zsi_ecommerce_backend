@@ -8,7 +8,9 @@ use App\Models\OrderItem;
 use App\Models\Product;
 use App\Models\ProductVariant;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Auth;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Validation\ValidationException;
 
 class PosController extends Controller
 {
@@ -28,6 +30,9 @@ class PosController extends Controller
 
         // 1. Search in ProductVariant table by sku, barcode or id
         $variant = ProductVariant::with('product')
+            ->whereHas('product', function ($pq) {
+                $pq->where('status', 'published');
+            })
             ->where(function ($q) use ($code) {
                 $q->where('sku', $code)
                   ->orWhere('id', $code);
@@ -47,7 +52,7 @@ class PosController extends Controller
                     'combination_label' => $variant->combination_label,
                     'sku' => $variant->sku ?: "VAR-{$variant->id}",
                     'barcode' => isset($variant->barcode) && $variant->barcode ? $variant->barcode : ($variant->sku ?: "BAR-{$variant->id}"),
-                    'price' => (float) ($variant->discount_price > 0 ? $variant->discount_price : $variant->price),
+                    'price' => (float) ($variant->discount_price > 0 ? $variant->discount_price : ($variant->price > 0 ? $variant->price : ($variant->product ? $variant->product->price : 0))),
                     'regular_price' => (float) $variant->price,
                     'available_quantity' => (int) $variant->available_quantity,
                     'image' => $variant->product && $variant->product->thumbnail ? $variant->product->thumbnail : null,
@@ -55,10 +60,14 @@ class PosController extends Controller
             ]);
         }
 
-        // 2. Fallback: Search Product table by SKU or Name
+        // 2. Fallback: Search Product table by SKU, barcode or Name (L17 + M17)
         $product = Product::with('variants')
-            ->where('sku', $code)
-            ->orWhere('name', 'LIKE', "%{$code}%")
+            ->where('status', 'published')
+            ->where(function ($q) use ($code) {
+                $q->where('sku', $code)
+                  ->orWhere('barcode', $code)
+                  ->orWhere('name', 'LIKE', "%{$code}%");
+            })
             ->first();
 
         if ($product) {
@@ -71,10 +80,10 @@ class PosController extends Controller
                     'product_name' => $product->name,
                     'combination_label' => $firstVariant ? $firstVariant->combination_label : null,
                     'sku' => $product->sku ?: "PROD-{$product->id}",
-                    'barcode' => $firstVariant ? ($firstVariant->sku ?: "BAR-{$firstVariant->id}") : "PROD-{$product->id}",
+                    'barcode' => $product->barcode ?: ($firstVariant ? ($firstVariant->sku ?: "BAR-{$firstVariant->id}") : "PROD-{$product->id}"),
                     'price' => (float) ($product->sale_price > 0 ? $product->sale_price : $product->price),
                     'regular_price' => (float) $product->price,
-                    'available_quantity' => (int) ($firstVariant ? $firstVariant->available_quantity : $product->quantity),
+                    'available_quantity' => (int) ($firstVariant ? $firstVariant->available_quantity : $product->stock_quantity),
                     'image' => $product->thumbnail ?? null,
                 ]
             ]);
@@ -125,6 +134,11 @@ class PosController extends Controller
                       });
                 });
 
+            // M17: only published products are sellable at POS.
+            $variantQuery->whereHas('product', function ($pq) {
+                $pq->where('status', 'published');
+            });
+
             if ($categoryId) {
                 $variantQuery->whereHas('product', function ($pq) use ($categoryId) {
                     $pq->where('category_id', $categoryId);
@@ -161,6 +175,7 @@ class PosController extends Controller
 
             // Also include simple products without variants in POS search (#36)
             $simpleQuery = Product::with(['category', 'images'])
+                ->where('status', 'published')
                 ->whereDoesntHave('variants')
                 ->where(function ($q) use ($search) {
                     $q->where('name', 'LIKE', "%{$search}%")
@@ -197,6 +212,7 @@ class PosController extends Controller
         } else {
             // BROWSE MODE: Group products by main product
             $query = Product::with(['variants', 'category', 'images'])
+                ->where('status', 'published')
                 ->withCount('orderItems');
 
             if ($categoryId) {
@@ -270,7 +286,7 @@ class PosController extends Controller
                         'barcode' => "PROD-{$prod->id}",
                         'price' => (float) ($prod->sale_price > 0 ? $prod->sale_price : $prod->price),
                         'regular_price' => (float) $prod->price,
-                        'available_quantity' => (int) $prod->quantity,
+                        'available_quantity' => (int) $prod->stock_quantity,
                         'image' => $prodImg,
                         'category' => $prod->category ? $prod->category->name : 'Uncategorized',
                         'variants' => [],
@@ -313,11 +329,15 @@ class PosController extends Controller
     {
         $validated = $request->validate([
             'items' => 'required|array|min:1',
-            'items.*.variant_id' => 'required|integer',
-            'items.*.product_id' => 'required|integer',
-            'items.*.quantity' => 'required|integer|min:1',
-            'items.*.unit_price' => 'required|numeric|min:0',
-            'payment_method' => 'required|string',
+            'items.*.variant_id' => 'nullable|integer|min:0',
+            'items.*.product_id' => 'required|integer|min:1',
+            'items.*.quantity' => 'required|integer|min:1|max:' . (int) config('cart.max_quantity', 1000),
+            // Legacy field: accepted for backward compatibility, NEVER used for pricing (H5).
+            'items.*.unit_price' => 'nullable|numeric|min:0',
+            // Per-unit item discount; validated against the server catalog price below (H5).
+            'items.*.item_discount' => 'nullable|numeric|min:0',
+            // L18: only the methods the POS UI / shift summary know about.
+            'payment_method' => 'required|string|in:cash,card,mfs_bkash,mfs_nagad',
             'tendered_amount' => 'nullable|numeric|min:0',
             'change_amount' => 'nullable|numeric|min:0',
             'discount_amount' => 'nullable|numeric|min:0',
@@ -329,39 +349,89 @@ class PosController extends Controller
         ]);
 
         return DB::transaction(function () use ($validated, $request) {
-            $subtotal = 0;
+            $grossSubtotal = 0;      // catalog price x qty, before any discount
+            $itemDiscountTotal = 0;  // sum of per-unit item discounts x qty
+            $subtotal = 0;           // gross - item discounts (matches POS UI subtotal)
             $itemsToCreate = [];
 
             foreach ($validated['items'] as $itemData) {
                 $qty = (int) $itemData['quantity'];
-                $price = (float) $itemData['unit_price'];
-                $lineTotal = $qty * $price;
-                $subtotal += $lineTotal;
+                $itemDiscount = round((float) ($itemData['item_discount'] ?? 0), 2);
 
-                $variantId = (int) $itemData['variant_id'];
+                $variantId = (int) ($itemData['variant_id'] ?? 0);
                 $productId = (int) $itemData['product_id'];
 
                 $pName = 'Product #' . $productId;
                 $vLabel = null;
                 $sku = null;
+                $catalogPrice = null;
 
                 if ($variantId > 0) {
                     $variant = ProductVariant::with('product')->lockForUpdate()->find($variantId);
-                    if ($variant) {
-                        // Atomic stock deduction
-                        $variant->decrement('available_quantity', $qty);
-                        $pName = $variant->product ? $variant->product->name : $pName;
-                        $vLabel = $variant->combination_label;
-                        $sku = $variant->sku;
+                    if (!$variant || (int) $variant->product_id !== $productId) {
+                        throw ValidationException::withMessages([
+                            'items' => ["Selected variant #{$variantId} does not belong to product #{$productId}."],
+                        ]);
                     }
-                } else if ($productId > 0) {
+                    // M17: draft/unpublished products must not be sellable at POS.
+                    if (!$variant->product || $variant->product->status !== 'published') {
+                        throw ValidationException::withMessages([
+                            'items' => ["Product #{$productId} is not available for sale."],
+                        ]);
+                    }
+                    $updated = ProductVariant::where('id', $variant->id)
+                        ->where('available_quantity', '>=', $qty)
+                        ->decrement('available_quantity', $qty);
+                    if (!$updated) {
+                        throw ValidationException::withMessages([
+                            'items' => ["Insufficient stock for variant '{$variant->combination_label}'."],
+                        ]);
+                    }
+                    $pName = $variant->product->name;
+                    $vLabel = $variant->combination_label;
+                    $sku = $variant->sku;
+                    // H5: server catalog price - same rule the POS grid displays.
+                    $catalogPrice = (float) ($variant->discount_price > 0
+                        ? $variant->discount_price
+                        : ($variant->price > 0 ? $variant->price : $variant->product->price));
+                } else {
                     $product = Product::lockForUpdate()->find($productId);
-                    if ($product) {
-                        $product->decrement('quantity', $qty);
-                        $pName = $product->name;
-                        $sku = $product->sku;
+                    if (!$product) {
+                        throw ValidationException::withMessages([
+                            'items' => ["Product #{$productId} not found."],
+                        ]);
                     }
+                    // M17: draft/unpublished products must not be sellable at POS.
+                    if ($product->status !== 'published') {
+                        throw ValidationException::withMessages([
+                            'items' => ["Product #{$productId} is not available for sale."],
+                        ]);
+                    }
+                    $updated = Product::where('id', $product->id)
+                        ->where('stock_quantity', '>=', $qty)
+                        ->decrement('stock_quantity', $qty);
+                    if (!$updated) {
+                        throw ValidationException::withMessages([
+                            'items' => ["Insufficient stock for product '{$product->name}'."],
+                        ]);
+                    }
+                    $pName = $product->name;
+                    $sku = $product->sku;
+                    // H5: server catalog price - same rule the POS grid displays.
+                    $catalogPrice = (float) ($product->sale_price > 0 ? $product->sale_price : $product->price);
                 }
+
+                if ($itemDiscount > $catalogPrice + 0.005) {
+                    throw ValidationException::withMessages([
+                        'items' => ["Item discount cannot exceed the price of '{$pName}'."],
+                    ]);
+                }
+
+                $price = round($catalogPrice - $itemDiscount, 2);
+                $lineTotal = round($qty * $price, 2);
+                $grossSubtotal += round($qty * $catalogPrice, 2);
+                $itemDiscountTotal += round($qty * $itemDiscount, 2);
+                $subtotal += $lineTotal;
 
                 $itemsToCreate[] = [
                     'product_id' => $productId,
@@ -375,18 +445,58 @@ class PosController extends Controller
                 ];
             }
 
-            $discount = (float) ($validated['discount_amount'] ?? 0);
-            $tax = (float) ($validated['tax_amount'] ?? 0);
-            $total = max(0, $subtotal - $discount + $tax);
-            $tendered = (float) ($validated['tendered_amount'] ?? $total);
-            $change = (float) ($validated['change_amount'] ?? max(0, $tendered - $total));
+            if (!is_finite($grossSubtotal) || $grossSubtotal > (float) config('cart.max_total', 100000000)) {
+                throw ValidationException::withMessages([
+                    'items' => ['Order total exceeds the maximum allowed amount.'],
+                ]);
+            }
+
+            $discount = round((float) ($validated['discount_amount'] ?? 0), 2);
+            $tax = round((float) ($validated['tax_amount'] ?? 0), 2);
+
+            // M14: discount can never exceed the (item-discounted) subtotal.
+            if ($discount > $subtotal + 0.005) {
+                throw ValidationException::withMessages([
+                    'discount_amount' => ['Discount cannot exceed the subtotal.'],
+                ]);
+            }
+
+            // M14 + M22 (RBAC, other part): total discount above 10% of gross
+            // needs admin/super_admin. Before M22 lands there is no role column,
+            // so role is null and existing admins count as super_admin.
+            $totalDiscount = $itemDiscountTotal + $discount;
+            $cashierRole = optional(Auth::guard('admin')->user())->role ?? 'super_admin';
+            if ($grossSubtotal > 0
+                && $totalDiscount > $grossSubtotal * 0.10 + 0.005
+                && !in_array($cashierRole, ['admin', 'super_admin'], true)) {
+                abort(403, 'A discount above 10% requires an admin.');
+            }
+
+            $total = round(max(0, $subtotal - $discount + $tax), 2);
+
+            // M15 + M16: tendered/change are server rules, never client values.
+            if ($validated['payment_method'] === 'cash') {
+                $tendered = round((float) ($validated['tendered_amount'] ?? $total), 2);
+                if ($tendered < $total - 0.005) {
+                    throw ValidationException::withMessages([
+                        'tendered_amount' => ['Tendered amount is less than the total.'],
+                    ]);
+                }
+                $change = round($tendered - $total, 2);
+            } else {
+                // Card/MFS are charged exactly; there is no cash tender or change.
+                $tendered = $total;
+                $change = 0.0;
+            }
 
             $dateCode = now()->format('Ymd');
             $randomCode = strtoupper(substr(uniqid(), -4));
             $orderNumber = "POS-{$dateCode}-{$randomCode}";
             $receiptNumber = "RCPT-" . rand(100000, 999999);
 
-            $cashierId = optional($request->user())->id ?: 1;
+            // $request->user() is the DEFAULT (web/user) guard: an admin/POS
+            // token never resolves there, so this always fell back to 1.
+            $cashierId = optional(Auth::guard('admin')->user())->id;
             $targetUserId = null;
 
             if (!empty($validated['customer_email'])) {
@@ -395,11 +505,8 @@ class PosController extends Controller
                     $targetUserId = $matchedUser->id;
                 }
             }
-
-            if (!$targetUserId) {
-                $defaultUser = \App\Models\User::find($cashierId) ?? \App\Models\User::first();
-                $targetUserId = $defaultUser ? $defaultUser->id : null;
-            }
+            // Walk-in sale: leave user_id null instead of attaching the order
+            // to whichever customer shares the cashier's id.
 
             $order = Order::create([
                 'order_number' => $orderNumber,
@@ -407,8 +514,8 @@ class PosController extends Controller
                 'pos_receipt_number' => $receiptNumber,
                 'pos_cashier_id' => $cashierId,
                 'user_id' => $targetUserId,
-                'original_subtotal' => $subtotal,
-                'subtotal' => $subtotal,
+                'original_subtotal' => round($grossSubtotal, 2),
+                'subtotal' => round($subtotal, 2),
                 'discount' => $discount,
                 'tax' => $tax,
                 'shipping_cost' => 0,
@@ -417,6 +524,10 @@ class PosController extends Controller
                 'change_amount' => $change,
                 'status' => 'completed',
                 'payment_status' => 'paid',
+                // Part 1 flag: stock was already deducted above in this
+                // transaction, so OrderStockService::deductOnce() is a no-op
+                // and restockOnce() can return it exactly once on cancel.
+                'stock_deducted' => true,
                 'fulfillment_status' => 'fulfilled',
                 'delivery_status' => 'delivered',
                 'payment_method' => $validated['payment_method'],
@@ -454,7 +565,7 @@ class PosController extends Controller
                     'items' => $itemsToCreate,
                 ]
             ]);
-        });
+        }, 3);
     }
 
     /**

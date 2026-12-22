@@ -29,41 +29,25 @@ class UserPasswordResetController extends Controller
 
     public function sendResetLinkEmail(SendResetLinkRequest $request)
     {
+        // Reset URL only from the store's own URL (#17) — never trust request redirect_url
+        $resetUrlBase = rtrim(\App\Providers\AppServiceProvider::resolveEmailBranding()['storeUrl'], '/') . '/reset-password';
 
-        $email = $request->input('email');
-        $resetUrlBase = $request->input('redirect_url');
-        if (!is_string($resetUrlBase) || trim($resetUrlBase) === '') {
-            $resetUrlBase = rtrim(\App\Providers\AppServiceProvider::resolveEmailBranding()['storeUrl'], '/') . '/reset-password';
+        try {
+            Password::sendResetLink(
+                $request->only('email'),
+                function ($user, $token) use ($resetUrlBase) {
+                    $resetUrl = "{$resetUrlBase}?token={$token}&email=" . urlencode($user->email);
+                    Mail::to($user->email)->send(new PasswordResetMail($user, $resetUrl));
+                }
+            );
+        } catch (\Throwable $e) {
+            Log::error('Failed to send password reset link email: ' . $e->getMessage());
         }
-        $resetUrlBase = rtrim($resetUrlBase, '/');
 
-        // Find the user by email
-        $user = User::where('email', $email)->first();
-
-        // Send the password reset link
-        $response = Password::sendResetLink(
-            $request->only('email'),
-            function ($user, $token) use ($resetUrlBase) {
-                // Create the full reset URL
-                $resetUrl = "{$resetUrlBase}?token={$token}&email={$user->email}";
-
-                // Send the email
-                Mail::to($user->email)->send(new PasswordResetMail($user, $resetUrl));
-            }
-        );
-
-        // Return response based on whether the reset link was sent
-        if ($response == Password::RESET_LINK_SENT) {
-            return response()->json([
-                'status' => __($response),
-                'user' => [
-                    'name' => $user->name,
-                    'email' => $user->email
-                ]
-            ], 200);
-        } else {
-            return response()->json(['error' => __($response)], 400);
-        }
+        // Generic response — do not reveal whether the email exists or mail transport failed (F1, F14)
+        return response()->json([
+            'message' => 'If an account exists with that email, a reset link has been sent.',
+        ], 200);
     }
 
 
@@ -89,7 +73,7 @@ class UserPasswordResetController extends Controller
 
         return $response == Password::PASSWORD_RESET
             ? response()->json(['message' => 'Password has been reset successfully.'])
-            : response()->json(['error' => 'Unable to reset password.'], 500);
+            : response()->json(['error' => 'Invalid or expired reset token.'], 400);
     }
 
     /**
@@ -136,17 +120,17 @@ class UserPasswordResetController extends Controller
         $user->save();
         \Illuminate\Support\Facades\Cache::forget('otp_attempts:' . strtolower($user->email));
 
-        // Send OTP & Link email
+        // Send OTP & Link email (generic message to prevent account enumeration, F1/F14)
         try {
             Mail::to($user->email)->send(new PasswordResetMail($user, $resetUrl, $otp));
-            return response()->json([
-                'message' => 'OTP and Password Reset Link have been sent to your email.',
-                'email' => $user->email
-            ], 200);
-        } catch (\Exception $e) {
+        } catch (\Throwable $e) {
             Log::error('Failed to send password reset OTP & link email: ' . $e->getMessage());
-            return response()->json(['error' => 'Failed to send reset email. Please try again later.'], 500);
         }
+
+        return response()->json([
+            'message' => 'If an account exists with that email, an OTP and reset link have been sent.',
+            'email' => $user->email,
+        ], 200);
     }
 
     /**
@@ -157,7 +141,7 @@ class UserPasswordResetController extends Controller
     private function validateOtpForUser(Request $request, array $extraRules = []): array
     {
         $validator = Validator::make($request->all(), array_merge([
-            'email' => 'required|email|exists:users,email',
+            'email' => 'required|email',
             'otp' => 'required|digits:6',
         ], $extraRules));
 
@@ -168,7 +152,7 @@ class UserPasswordResetController extends Controller
         $user = User::where('email', $request->input('email'))->first();
 
         if (!$user) {
-            return ['errorResponse' => response()->json(['error' => 'User not found.'], 404)];
+            return ['errorResponse' => response()->json(['error' => 'Invalid or expired OTP code.'], 400)];
         }
 
         if (!$user->otp || !$user->otp_expires_at || $user->otp_expires_at < now()) {

@@ -25,6 +25,23 @@ class QuickPaymentController extends Controller
     }
 
     /**
+     * Verify Stripe session strictly matches this Quick Payment record (#18).
+     */
+    private function sessionMatchesPayment($payment, $session): bool
+    {
+        if (!$payment || !$session) {
+            return false;
+        }
+        $metadata = isset($session->metadata) ? (array) $session->metadata : [];
+        $expectedAmount = (int) round(((float) $payment->amount) * 100);
+
+        return ($session->payment_status ?? null) === 'paid'
+            && (string) ($metadata['payment_id'] ?? '') === (string) $payment->id
+            && (int) ($session->amount_total ?? 0) === $expectedAmount
+            && strtoupper((string) ($session->currency ?? '')) === strtoupper((string) $payment->currency);
+    }
+
+    /**
      * Store a new quick payment request and initiate Stripe Checkout.
      */
     public function store(Request $request)
@@ -173,11 +190,15 @@ class QuickPaymentController extends Controller
             try {
                 Stripe::setApiKey($secretKey);
                 $session = StripeSession::retrieve($sessionId);
-
-                if ($session && ($session->payment_status === 'paid' || $session->status === 'complete')) {
+                if ($this->sessionMatchesPayment($payment, $session)) {
                     $payment->update([
                         'status' => 'completed',
                         'transaction_id' => $session->payment_intent ?? $session->id,
+                    ]);
+                } else {
+                    Log::warning('Quick Payment verifySession mismatch', [
+                        'payment_id' => $payment->id,
+                        'session_id' => $sessionId,
                     ]);
                 }
             } catch (\Exception $e) {
@@ -235,7 +256,7 @@ class QuickPaymentController extends Controller
         }
 
         if ($event && isset($event->type)) {
-            if ($event->type === 'checkout.session.completed') {
+            if (in_array($event->type, ['checkout.session.completed', 'checkout.session.async_payment_succeeded'], true)) {
                 $session = is_array($event->data) ? (object) ($event->data['object'] ?? []) : $event->data->object;
                 $metadata = isset($session->metadata) ? (array) $session->metadata : [];
                 $paymentId = $metadata['payment_id'] ?? null;
@@ -249,13 +270,28 @@ class QuickPaymentController extends Controller
                     $payment = QuickPayment::find($paymentId);
                 }
 
-                if ($payment) {
-                    $payment->update([
-                        'status' => 'completed',
-                        'transaction_id' => $session->payment_intent ?? $session->id,
-                    ]);
-                    Log::info("Quick Payment #{$payment->id} marked completed via webhook.");
+                if ($payment && $payment->status !== 'completed') {
+                    if ($this->sessionMatchesPayment($payment, $session)) {
+                        $payment->update([
+                            'status' => 'completed',
+                            'transaction_id' => $session->payment_intent ?? $session->id,
+                        ]);
+                        Log::info("Quick Payment #{$payment->id} marked completed via webhook.");
+                    } else {
+                        Log::warning('Quick Payment webhook mismatch — not completed', [
+                            'payment_id' => $payment->id,
+                            'session_id' => $sessionId,
+                            'event_type' => $event->type,
+                            'payment_status' => $session->payment_status ?? null,
+                            'amount_total' => $session->amount_total ?? null,
+                        ]);
+                    }
                 }
+            } elseif ($event->type === 'checkout.session.async_payment_failed') {
+                $session = is_array($event->data) ? (object) ($event->data['object'] ?? []) : $event->data->object;
+                Log::warning('Quick Payment async payment failed', [
+                    'session_id' => $session->id ?? null,
+                ]);
             }
         }
 
@@ -280,8 +316,8 @@ class QuickPaymentController extends Controller
             });
         }
 
-        // Status filter: Default to 'completed' payments only unless 'all' or specific status requested
-        $status = $request->input('status', 'completed');
+        // Status filter: Default to 'all' unless a specific status is requested (#52)
+        $status = $request->input('status', 'all');
         if ($status !== 'all') {
             $query->where('status', $status);
         }
@@ -338,7 +374,7 @@ class QuickPaymentController extends Controller
             });
         }
 
-        $status = $request->input('status', 'completed');
+        $status = $request->input('status', 'all');
         if ($status !== 'all') {
             $query->where('status', $status);
         }

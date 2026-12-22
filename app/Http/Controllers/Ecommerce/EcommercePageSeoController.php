@@ -96,7 +96,7 @@ class EcommercePageSeoController extends Controller
                     'name' => $name,
                     'category' => PageSeoSyncService::inferCategoryFromPath($path),
                     'source_type' => 'auto_discovered',
-                    'meta_title' => "{$name} | {$branding['storeName']}",
+                    'meta_title' => $name,
                     'robots' => PageSeoSyncService::inferRobotsFromPath($path),
                     'schema_type' => 'WebPage',
                     'schema_mode' => 'default',

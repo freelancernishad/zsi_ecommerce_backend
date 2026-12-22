@@ -18,6 +18,7 @@ class Admin extends Authenticatable implements JWTSubject, MustVerifyEmail
         'email',
         'password',
         'username',
+        'role',
         'otp',
         'otp_expires_at',
         'email_verification_hash',
@@ -50,9 +51,20 @@ class Admin extends Authenticatable implements JWTSubject, MustVerifyEmail
             'name' => $this->name,
             'email' => $this->email,
             'username' => $this->username,
+            'role' => $this->roleName(),
             'email_verified' => !is_null($this->email_verified_at),
             "guard" => "admin",
             "model" => Admin::class
         ];
+    }
+
+    public function roleName(): string
+    {
+        return $this->role ?: 'super_admin';
+    }
+
+    public function hasRole(string ...$roles): bool
+    {
+        return in_array($this->roleName(), $roles, true);
     }
 }

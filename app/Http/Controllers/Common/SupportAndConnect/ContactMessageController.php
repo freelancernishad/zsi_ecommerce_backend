@@ -12,6 +12,50 @@ use App\Http\Requests\Common\SupportAndConnect\ContactMessageSendRequest;
 
 class ContactMessageController extends Controller
 {
+    public function accountDeletionRequest(Request $request)
+    {
+        $validated = $request->validate([
+            'email' => 'required|email',
+            'reason' => 'nullable|string|max:100',
+            'comments' => 'nullable|string|max:2000',
+        ]);
+
+        $message = ContactMessage::create([
+            'full_name' => 'Account Deletion Request',
+            'email' => $validated['email'],
+            'subject' => 'Account deletion request' . (!empty($validated['reason']) ? " ({$validated['reason']})" : ''),
+            'message' => $validated['comments'] ?? 'User requested account deletion.',
+        ]);
+
+        try {
+            $admin = (object) [
+                'name' => 'Admin',
+                'email' => env('ADMIN_EMAIL') ?: config('mail.from.address') ?: 'admin@example.com',
+            ];
+            NotificationHelper::sendUserNotification(
+                $admin,
+                "Account deletion requested for {$validated['email']}.",
+                'Account Deletion Request',
+                'ContactMessage',
+                $message->id,
+                'emails.supportAndConnect.admin_received',
+                [
+                    'name' => 'Account Deletion Request',
+                    'email' => $validated['email'],
+                    'subject' => $message->subject,
+                    'user_message' => $message->message,
+                ]
+            );
+        } catch (\Exception $e) {
+            Log::error('Account deletion notification failed: ' . $e->getMessage());
+        }
+
+        return response()->json([
+            'success' => true,
+            'message' => 'Your account deletion request has been received.',
+        ]);
+    }
+
     public function send(ContactMessageSendRequest $request)
     {
 

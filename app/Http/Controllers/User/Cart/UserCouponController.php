@@ -19,6 +19,10 @@ class UserCouponController extends Controller
             'product_amount' => 'required|numeric|min:0',
             'product_ids' => 'nullable|array',
             'product_ids.*' => 'integer',
+            'items' => 'nullable|array',
+            'items.*.product_id' => 'required_with:items|integer',
+            'items.*.variant_id' => 'nullable|integer',
+            'items.*.quantity' => 'required_with:items|integer|min:1',
         ]);
 
         if ($validator->fails()) {
@@ -29,8 +33,7 @@ class UserCouponController extends Controller
             ], 422);
         }
 
-        $code = trim((string) $request->coupon_code);
-        $coupon = Coupon::where('code', $code)->first();
+        $coupon = Coupon::findByCode($request->coupon_code);
 
         if (!$coupon) {
             return response()->json([
@@ -67,6 +70,27 @@ class UserCouponController extends Controller
                 'isError' => true,
                 'Message' => 'This promo code has reached its redemption limit.'
             ], 400);
+        }
+
+        // Per-user limit (null = unlimited, previous behaviour)
+        if ($coupon->per_user_limit) {
+            try {
+                $limitUserId = auth('api')->id() ?? auth()->id();
+            } catch (\Throwable $e) {
+                $limitUserId = null;
+            }
+            if (!$limitUserId) {
+                return response()->json([
+                    'isError' => true,
+                    'Message' => 'Please sign in to use this promo code.'
+                ], 403);
+            }
+            if ($coupon->hasPerUserLimitReached((int) $limitUserId)) {
+                return response()->json([
+                    'isError' => true,
+                    'Message' => 'You have already used this promo code the maximum number of times.'
+                ], 400);
+            }
         }
 
         $productAmount = (float) $request->product_amount;
@@ -117,8 +141,39 @@ class UserCouponController extends Controller
             }
         }
 
+        // H2: for product-restricted coupons the discount base is the
+        // eligible items' subtotal, computed from server prices.
+        $discountBase = $productAmount;
+        if ($productAssociations->count() > 0 && $request->filled('items')) {
+            $eligibleIds = $productAssociations->pluck('item_id')->map(fn ($v) => (int) $v)->all();
+            $discountBase = 0.0;
+            foreach ((array) $request->input('items') as $line) {
+                $pid = (int) ($line['product_id'] ?? 0);
+                if (!in_array($pid, $eligibleIds, true)) {
+                    continue;
+                }
+                $qty = max(1, (int) ($line['quantity'] ?? 1));
+                $unit = 0.0;
+                if (!empty($line['variant_id'])) {
+                    $variant = \App\Models\ProductVariant::where('id', (int) $line['variant_id'])
+                        ->where('product_id', $pid)->first();
+                    if ($variant) {
+                        $unit = (float) (($variant->discount_price ?? 0) > 0 ? $variant->discount_price : $variant->price);
+                    }
+                }
+                if ($unit <= 0) {
+                    $product = \App\Models\Product::find($pid);
+                    if ($product) {
+                        $unit = (float) (($product->sale_price ?? 0) > 0 ? $product->sale_price : $product->price);
+                    }
+                }
+                $discountBase += $unit * $qty;
+            }
+            $discountBase = round($discountBase, 2);
+        }
+
         // Calculate discount
-        $discountAmount = $coupon->getDiscountAmount($productAmount);
+        $discountAmount = $coupon->getDiscountAmount($discountBase);
         $finalAmount = max(0, $productAmount - $discountAmount);
 
         return response()->json([

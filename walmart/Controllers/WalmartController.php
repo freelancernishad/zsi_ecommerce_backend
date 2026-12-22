@@ -367,7 +367,8 @@ class WalmartController extends Controller
         $markupValue = $validated['markup_value']
             ?? $validated['profit_margin_percent']
             ?? (float) ($settings['default_profit_margin'] ?? 20.0);
-        $categoryId = $validated['category_id'] ?? $settings['default_category_id'];
+        // category_id is required by validation above (R5)
+        $categoryId = $validated['category_id'];
         $defaultStock = $validated['default_stock'] ?? (int) ($settings['default_stock'] ?? 20);
         $productStatus = $validated['status'] ?? ($settings['default_status'] ?? 'draft');
         $isSync = (bool) ($validated['sync'] ?? false);

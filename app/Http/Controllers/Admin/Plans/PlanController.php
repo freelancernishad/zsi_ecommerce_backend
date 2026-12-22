@@ -16,24 +16,11 @@ class PlanController extends Controller
     {
         $plans = Plan::orderBy('created_at', 'desc')->get(); 
         
+        // Optional customer auth only. Do NOT fall back to payload 'sub':
+        // an admin token's sub would resolve to the customer sharing that id.
         $user = auth('user')->user();
-        
-        // If no user found via standard auth, try to parse token explicitly (since route is public)
-        // If no user found via standard auth, try to parse token explicitly (since route is public)
-        $token = request()->bearerToken();
-        \Illuminate\Support\Facades\Log::info("Plan list check - Bearer Token: " . ($token ? substr($token, 0, 10) . '...' : 'None'));
-
-        if (!$user && $token) {
-            try {
-                // Explicitly set the token
-                \Tymon\JWTAuth\Facades\JWTAuth::setToken($token);
-                if ($payload = \Tymon\JWTAuth\Facades\JWTAuth::getPayload()) {
-                    $user = \App\Models\User::find($payload->get('sub'));
-                    \Illuminate\Support\Facades\Log::info("Plan list check - User found via token: " . ($user ? $user->id : 'Null'));
-                }
-            } catch (\Exception $e) {
-                \Illuminate\Support\Facades\Log::error("Plan list check - Token parsing failed: " . $e->getMessage());
-            }
+        if ($user && ($user->is_blocked || !$user->is_active)) {
+            $user = null;
         }
         
         $activePlanId = null;

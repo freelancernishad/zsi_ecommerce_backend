@@ -3,7 +3,7 @@ use Illuminate\Support\Facades\Route;
 use App\Http\Middleware\AuthenticateAdmin;
 use App\Http\Controllers\Admin\Orders\OrderController;
 
-Route::prefix('admin/orders')->middleware(AuthenticateAdmin::class)->group(function () {
+Route::prefix('admin/orders')->middleware([AuthenticateAdmin::class, 'admin.role:admin,super_admin'])->group(function () {
     Route::get('/tax-reports', [\App\Http\Controllers\Admin\Reports\AdminTaxReportController::class, 'index']);
     Route::get('/stats', [OrderController::class, 'stats']);
     Route::get('/', [OrderController::class, 'index']);
@@ -14,4 +14,15 @@ Route::prefix('admin/orders')->middleware(AuthenticateAdmin::class)->group(funct
     Route::post('/{id}/refund', [OrderController::class, 'refund']);
     Route::post('/{id}/history', [OrderController::class, 'addStatusHistory']);
     Route::post('/{id}/timeline', [OrderController::class, 'addStatusHistory']);
+});
+
+Route::prefix('admin/returns')->middleware([AuthenticateAdmin::class, 'admin.role:admin,super_admin'])->group(function () {
+    Route::get('/', [\App\Http\Controllers\Admin\Orders\AdminReturnController::class, 'index']);
+    Route::put('/{id}/status', [\App\Http\Controllers\Admin\Orders\AdminReturnController::class, 'updateStatus']);
+});
+
+Route::prefix('admin/reviews')->middleware([AuthenticateAdmin::class, 'admin.role:admin,super_admin'])->group(function () {
+    Route::get('/', [\App\Http\Controllers\Admin\Reviews\AdminReviewController::class, 'index']);
+    Route::put('/{id}/status', [\App\Http\Controllers\Admin\Reviews\AdminReviewController::class, 'updateStatus']);
+    Route::delete('/{id}', [\App\Http\Controllers\Admin\Reviews\AdminReviewController::class, 'destroy']);
 });

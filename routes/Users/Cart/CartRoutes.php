@@ -14,3 +14,7 @@ Route::prefix('user/cart')->middleware(AuthenticateUser::class)->group(function 
 
 Route::post('/user/cart/coupons/validate', [\App\Http\Controllers\User\Cart\UserCouponController::class, 'validateCoupon'])
     ->middleware('throttle:15,1');
+
+// Public on purpose: guest checkout must sync stock too. Read-only, no cart mutation.
+Route::post('/user/cart/stock-check', [CartController::class, 'stockCheck'])
+    ->middleware('throttle:30,1');

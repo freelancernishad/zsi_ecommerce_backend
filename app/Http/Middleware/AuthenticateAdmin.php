@@ -47,6 +47,26 @@ class AuthenticateAdmin
             }
         }
 
+        // M22: cashiers may only use the POS terminal and their own profile.
+        $admin = Auth::guard('admin')->user();
+        $cashierAllowed = $request->is(
+                'api/admin/pos/*',
+                'api/v1/admin/pos/*',
+                'api/auth/admin/me',
+                'api/auth/admin/logout',
+                'api/auth/admin/check-token',
+                'api/auth/admin/session-cookie',
+                'api/auth/admin/profile/update',
+                'api/auth/admin/change-password',
+                'api/admin/profile/*'
+            )
+            // POS category filter needs a read-only categories list.
+            || ($request->isMethod('GET')
+                && $request->is('api/admin/categories', 'api/admin/categories/tree'));
+        if (($admin->role ?? 'super_admin') === 'cashier' && !$cashierAllowed) {
+            return response()->json(['message' => 'Forbidden. Cashier accounts can only use the POS terminal.'], 403);
+        }
+
         return $next($request);
     }
 }

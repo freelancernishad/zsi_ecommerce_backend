@@ -7,6 +7,7 @@ use App\Models\Product;
 use App\Services\RecommendationService;
 use App\Support\SyncClock;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
 
 class ProductController extends Controller
@@ -26,21 +27,21 @@ class ProductController extends Controller
         // Variant-aware search by product name/description AND variant title/options/SKU
         $rawSearchQuery = $request->has('q') ? trim((string) $request->q) : '';
         if ($rawSearchQuery !== '') {
-            $searchTerm = '%' . $rawSearchQuery . '%';
+            $searchTerm = $this->likePattern($rawSearchQuery);
             $tokens = array_values(array_filter(
                 preg_split('/[\s,\/\-]+/', $rawSearchQuery) ?: [],
                 fn($t) => mb_strlen(trim((string) $t)) >= 2
             ));
             $query->where(function ($q) use ($searchTerm, $tokens) {
-                $q->where('name', 'like', $searchTerm)
-                  ->orWhere('description', 'like', $searchTerm)
-                  ->orWhere('short_description', 'like', $searchTerm)
+                $q->whereRaw("name LIKE ? ESCAPE '!'", [$searchTerm])
+                  ->orWhereRaw("description LIKE ? ESCAPE '!'", [$searchTerm])
+                  ->orWhereRaw("short_description LIKE ? ESCAPE '!'", [$searchTerm])
                   ->orWhereHas('variants', function ($vq) use ($searchTerm) {
-                      $vq->where('title', 'like', $searchTerm)
-                         ->orWhere('combination_label', 'like', $searchTerm)
-                         ->orWhere('color', 'like', $searchTerm)
-                         ->orWhere('size', 'like', $searchTerm)
-                         ->orWhere('sku', 'like', $searchTerm);
+                      $vq->whereRaw("title LIKE ? ESCAPE '!'", [$searchTerm])
+                         ->orWhereRaw("combination_label LIKE ? ESCAPE '!'", [$searchTerm])
+                         ->orWhereRaw("color LIKE ? ESCAPE '!'", [$searchTerm])
+                         ->orWhereRaw("size LIKE ? ESCAPE '!'", [$searchTerm])
+                         ->orWhereRaw("sku LIKE ? ESCAPE '!'", [$searchTerm]);
                   });
 
                 // Multi-word variant search (e.g. "Swaddlers Size 3" or "Boean Pink"):
@@ -48,16 +49,16 @@ class ProductController extends Controller
                 if (count($tokens) >= 2 && count($tokens) <= 6) {
                     $q->orWhere(function ($multi) use ($tokens) {
                         foreach ($tokens as $tok) {
-                            $like = '%' . $tok . '%';
+                            $like = $this->likePattern($tok);
                             $multi->where(function ($sub) use ($like) {
-                                $sub->where('name', 'like', $like)
-                                    ->orWhere('tags', 'like', $like)
+                                $sub->whereRaw("name LIKE ? ESCAPE '!'", [$like])
+                                    ->orWhereRaw("tags LIKE ? ESCAPE '!'", [$like])
                                     ->orWhereHas('variants', function ($vq) use ($like) {
-                                        $vq->where('title', 'like', $like)
-                                           ->orWhere('combination_label', 'like', $like)
-                                           ->orWhere('color', 'like', $like)
-                                           ->orWhere('size', 'like', $like)
-                                           ->orWhere('sku', 'like', $like);
+                                        $vq->whereRaw("title LIKE ? ESCAPE '!'", [$like])
+                                           ->orWhereRaw("combination_label LIKE ? ESCAPE '!'", [$like])
+                                           ->orWhereRaw("color LIKE ? ESCAPE '!'", [$like])
+                                           ->orWhereRaw("size LIKE ? ESCAPE '!'", [$like])
+                                           ->orWhereRaw("sku LIKE ? ESCAPE '!'", [$like]);
                                     });
                             });
                         }
@@ -88,11 +89,18 @@ class ProductController extends Controller
             }
         }
 
+        // Effective price = what checkout charges: sale_price when set, else price.
+        // CAST gives the expression numeric affinity: without it, SQLite
+        // compares the string-bound parameter lexicographically
+        // ('100' >= '90' is false) and the filter returns wrong rows.
+        // CAST works the same on MySQL and SQLite; a bare "+ 0" does not
+        // fix SQLite because the expression still has no affinity.
+        $effectivePrice = 'CAST((CASE WHEN sale_price IS NOT NULL AND sale_price > 0 THEN sale_price ELSE price END) AS DECIMAL(12,2))';
         if ($request->has('price_min') && is_numeric($request->price_min)) {
-            $query->where('price', '>=', $request->price_min);
+            $query->whereRaw("{$effectivePrice} >= ?", [(float) $request->price_min]);
         }
         if ($request->has('price_max') && is_numeric($request->price_max)) {
-            $query->where('price', '<=', $request->price_max);
+            $query->whereRaw("{$effectivePrice} <= ?", [(float) $request->price_max]);
         }
 
         if ($request->has('brand') && !empty($request->brand)) {
@@ -115,7 +123,14 @@ class ProductController extends Controller
         }
 
         if ($request->boolean('in_stock')) {
-            $query->where('stock_quantity', '>', 0);
+            $query->where(function ($q) {
+                $q->where('stock_quantity', '>', 0)
+                  ->orWhere('continue_selling', true)
+                  ->orWhereHas('variants', function ($vq) {
+                      $vq->where('available_quantity', '>', 0)
+                         ->orWhere('stock', '>', 0);
+                  });
+            });
         }
 
         if ($request->boolean('is_campaign') || $request->boolean('campaign')) {
@@ -131,9 +146,7 @@ class ProductController extends Controller
                 })
                 // JSON variant_options check
                 ->orWhere(function($qj) use ($colors) {
-                    foreach ($colors as $c) {
-                        $qj->orWhereRaw("JSON_SEARCH(LOWER(variant_options), 'one', ?, NULL, '$[*].values') IS NOT NULL", [strtolower(trim($c))]);
-                    }
+                    $this->applyVariantOptionValues($qj, $colors);
                 });
             });
         }
@@ -147,24 +160,25 @@ class ProductController extends Controller
                 })
                 // JSON variant_options check
                 ->orWhere(function($qj) use ($sizes) {
-                    foreach ($sizes as $s) {
-                        $qj->orWhereRaw("JSON_SEARCH(LOWER(variant_options), 'one', ?, NULL, '$[*].values') IS NOT NULL", [strtolower(trim($s))]);
-                    }
+                    $this->applyVariantOptionValues($qj, $sizes);
                 });
             });
         }
 
-        // Support for other attributes like 'material'
+        // Support for other attributes like 'material' — allowlist only.
+        // Unknown params (utm_source, fbclid, gclid, ...) are ignored so
+        // ad/share links never break or empty the catalog.
         $allParams = $request->all();
         $reserved = ['category', 'brand', 'brand_id', 'color', 'size', 'sort', 'page', 'limit', 'per_page', 'price_min', 'price_max', 'q', 'rating', 'in_stock', 'is_campaign', 'campaign', 'ids', 'deals', 'tenant', 'session_id', 'seed'];
+        $attributeKeys = $this->catalogAttributeKeys();
         foreach ($allParams as $key => $val) {
-            if (in_array($key, $reserved) || empty($val)) continue;
-            
-            $values = array_filter(explode(',', $val));
-            $query->where(function($q) use ($values) {
-                foreach ($values as $v) {
-                    $q->orWhereRaw("JSON_SEARCH(LOWER(variant_options), 'one', ?, NULL, '$[*].values') IS NOT NULL", [strtolower(trim($v))]);
-                }
+            if (in_array($key, $reserved, true) || !is_scalar($val) || trim((string) $val) === '') continue;
+            if (!isset($attributeKeys[strtolower((string) $key)])) continue;
+
+            $values = array_filter(array_map('trim', explode(',', (string) $val)));
+            if (empty($values)) continue;
+            $query->where(function ($q) use ($values) {
+                $this->applyVariantOptionValues($q, $values);
             });
         }
 
@@ -287,8 +301,8 @@ class ProductController extends Controller
                 break;
             case 'newest':         $query->orderBy('created_at', 'desc')->orderBy('id', 'desc'); break;
             case 'oldest':         $query->orderBy('created_at', 'asc')->orderBy('id', 'desc'); break;
-            case 'price_asc':      $query->orderBy('price', 'asc')->orderBy('id', 'desc'); break;
-            case 'price_desc':     $query->orderBy('price', 'desc')->orderBy('id', 'desc'); break;
+            case 'price_asc':      $query->orderByRaw('CAST((CASE WHEN sale_price IS NOT NULL AND sale_price > 0 THEN sale_price ELSE price END) AS DECIMAL(12,2)) ASC')->orderBy('id', 'desc'); break;
+            case 'price_desc':     $query->orderByRaw('CAST((CASE WHEN sale_price IS NOT NULL AND sale_price > 0 THEN sale_price ELSE price END) AS DECIMAL(12,2)) DESC')->orderBy('id', 'desc'); break;
             case 'rating_desc':    $query->orderBy('rating', 'desc')->orderBy('id', 'desc'); break;
             case 'best_selling':   $query->withCount('orderItems')->orderBy('order_items_count', 'desc')->orderBy('id', 'desc'); break;
             case 'recommended':
@@ -316,7 +330,8 @@ class ProductController extends Controller
                 break; 
         }
 
-        $limit   = max(1, min(100, (int) $request->get('limit', 24)));
+        $rawLimit = $request->get('limit', $request->get('per_page', 24));
+        $limit = is_numeric($rawLimit) ? max(1, min(100, (int) $rawLimit)) : 24;
         $products = $query->paginate($limit);
 
         $hiddenFields = [
@@ -368,35 +383,35 @@ class ProductController extends Controller
 
         $rawSearchQuery = $request->has('q') ? trim((string) $request->q) : '';
         if ($rawSearchQuery !== '') {
-            $searchTerm = '%' . $rawSearchQuery . '%';
+            $searchTerm = $this->likePattern($rawSearchQuery);
             $tokens = array_values(array_filter(
                 preg_split('/[\s,\/\-]+/', $rawSearchQuery) ?: [],
                 fn($t) => mb_strlen(trim((string) $t)) >= 2
             ));
             $query->where(function ($q) use ($searchTerm, $tokens) {
-                $q->where('name', 'like', $searchTerm)
-                  ->orWhere('tags', 'like', $searchTerm)
+                $q->whereRaw("name LIKE ? ESCAPE '!'", [$searchTerm])
+                  ->orWhereRaw("tags LIKE ? ESCAPE '!'", [$searchTerm])
                   ->orWhereHas('variants', function ($vq) use ($searchTerm) {
-                      $vq->where('title', 'like', $searchTerm)
-                         ->orWhere('combination_label', 'like', $searchTerm)
-                         ->orWhere('color', 'like', $searchTerm)
-                         ->orWhere('size', 'like', $searchTerm)
-                         ->orWhere('sku', 'like', $searchTerm);
+                      $vq->whereRaw("title LIKE ? ESCAPE '!'", [$searchTerm])
+                         ->orWhereRaw("combination_label LIKE ? ESCAPE '!'", [$searchTerm])
+                         ->orWhereRaw("color LIKE ? ESCAPE '!'", [$searchTerm])
+                         ->orWhereRaw("size LIKE ? ESCAPE '!'", [$searchTerm])
+                         ->orWhereRaw("sku LIKE ? ESCAPE '!'", [$searchTerm]);
                   });
 
                 if (count($tokens) >= 2 && count($tokens) <= 6) {
                     $q->orWhere(function ($multi) use ($tokens) {
                         foreach ($tokens as $tok) {
-                            $like = '%' . $tok . '%';
+                            $like = $this->likePattern($tok);
                             $multi->where(function ($sub) use ($like) {
-                                $sub->where('name', 'like', $like)
-                                    ->orWhere('tags', 'like', $like)
+                                $sub->whereRaw("name LIKE ? ESCAPE '!'", [$like])
+                                    ->orWhereRaw("tags LIKE ? ESCAPE '!'", [$like])
                                     ->orWhereHas('variants', function ($vq) use ($like) {
-                                        $vq->where('title', 'like', $like)
-                                           ->orWhere('combination_label', 'like', $like)
-                                           ->orWhere('color', 'like', $like)
-                                           ->orWhere('size', 'like', $like)
-                                           ->orWhere('sku', 'like', $like);
+                                        $vq->whereRaw("title LIKE ? ESCAPE '!'", [$like])
+                                           ->orWhereRaw("combination_label LIKE ? ESCAPE '!'", [$like])
+                                           ->orWhereRaw("color LIKE ? ESCAPE '!'", [$like])
+                                           ->orWhereRaw("size LIKE ? ESCAPE '!'", [$like])
+                                           ->orWhereRaw("sku LIKE ? ESCAPE '!'", [$like]);
                                     });
                             });
                         }
@@ -407,7 +422,12 @@ class ProductController extends Controller
 
         $products = $query->limit(8)->get();
         $this->alignProductCardsToVariants($products, $rawSearchQuery !== '' ? $rawSearchQuery : null);
-        $products->each(fn($p) => $p->makeHidden(['variant_options', 'continue_selling']));
+        $products->each(fn($p) => $p->makeHidden([
+            'variant_options', 'continue_selling', 'cost_per_item',
+            'sync_markup_type', 'sync_markup_value', 'amazon_url', 'amazon_asin',
+            'aliexpress_url', 'aliexpress_product_id', 'cj_product_id',
+            'walmart_item_id', 'walmart_product_url',
+        ]));
 
         return response()->json([
             'status' => 'success',
@@ -970,6 +990,61 @@ class ProductController extends Controller
                 'max_price' => ceil($maxPrice)
             ]
         ]);
+    }
+
+    /**
+     * Real catalog attribute names, from published products' variant_options
+     * (same source getFilters() uses). Lowercase name => original name.
+     * Anything not in this list (utm_source, fbclid, ...) is ignored.
+     */
+    private function catalogAttributeKeys(): array
+    {
+        return Cache::remember('catalog:attribute-keys', now()->addMinutes(10), function () {
+            $keys = [];
+            Product::where('status', 'published')
+                ->whereNotNull('variant_options')
+                ->pluck('variant_options')
+                ->each(function ($options) use (&$keys) {
+                    if (!is_array($options)) {
+                        return;
+                    }
+                    foreach ($options as $opt) {
+                        $name = trim((string) ($opt['name'] ?? ''));
+                        if ($name !== '') {
+                            $keys[strtolower($name)] = $name;
+                        }
+                    }
+                });
+            return $keys;
+        });
+    }
+
+    /**
+     * Match any of $values inside variant_options values, on MySQL and
+     * SQLite alike (JSON_SEARCH does not exist on SQLite).
+     * Adds orWhere conditions to the given query builder.
+     */
+    private function applyVariantOptionValues($query, array $values): void
+    {
+        $isMysql = DB::connection()->getDriverName() === 'mysql';
+        foreach ($values as $v) {
+            $value = strtolower(trim((string) $v));
+            if ($value === '') {
+                continue;
+            }
+            if ($isMysql) {
+                $query->orWhereRaw("JSON_SEARCH(LOWER(variant_options), 'one', ?, NULL, '$[*].values') IS NOT NULL", [$value]);
+            } else {
+                $escaped = str_replace(['!', '%', '_'], ['!!', '!%', '!_'], $value);
+                $query->orWhereRaw("LOWER(variant_options) LIKE ? ESCAPE '!'", ['%"' . $escaped . '"%']);
+            }
+        }
+    }
+
+    /** Escape LIKE wildcards so user input matches literally (ESCAPE '!'). */
+    private function likePattern(string $value): string
+    {
+        return '%' . str_replace(['!', '%', '_'], ['!!', '!%', '!_'], $value) . '%';
     }
 
     private function getCategoryIdsRecursive($category)

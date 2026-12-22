@@ -14,8 +14,8 @@ class AdminSendResetLinkRequest extends FormRequest
     public function rules(): array
     {
         return [
-            'email' => 'required|email|exists:admins,email',
-            'redirect_url' => 'required|url'
+            'email' => 'required|email',
+            'redirect_url' => 'nullable|url'
         ];
     }
 }

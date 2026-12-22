@@ -13,6 +13,10 @@ $app = Application::configure(basePath: dirname(__DIR__))
     )
     ->withMiddleware(function (Middleware $middleware) {
         $middleware->prepend(\App\Http\Middleware\SwitchTenantDatabase::class);
+        // HttpOnly cookie (user_token/admin_token) -> Bearer header.
+        $middleware->append(\App\Http\Middleware\AttachJwtFromCookie::class);
+        // CSRF guard for cookie-authenticated mutating requests (Origin check).
+        $middleware->append(\App\Http\Middleware\VerifyCookieAuthOrigin::class);
         $middleware->append(\App\Http\Middleware\ApiResponse::class);
         $middleware->append(\App\Http\Middleware\CachePublicApiResponse::class);
         $middleware->append(\App\Http\Middleware\CompressionMiddleware::class);
@@ -24,6 +28,10 @@ $app = Application::configure(basePath: dirname(__DIR__))
         ]);
         $middleware->encryptCookies(except: [
             'admin_token',
+            'user_token',
+        ]);
+        $middleware->alias([
+            'admin.role' => \App\Http\Middleware\RequireAdminRole::class,
         ]);
     })
     ->withExceptions(function (Exceptions $exceptions) {
@@ -70,6 +78,11 @@ $app = Application::configure(basePath: dirname(__DIR__))
 
         $exceptions->render(function (\Throwable $e, $request) {
             if ($request->is('api/*')) {
+                if ($e instanceof \Illuminate\Database\QueryException) {
+                    // Never leak SQL / DB paths to API clients, even with debug on.
+                    \Illuminate\Support\Facades\Log::error('Database error: ' . $e->getMessage());
+                    return response()->json(['message' => 'Server Error'], 500);
+                }
                 return response()->json([
                     'message' => config('app.debug') ? ($e->getMessage() ?: 'Server Error') : 'Server Error',
                 ], 500);

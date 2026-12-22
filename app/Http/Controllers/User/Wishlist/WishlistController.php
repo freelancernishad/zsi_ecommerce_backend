@@ -16,6 +16,7 @@ class WishlistController extends Controller
     public function index()
     {
         $wishlist = Wishlist::where('user_id', Auth::id())
+            ->whereHas('product', fn ($q) => $q->where('status', 'published'))
             ->with(['product.images', 'product.category.parent.parent.parent'])
             ->latest()
             ->get();
@@ -32,7 +33,11 @@ class WishlistController extends Controller
     public function store(Request $request)
     {
         $request->validate([
-            'product_id' => 'required|exists:products,id'
+            'product_id' => [
+                'required',
+                // L13: only published products can be wishlisted.
+                \Illuminate\Validation\Rule::exists('products', 'id')->where('status', 'published'),
+            ],
         ]);
 
         $wishlist = Wishlist::updateOrCreate([

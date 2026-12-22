@@ -4,6 +4,7 @@ namespace App\Http\Controllers\Admin\Coupon;
 
 use App\Models\User;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\DB;
 use App\Models\Coupon\Coupon;
 
 
@@ -21,18 +22,21 @@ class CouponController extends Controller
     public function store(AdminCouponStoreRequest $request)
     {
 
-        $validated = $request->validated();
-        $coupon = Coupon::create($validated);
+        $coupon = DB::transaction(function () use ($request) {
+            $validated = $request->validated();
+            unset($validated['associations']);
+            $coupon = Coupon::create($validated);
 
-        if ($request->has('associations') && !empty($request->associations)) {
-            foreach ($request->associations as $association) {
+            foreach ($request->input('associations', []) as $association) {
                 CouponAssociation::create([
                     'coupon_id' => $coupon->id,
                     'item_id' => $association['item_id'],
                     'item_type' => $association['item_type'],
                 ]);
             }
-        }
+
+            return $coupon;
+        });
 
         return response()->json([
             'message' => 'Coupon created successfully',
@@ -41,9 +45,10 @@ class CouponController extends Controller
     }
 
     // List all coupons
-    public function index()
+    public function index(Request $request)
     {
-        $coupons = Coupon::with('associations')->paginate(10); // Paginated list
+        $perPage = min(max((int) $request->get('per_page', 10), 1), 100);
+        $coupons = Coupon::with('associations')->latest()->paginate($perPage);
         return response()->json($coupons, 200);
     }
 
@@ -52,18 +57,22 @@ class CouponController extends Controller
     {
         $coupon = Coupon::findOrFail($id);
 
-        $coupon->update($request->validated());
+        DB::transaction(function () use ($request, $coupon, $id) {
+            $validated = $request->validated();
+            unset($validated['associations']);
+            $coupon->update($validated);
 
-        if ($request->has('associations')) {
-            CouponAssociation::where('coupon_id', $id)->delete(); // Remove old associations
-            foreach ($request->associations as $association) {
-                CouponAssociation::create([
-                    'coupon_id' => $coupon->id,
-                    'item_id' => $association['item_id'],
-                    'item_type' => $association['item_type'],
-                ]);
+            if ($request->has('associations')) {
+                CouponAssociation::where('coupon_id', $id)->delete(); // Remove old associations
+                foreach ($request->input('associations', []) as $association) {
+                    CouponAssociation::create([
+                        'coupon_id' => $coupon->id,
+                        'item_id' => $association['item_id'],
+                        'item_type' => $association['item_type'],
+                    ]);
+                }
             }
-        }
+        });
 
         return response()->json([
             'message' => 'Coupon updated successfully',
@@ -88,7 +97,7 @@ class CouponController extends Controller
     {
 
         $validated = $request->all();
-        $coupon = Coupon::where('code', $validated['coupon_code'])->first();
+        $coupon = Coupon::findByCode($validated['coupon_code']);
 
         if (!$coupon || !$coupon->is_active) {
             return response()->json(['message' => 'Coupon is invalid or expired'], 400);
@@ -113,6 +122,9 @@ class CouponController extends Controller
                 if (isset($validated['plan_id'])) {
                     $query->where('item_id', $validated['plan_id'])->where('item_type', 'plan');
                 }
+                if (isset($validated['product_id'])) {
+                    $query->where('item_id', $validated['product_id'])->where('item_type', 'product');
+                }
             })
             ->exists();
 
@@ -120,14 +132,8 @@ class CouponController extends Controller
             return response()->json(['message' => 'Coupon is not valid for the provided item'], 400);
         }
 
-        $discount = 0;
-        if ($coupon->type === 'percentage') {
-            $discount = ($validated['order_total'] * $coupon->value) / 100;
-        } elseif ($coupon->type === 'flat') {
-            $discount = $coupon->value;
-        }
-
-        $discounted_total = $validated['order_total'] - $discount;
+        $discount = $coupon->getDiscountAmount((float) $validated['order_total']);
+        $discounted_total = max(0, (float) $validated['order_total'] - $discount);
 
         CouponUsage::create([
             'coupon_id' => $coupon->id,
@@ -147,7 +153,13 @@ class CouponController extends Controller
     {
 
         // Fetch coupon by code
-        $coupon = Coupon::where('code', $request->coupon_code)->first();
+        $coupon = Coupon::findByCode($request->coupon_code);
+
+        if (!$coupon) {
+            return response()->json([
+                'message' => 'Coupon is invalid or expired.',
+            ], 400);
+        }
 
         // Check if the coupon is valid using the model's method
         if (!$coupon->isValid()) {

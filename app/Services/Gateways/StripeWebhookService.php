@@ -8,6 +8,7 @@ use Stripe\Webhook;
 use Stripe\Stripe;
 use Stripe\Exception\SignatureVerificationException;
 use App\Models\StripeLog;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
 
 class StripeWebhookService
@@ -47,7 +48,7 @@ class StripeWebhookService
             'tenant_db' => TenantDatabaseManager::currentDatabase(),
             'signature_present' => !!$sigHeader,
             'payload_length' => strlen($payload),
-            'secret_configured' => $endpointSecret ? 'Yes (starts with ' . substr($endpointSecret, 0, 8) . '...)' : 'No'
+            'secret_configured' => (bool) $endpointSecret
         ]);
 
         try {
@@ -145,16 +146,11 @@ class StripeWebhookService
             $log->update($updateData);
             Log::info("StripeLog updated for session: {$session->id}");
 
-            // Clear database cart items for the user upon successful payment
-            if ($log->user_id) {
-                try {
-                    \App\Models\Cart::where('user_id', $log->user_id)->delete();
-                    Log::info("Backend Cart cleared for user_id {$log->user_id} via checkout.session.completed webhook.");
-                } catch (\Exception $e) {
-                    Log::error("Failed to clear backend cart in webhook: " . $e->getMessage());
-                }
-            }
-            
+            // NOTE: cart is NOT cleared here. A completed session may still be
+            // unpaid (async) or amount-mismatched; the cart is cleared only in
+            // markOrderPaidFromStripe() after the amount check passes and the
+            // order actually transitions to paid.
+
             // Dispatch generic event
             StripePaymentEvent::dispatch($eventType, $session->toArray(), 'success', $log->user_id);
 
@@ -191,20 +187,29 @@ class StripeWebhookService
             StripePaymentEvent::dispatch($eventType, $session->toArray(), 'success');
         }
 
-        // Update matching e-commerce Order even if StripeLog is absent
+        // Update matching e-commerce Order even if StripeLog is absent.
+        // Only an actually-paid session may mark the order paid; an unpaid
+        // (async) session completes first and pays later via
+        // checkout.session.async_payment_succeeded.
         $sessionMetadata = isset($session->metadata) ? (array) (is_object($session->metadata) && method_exists($session->metadata, 'toArray') ? $session->metadata->toArray() : $session->metadata) : [];
         if (empty($sessionMetadata) && $log && is_array($log->meta_data)) {
             $sessionMetadata = $log->meta_data;
         }
-        $this->markOrderPaidFromStripe(
-            $sessionMetadata,
-            $session->payment_intent ?: $session->id,
-            $eventType,
-            [
-                'stripe_session_id' => $session->id ?? null,
-                'stripe_payment_intent_id' => $session->payment_intent ?? null,
-            ]
-        );
+        if (($session->payment_status ?? null) === 'paid') {
+            $this->markOrderPaidFromStripe(
+                $sessionMetadata,
+                $session->payment_intent ?: $session->id,
+                $eventType,
+                [
+                    'stripe_session_id' => $session->id ?? null,
+                    'stripe_payment_intent_id' => $session->payment_intent ?? null,
+                ],
+                isset($session->amount_total) ? (int) $session->amount_total : null,
+                $session->currency ?? null
+            );
+        } else {
+            Log::info("Stripe checkout session {$session->id} completed but payment_status is " . ($session->payment_status ?? 'unknown') . '; order not marked paid yet.');
+        }
     }
 
     protected function handleInvoicePaymentSucceeded($invoice, $eventType)
@@ -310,13 +315,9 @@ class StripeWebhookService
                     $userId = \App\Models\User::where('stripe_id', $paymentIntent->customer)->value('id');
                 }
                 if ($userId) {
-                    try {
-                        \App\Models\Cart::where('user_id', $userId)->delete();
-                        Log::info("Backend Cart cleared for user_id {$userId} via payment_intent.succeeded webhook.");
-                    } catch (\Exception $e) {
-                        Log::error("Failed to clear backend cart in webhook: " . $e->getMessage());
-                    }
-
+                    // NOTE: cart is NOT cleared here; amount verification happens
+                    // in markOrderPaidFromStripe() below, which clears the cart
+                    // only after the order actually transitions to paid.
                     if (!empty($paymentIntent->setup_future_usage)) {
                         $user = \App\Models\User::find($userId);
                         if ($user) {
@@ -343,7 +344,9 @@ class StripeWebhookService
             $eventType,
             [
                 'stripe_payment_intent_id' => $paymentIntent->id ?? null,
-            ]
+            ],
+            (int) ($paymentIntent->amount_received ?? $paymentIntent->amount ?? 0),
+            $paymentIntent->currency ?? null
         );
     }
 
@@ -378,8 +381,15 @@ class StripeWebhookService
 
     /**
      * Mark a matching e-commerce Order as paid/processing from Stripe webhook metadata.
+     *
+     * $paidAmountCents/$paidCurrency are what Stripe actually collected
+     * (session amount_total / intent amount_received, in cents). The order is
+     * marked paid only when that covers the server order total (1-cent
+     * tolerance, same convention as placeOrder/confirmPayment/reconcile).
+     * A null amount fails closed. Callers with no matching order (plan /
+     * subscription purchases) return before the amount check.
      */
-    protected function markOrderPaidFromStripe(array $metadata, ?string $transactionId, string $eventType, array $extraDetails = []): void
+    public function markOrderPaidFromStripe(array $metadata, ?string $transactionId, string $eventType, array $extraDetails = [], ?int $paidAmountCents = null, ?string $paidCurrency = null): void
     {
         $orderId = $metadata['order_id'] ?? null;
         $orderNumber = $metadata['order_number'] ?? null;
@@ -395,21 +405,97 @@ class StripeWebhookService
             return;
         }
 
-        if ($order->payment_status === 'paid') {
+        $transitioned = false;
+        $amountMismatch = null;
+        $blockedCancelled = false;
+        DB::transaction(function () use ($order, $transactionId, $eventType, $extraDetails, $paidAmountCents, $paidCurrency, &$transitioned, &$amountMismatch, &$blockedCancelled) {
+            $locked = \App\Models\Order::whereKey($order->id)->lockForUpdate()->first();
+            if (!$locked) {
+                return;
+            }
+
+            // M12: never resurrect a cancelled/refunded order on payment.
+            // Money may really have arrived -> flag refund_needed + log,
+            // ack the webhook, touch nothing else (no stock/cart/email).
+            $orderState = strtolower((string) ($locked->delivery_status ?: $locked->status));
+            if (in_array($orderState, ['cancelled', 'refunded'], true)
+                || in_array(strtolower((string) $locked->payment_status), ['refunded', 'partially_refunded'], true)) {
+                $details = is_array($locked->payment_details) ? $locked->payment_details : [];
+                if (empty($details['refund_needed'])) {
+                    $details['refund_needed'] = [
+                        'amount' => $paidAmountCents !== null ? round($paidAmountCents / 100, 2) : (float) $locked->total,
+                        'currency' => strtoupper((string) ($paidCurrency ?: 'usd')),
+                        'transaction_id' => $transactionId,
+                        'reason' => 'payment_received_for_cancelled_order',
+                        'source' => 'stripe',
+                        'flagged_at' => now()->toIso8601String(),
+                    ];
+                    $locked->update(['payment_details' => $details]);
+                }
+                $blockedCancelled = true;
+                return;
+            }
+
+            if ($locked->payment_status === 'paid') {
+                if (!$locked->stock_deducted && !$locked->restocked_at) {
+                    app(\App\Services\OrderStockService::class)->deductOnce($locked);
+                }
+                return;
+            }
+            $expectedCents = (int) round(((float) $locked->total) * 100);
+            if ($paidAmountCents === null
+                || $paidAmountCents < max(0, $expectedCents - 1)
+                || ($paidCurrency !== null && strtolower($paidCurrency) !== 'usd')) {
+                $amountMismatch = [
+                    'order_id' => $locked->id,
+                    'order_number' => $locked->order_number,
+                    'expected_cents' => $expectedCents,
+                    'paid_cents' => $paidAmountCents,
+                    'currency' => $paidCurrency,
+                    'event' => $eventType,
+                    'transaction_id' => $transactionId,
+                ];
+                return;
+            }
+            $existingDetails = is_array($locked->payment_details) ? $locked->payment_details : [];
+            $locked->update([
+                'payment_status' => 'paid',
+                'status' => 'processing',
+                'transaction_id' => $transactionId ?: $locked->transaction_id,
+                'payment_details' => array_merge($existingDetails, $extraDetails, [
+                    'stripe_webhook_event' => $eventType,
+                    'paid_at' => now()->toIso8601String(),
+                    'paid_amount_cents' => $paidAmountCents,
+                ]),
+            ]);
+
+            app(\App\Services\OrderStockService::class)->deductOnce($locked);
+            $order->refresh();
+            $transitioned = true;
+        });
+
+        if ($blockedCancelled) {
+            Log::error('Stripe payment received for cancelled/refunded order: refund needed, order NOT resurrected', [
+                'order_id' => $order->id,
+                'order_number' => $order->order_number,
+                'transaction_id' => $transactionId,
+                'paid_cents' => $paidAmountCents,
+                'event' => $eventType,
+            ]);
             return;
         }
 
-        $existingDetails = is_array($order->payment_details) ? $order->payment_details : [];
+        if ($amountMismatch !== null) {
+            // Ack the webhook (handleWebhook still returns 200): retrying the
+            // same event cannot change the paid amount. Order stays unpaid
+            // for manual review / refund of the partial payment.
+            Log::error('Stripe Webhook amount mismatch: order NOT marked paid', $amountMismatch);
+            return;
+        }
 
-        $order->update([
-            'payment_status' => 'paid',
-            'status' => 'processing',
-            'transaction_id' => $transactionId ?: $order->transaction_id,
-            'payment_details' => array_merge($existingDetails, $extraDetails, [
-                'stripe_webhook_event' => $eventType,
-                'paid_at' => now()->toIso8601String(),
-            ]),
-        ]);
+        if (!$transitioned) {
+            return;
+        }
 
         if (class_exists(\App\Models\OrderStatusHistory::class)) {
             try {
@@ -423,9 +509,14 @@ class StripeWebhookService
             }
         }
 
+        // The ONLY cart-clear in the Stripe flow: reached only when the
+        // amount check passed and this call transitioned the order to paid
+        // ($transitioned). Mismatch/unpaid/duplicate deliveries return above
+        // and never touch the cart. Guest orders (no user_id) skip this.
         if ($order->user_id) {
             try {
                 \App\Models\Cart::where('user_id', $order->user_id)->delete();
+                Log::info("Backend Cart cleared for user_id {$order->user_id} after amount-verified Stripe payment ({$eventType}).");
             } catch (\Exception $e) {
                 Log::warning("Failed to clear cart in Stripe webhook: " . $e->getMessage());
             }
@@ -453,7 +544,8 @@ class StripeWebhookService
 
         $intentMetadata = isset($paymentIntent->metadata) ? (array) (is_object($paymentIntent->metadata) && method_exists($paymentIntent->metadata, 'toArray') ? $paymentIntent->metadata->toArray() : $paymentIntent->metadata) : [];
         $order = $this->findOrderFromStripe($intentMetadata, $paymentIntent->id ?? null);
-        if ($order && $order->payment_status === 'pending') {
+        if ($order && $order->payment_status === 'pending'
+            && !in_array(strtolower((string) ($order->delivery_status ?: $order->status)), ['cancelled', 'refunded'], true)) {
             $order->update([
                 'payment_status' => 'processing',
             ]);
@@ -478,7 +570,8 @@ class StripeWebhookService
 
         $intentMetadata = isset($paymentIntent->metadata) ? (array) (is_object($paymentIntent->metadata) && method_exists($paymentIntent->metadata, 'toArray') ? $paymentIntent->metadata->toArray() : $paymentIntent->metadata) : [];
         $order = $this->findOrderFromStripe($intentMetadata, $paymentIntent->id ?? null);
-        if ($order && $order->payment_status !== 'paid') {
+        if ($order && $order->payment_status !== 'paid'
+            && !in_array(strtolower((string) ($order->delivery_status ?: $order->status)), ['cancelled', 'refunded'], true)) {
             $order->update([
                 'payment_status' => 'failed',
             ]);

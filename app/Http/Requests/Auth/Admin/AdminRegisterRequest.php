@@ -18,6 +18,7 @@ class AdminRegisterRequest extends FormRequest
             'email' => 'required|string|email|max:255|unique:admins',
             'password' => 'required|string|min:8|confirmed',
             'verify_url' => 'nullable|url',
+            'role' => 'nullable|string|in:super_admin,admin,cashier',
         ];
     }
 }

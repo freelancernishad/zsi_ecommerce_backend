@@ -47,6 +47,21 @@ class ProductVariant extends Model
         'last_synced_at',
     ];
 
+    protected $hidden = [
+        'cj_vid',
+        'cj_variant_sku',
+        'cj_weight',
+        'amazon_asin',
+        'amazon_variant_sku',
+        'aliexpress_sku_id',
+        'aliexpress_variant_sku',
+        'walmart_variant_id',
+        'walmart_variant_sku',
+        'alibaba_sku_id',
+        'alibaba_variant_sku',
+        'supplier_shipping_cost',
+    ];
+
     protected $casts = [
         'images' => 'array',
     ];

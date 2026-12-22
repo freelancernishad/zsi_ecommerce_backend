@@ -12,6 +12,17 @@ use Illuminate\Support\Facades\DB;
 
 class AdminEcommerceDashboardController extends Controller
 {
+    /**
+     * Month bucket expression that works on both MySQL and SQLite (M21).
+     * Returns a 'YYYY-MM' string; the short month label is derived in PHP.
+     */
+    private function monthKeyExpr(string $column): string
+    {
+        return DB::connection()->getDriverName() === 'sqlite'
+            ? "strftime('%Y-%m', {$column})"
+            : "DATE_FORMAT({$column}, '%Y-%m')";
+    }
+
     public function index(Request $request)
     {
         $period = $request->get('period', 30); // days
@@ -24,8 +35,10 @@ class AdminEcommerceDashboardController extends Controller
         $revenueTrend    = $previousRevenue > 0
             ? round((($currentRevenue - $previousRevenue) / $previousRevenue) * 100, 1) : 0;
 
-        $currentOrders  = Order::where('created_at', '>=', now()->subDays($period))->count();
-        $previousOrders = Order::whereBetween('created_at', [now()->subDays($period * 2), now()->subDays($period)])->count();
+        $currentOrders  = Order::where('payment_status', 'paid')
+            ->where('created_at', '>=', now()->subDays($period))->count();
+        $previousOrders = Order::where('payment_status', 'paid')
+            ->whereBetween('created_at', [now()->subDays($period * 2), now()->subDays($period)])->count();
         $orderTrend     = $previousOrders > 0
             ? round((($currentOrders - $previousOrders) / $previousOrders) * 100, 1) : 0;
 
@@ -34,36 +47,45 @@ class AdminEcommerceDashboardController extends Controller
         $prevUsers   = User::where('role', 'user')->whereBetween('created_at', [now()->subDays($period * 2), now()->subDays($period)])->count();
         $userTrend   = $prevUsers > 0 ? round((($newUsers - $prevUsers) / $prevUsers) * 100, 1) : 0;
 
-        $netProfit = round($currentRevenue * 0.72, 2); // approx 72% margin
+        // COGS = paid order item quantity * current product cost_per_item (#34)
+        $currentCogs = (float) DB::table('order_items')
+            ->join('orders', 'order_items.order_id', '=', 'orders.id')
+            ->join('products', 'order_items.product_id', '=', 'products.id')
+            ->where('orders.payment_status', 'paid')
+            ->where('orders.created_at', '>=', now()->subDays($period))
+            ->sum(DB::raw('order_items.quantity * COALESCE(products.cost_per_item, 0)'));
+        $currentTax = (float) Order::where('payment_status', 'paid')
+            ->where('created_at', '>=', now()->subDays($period))->sum('tax');
+        $netProfit = round($currentRevenue - $currentTax - $currentCogs, 2);
 
         // ── Monthly Statistics Chart ──────────────────────────────────────────
+        $monthKey = $this->monthKeyExpr('created_at');
         $monthlyStats = Order::select(
-                DB::raw("DATE_FORMAT(created_at, '%b') as month"),
-                DB::raw("DATE_FORMAT(created_at, '%Y-%m') as month_key"),
+                DB::raw("{$monthKey} as month_key"),
                 DB::raw("SUM(total) as income"),
                 DB::raw("COUNT(*) as sales")
             )
             ->where('payment_status', 'paid')
             ->where('created_at', '>=', now()->subMonths(12))
-            ->groupBy('month_key', 'month')
+            ->groupBy('month_key')
             ->orderBy('month_key')
             ->get()
             ->map(fn($r) => [
-                'month'  => $r->month,
+                'month'  => \Carbon\Carbon::createFromFormat('Y-m', $r->month_key)->format('M'),
                 'income' => (float) $r->income,
                 'sales'  => (int) $r->sales,
             ]);
 
         // ── Balance Breakdown ─────────────────────────────────────────────────
-        $totalRevenue = Order::where('payment_status', 'paid')->sum('total');
-        $totalTax     = Order::where('payment_status', 'paid')->sum('tax');
-        $expenses     = $totalRevenue * 0.18;
-        $profit       = $totalRevenue - $totalTax - $expenses;
+        $totalRevenue = $currentRevenue;
+        $totalTax     = $currentTax;
+        $expenses     = $currentCogs;
+        $profit       = $netProfit;
 
         $balanceBreakdown = [
-            ['name' => 'Net Profit', 'value' => round($profit, 2),   'color' => '#2563EB'],
-            ['name' => 'Expenses',   'value' => round($expenses, 2), 'color' => '#FBBF24'],
-            ['name' => 'Tax',        'value' => round($totalTax, 2), 'color' => '#F97316'],
+            ['name' => 'Net Profit',   'value' => round(max(0, $profit), 2), 'color' => '#2563EB'],
+            ['name' => 'Product Cost', 'value' => round($expenses, 2),       'color' => '#FBBF24'],
+            ['name' => 'Tax',          'value' => round($totalTax, 2),       'color' => '#F97316'],
         ];
 
         // ── Recent Orders ─────────────────────────────────────────────────────
@@ -142,7 +164,7 @@ class AdminEcommerceDashboardController extends Controller
         // ── Best Rated Products ───────────────────────────────────────────────
         $bestRatedProducts = Product::withCount(['reviews as reviews_count'])
             ->withAvg('reviews as rating', 'rating')
-            ->having('reviews_count', '>', 0)
+            ->whereHas('reviews')
             ->orderByDesc('rating')
             ->orderByDesc('reviews_count')
             ->take(5)
@@ -178,19 +200,29 @@ class AdminEcommerceDashboardController extends Controller
             });
 
         // ── Top Customers ─────────────────────────────────────────────────────
+        $customerKey = DB::connection()->getDriverName() === 'sqlite'
+            ? "COALESCE(NULLIF(shipping_email, ''), 'user:' || user_id)"
+            : "COALESCE(NULLIF(shipping_email, ''), CONCAT('user:', user_id))";
         $topCustomers = Order::where('payment_status', 'paid')
-            ->select('user_id',
+            ->select(
+                DB::raw("{$customerKey} as customer_key"),
+                DB::raw('MAX(user_id) as user_id'),
+                DB::raw('MAX(shipping_email) as shipping_email'),
+                DB::raw('MAX(shipping_first_name) as shipping_first_name'),
+                DB::raw('MAX(shipping_last_name) as shipping_last_name'),
                 DB::raw('COUNT(*) as purchases'),
                 DB::raw('SUM(total) as total_spent')
             )
             ->with('user:id,name')
-            ->groupBy('user_id')
+            ->groupBy('customer_key')
             ->orderByDesc('total_spent')
             ->take(5)
             ->get()
             ->map(fn($o) => [
                 'id'        => $o->user_id,
-                'name'      => $o->user->name ?? 'Unknown',
+                'name'      => $o->user->name
+                    ?? (trim(($o->shipping_first_name ?? '') . ' ' . ($o->shipping_last_name ?? ''))
+                        ?: ($o->shipping_email ?: 'Unknown')),
                 'purchases' => (int) $o->purchases,
                 'total'     => (float) $o->total_spent,
             ]);
@@ -308,9 +340,9 @@ class AdminEcommerceDashboardController extends Controller
                 'categories.name',
                 'categories.image',
                 DB::raw('COUNT(DISTINCT products.id) as products_count'),
-                DB::raw('SUM(CASE WHEN orders.payment_status = "paid" THEN order_items.quantity ELSE 0 END) as total_sold'),
-                DB::raw('SUM(CASE WHEN orders.payment_status = "paid" THEN order_items.quantity * order_items.price ELSE 0 END) as total_revenue'),
-                DB::raw('COUNT(DISTINCT CASE WHEN orders.payment_status = "paid" THEN orders.id ELSE NULL END) as orders_count')
+                DB::raw("SUM(CASE WHEN orders.payment_status = 'paid' THEN order_items.quantity ELSE 0 END) as total_sold"),
+                DB::raw("SUM(CASE WHEN orders.payment_status = 'paid' THEN order_items.quantity * order_items.price ELSE 0 END) as total_revenue"),
+                DB::raw("COUNT(DISTINCT CASE WHEN orders.payment_status = 'paid' THEN orders.id ELSE NULL END) as orders_count")
             )
             ->groupBy('categories.id', 'categories.name', 'categories.image')
             ->orderByDesc('total_revenue')
@@ -378,14 +410,17 @@ class AdminEcommerceDashboardController extends Controller
             ->where('orders.created_at', '>=', now()->subMonths(6))
             ->whereIn('categories.id', $top5Ids)
             ->select(
-                DB::raw("DATE_FORMAT(orders.created_at, '%b') as month"),
-                DB::raw("DATE_FORMAT(orders.created_at, '%Y-%m') as month_key"),
+                DB::raw($this->monthKeyExpr('orders.created_at') . ' as month_key'),
                 'categories.name',
                 DB::raw('SUM(order_items.quantity * order_items.price) as revenue')
             )
-            ->groupBy('month_key', 'month', 'categories.name')
+            ->groupBy('month_key', 'categories.name')
             ->orderBy('month_key')
-            ->get();
+            ->get()
+            ->map(function ($r) {
+                $r->month = \Carbon\Carbon::createFromFormat('Y-m', $r->month_key)->format('M');
+                return $r;
+            });
 
         $performanceOverTime = [];
         $months = $timeData->pluck('month')->unique()->values();
@@ -465,7 +500,7 @@ class AdminEcommerceDashboardController extends Controller
 
         $bestRatedProducts = Product::withCount(['reviews as reviews_count'])
             ->withAvg('reviews as avg_rating', 'rating')
-            ->having('reviews_count', '>', 0)
+            ->whereHas('reviews')
             ->orderByDesc('avg_rating')
             ->orderByDesc('reviews_count')
             ->paginate($limit);

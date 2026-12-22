@@ -5,6 +5,7 @@ namespace App\Http\Controllers\Auth\Admin;
 use App\Models\Admin;
 use App\Mail\VerifyEmail;
 use Illuminate\Support\Str;
+use App\Support\AuthCookie;
 use Illuminate\Http\Request;
 use App\Mail\OtpNotification;
 use Illuminate\Routing\Controller;
@@ -15,7 +16,6 @@ use Illuminate\Support\Facades\Auth;
 use Illuminate\Support\Facades\Hash;
 use Illuminate\Support\Facades\Mail;
 use Illuminate\Support\Facades\Validator;
-use App\Http\Requests\Auth\Admin\AdminVerifyOtpRequest;
 use App\Http\Requests\Auth\Admin\AdminResendVerificationRequest;
 
 class AdminVerificationController extends Controller
@@ -46,7 +46,7 @@ class AdminVerificationController extends Controller
             'tenant_db' => \App\Services\TenantDatabaseManager::currentDatabase(),
         ])->fromUser($admin);
 
-        return response()->json([
+        return AuthCookie::attach(response()->json([
             'message' => 'Email verified successfully.',
             'admin' => [
                 'email' => $admin->email,
@@ -54,64 +54,77 @@ class AdminVerificationController extends Controller
                 'username' => $admin->username ?? null,
                 'email_verified' => true,
             ],
-            'token' => $token
-        ], 200);
+        ], 200), 'admin_token', $token, AuthCookie::adminMinutes());
     }
 
-    public function verifyOtp(AdminVerifyOtpRequest $request)
+    /**
+     * Validate email + OTP for an admin without requiring a session (L12).
+     * Mirrors the customer password-OTP rules: expiry + attempt limit.
+     */
+    private function validateAdminOtp(Request $request): array
     {
+        $validator = Validator::make($request->all(), [
+            'email' => 'required|email',
+            'otp' => 'required|digits:6',
+        ]);
 
-
-        $authAdmin = Auth::guard('admin')->user();
-        if (!$authAdmin) {
-            return response()->json(['message' => 'Unauthorized'], 401);
+        if ($validator->fails()) {
+            return ['errorResponse' => response()->json(['error' => $validator->errors()->first()], 422)];
         }
 
-        $admin = Admin::find($authAdmin->id);
+        $admin = Admin::where('email', $request->input('email'))->first();
 
-        if ($admin->otp_expires_at < now()) {
-            return response()->json(['error' => 'OTP has expired'], 400);
+        if (!$admin || !$admin->otp || !$admin->otp_expires_at || $admin->otp_expires_at < now()) {
+            return ['errorResponse' => response()->json(['error' => 'Invalid or expired OTP code.'], 400)];
         }
 
-        if (Hash::check($request->otp, $admin->otp)) {
-
-            if ($admin->hasVerifiedEmail()) {
-                $token = JWTAuth::fromUser($admin);
-
-                return response()->json([
-                    'message' => 'Email already verified.',
-                    'admin' => [
-                        'email' => $admin->email,
-                        'name' => $admin->name,
-                        'username' => $admin->username ?? null,
-                        'email_verified' => true,
-                    ],
-                    'token' => $token
-                ], 200);
+        if (!Hash::check($request->otp, $admin->otp)) {
+            $attemptKey = 'admin_otp_attempts:' . strtolower($admin->email);
+            $attempts = (int) \Illuminate\Support\Facades\Cache::increment($attemptKey);
+            \Illuminate\Support\Facades\Cache::put($attemptKey, $attempts, now()->addMinutes(15));
+            if ($attempts >= 5) {
+                $admin->otp = null;
+                $admin->otp_expires_at = null;
+                $admin->save();
+                \Illuminate\Support\Facades\Cache::forget($attemptKey);
+                return ['errorResponse' => response()->json(['error' => 'Too many failed attempts. Please request a new OTP.'], 429)];
             }
-
-            $admin->markEmailAsVerified();
-            $admin->otp = null;
-            $admin->otp_expires_at = null;
-            $admin->save();
-
-            $token = JWTAuth::fromUser($admin);
-
-            // Optional: Mail::to($admin->email)->send(new RegistrationSuccessful(['name' => $admin->name]));
-
-            return response()->json([
-                'message' => 'Email verified successfully.',
-                'admin' => [
-                    'email' => $admin->email,
-                    'name' => $admin->name,
-                    'username' => $admin->username ?? null,
-                    'email_verified' => true,
-                ],
-                'token' => $token
-            ], 200);
+            return ['errorResponse' => response()->json(['error' => 'Invalid OTP code.'], 400)];
         }
 
-        return response()->json(['error' => 'Invalid OTP'], 400);
+        \Illuminate\Support\Facades\Cache::forget('admin_otp_attempts:' . strtolower($admin->email));
+
+        return ['admin' => $admin];
+    }
+
+    public function verifyOtp(Request $request)
+    {
+        $check = $this->validateAdminOtp($request);
+        if (isset($check['errorResponse'])) {
+            return $check['errorResponse'];
+        }
+
+        $admin = $check['admin'];
+        $admin->markEmailAsVerified();
+        $admin->otp = null;
+        $admin->otp_expires_at = null;
+        $admin->save();
+
+        $token = JWTAuth::customClaims([
+            'guard' => 'admin',
+            'tenant_db' => \App\Services\TenantDatabaseManager::currentDatabase(),
+        ])->fromUser($admin);
+
+        return AuthCookie::attach(response()->json([
+            'message' => 'Email verified successfully.',
+            'admin' => [
+                'email' => $admin->email,
+                'name' => $admin->name,
+                'username' => $admin->username ?? null,
+                'role' => $admin->role ?? 'super_admin',
+                'email_verified' => true,
+            ],
+        ], 200), 'admin_token', $token, AuthCookie::adminMinutes());
     }
 
     public function resendVerificationLink(AdminResendVerificationRequest $request)
@@ -135,23 +148,33 @@ class AdminVerificationController extends Controller
 
     public function resendOtp(Request $request)
     {
+        $validator = Validator::make($request->all(), [
+            'email' => 'required|email',
+        ]);
 
-        $authAdmin = Auth::guard('admin')->user();
-        if (!$authAdmin) {
-            return response()->json(['message' => 'Unauthorized'], 401);
+        if ($validator->fails()) {
+            return response()->json(['error' => $validator->errors()->first()], 422);
         }
 
-        $admin = Admin::find($authAdmin->id);
-        if (!$admin || $admin->hasVerifiedEmail()) {
-            return response()->json(['message' => 'Email is either already verified or admin does not exist.'], 400);
-        }
-        $otp = random_int(100000, 999999);
-        $admin->otp = Hash::make($otp);
-        $admin->otp_expires_at = now()->addMinutes(5);
-        $admin->save();
-        Mail::to($admin->email)->send(new OtpNotification($otp));
+        $admin = Admin::where('email', $request->input('email'))->first();
 
-        return response()->json(['message' => 'A new OTP has been sent to your email.'], 200);
+        if ($admin && !$admin->hasVerifiedEmail()) {
+            $otp = random_int(100000, 999999);
+            $admin->otp = Hash::make($otp);
+            $admin->otp_expires_at = now()->addMinutes(5);
+            $admin->save();
+            \Illuminate\Support\Facades\Cache::forget('admin_otp_attempts:' . strtolower($admin->email));
+            try {
+                Mail::to($admin->email)->send(new OtpNotification($otp));
+            } catch (\Throwable $e) {
+                Log::error('Failed to resend admin OTP: ' . $e->getMessage());
+            }
+        }
+
+        // Generic response — do not reveal whether the admin exists.
+        return response()->json([
+            'message' => 'If an account exists with that email, a new OTP has been sent.',
+        ], 200);
     }
 
 

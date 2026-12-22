@@ -40,6 +40,13 @@ class AllowedOriginController extends Controller
         return response()->json(['origins'=>$origin], 201);
     }
 
+    public function show($id)
+    {
+        $origin = AllowedOrigin::findOrFail($id);
+
+        return response()->json(['origins' => $origin]);
+    }
+
     /**
      * Update an existing allowed origin.
      *

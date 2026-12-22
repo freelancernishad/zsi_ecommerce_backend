@@ -124,7 +124,7 @@ class AliExpressImportService
                 $diff = round($basePrice - $baseCost, 2);
                 if (abs($diff) < 0.005) {
                     $resolvedMarkupType = 'percentage';
-                    $resolvedMarkupValue = 0.0;
+                    $resolvedMarkupValue = (float) config('aliexpress.default_profit_margin', 20.0);
                 } else {
                     $pct = round(($diff / $baseCost) * 100, 2);
                     $isCleanFixed = abs($diff * 2 - round($diff * 2)) < 0.001;
@@ -139,7 +139,7 @@ class AliExpressImportService
                 }
             } else {
                 $resolvedMarkupType = 'percentage';
-                $resolvedMarkupValue = 0.0;
+                $resolvedMarkupValue = (float) config('aliexpress.default_profit_margin', 20.0);
             }
 
             $costPrice = (float)($aliData['costPrice'] ?? 0);

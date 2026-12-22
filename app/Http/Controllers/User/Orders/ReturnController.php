@@ -47,6 +47,17 @@ class ReturnController extends Controller
             ], 404);
         }
 
+        // M11: returns only for delivered/completed orders.
+        $orderState = strtolower((string) ($order->delivery_status ?: $order->status));
+        $isDelivered = in_array($orderState, ['delivered', 'completed'], true)
+            || strtolower((string) $order->status) === 'completed';
+        if (!$isDelivered) {
+            return response()->json([
+                'status' => 'error',
+                'message' => 'Returns are available only after the order is delivered.',
+            ], 422);
+        }
+
         $orderItem = OrderItem::where('id', $validated['order_item_id'])
             ->where('order_id', $order->id)
             ->first();
@@ -60,7 +71,7 @@ class ReturnController extends Controller
 
         $existing = OrderReturn::where('order_item_id', $orderItem->id)
             ->where('user_id', $userId)
-            ->whereIn('status', ['pending', 'approved'])
+            ->whereIn('status', ['pending', 'approved', 'completed'])
             ->first();
 
         if ($existing) {

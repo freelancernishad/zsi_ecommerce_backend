@@ -6,6 +6,7 @@ use App\Models\Admin;
 
 use App\Mail\VerifyEmail;
 use Illuminate\Support\Str;
+use App\Support\AuthCookie;
 use Illuminate\Http\Request;
 use App\Mail\OtpNotification;
 use Tymon\JWTAuth\Facades\JWTAuth;
@@ -32,6 +33,8 @@ public function register(AdminRegisterRequest $request)
         'name' => $request->name,
         'email' => $request->email,
         'password' => Hash::make($request->password),
+        // Explicit role; default 'admin', never silently super_admin (M22).
+        'role' => $request->input('role', 'admin'),
     ]);
 
     // Generate JWT token
@@ -76,15 +79,15 @@ public function register(AdminRegisterRequest $request)
         }
     }
 
-    return response()->json([
-        'token' => $token,
+    return AuthCookie::attach(response()->json([
         'admin' => [
             'email' => $admin->email,
             'name' => $admin->name,
+            'role' => $admin->role ?? 'super_admin',
             'email_verified' => !is_null($admin->email_verified_at),
         ],
         'message' => $emailMessage,
-    ], 201);
+    ], 201), 'admin_token', $token, AuthCookie::adminMinutes());
 }
 
     /**
@@ -116,13 +119,13 @@ public function register(AdminRegisterRequest $request)
                 $payload = [
                     'email' => $admin->email,
                     'name' => $admin->name,
+                    'role' => $admin->role ?? 'super_admin',
                     'email_verified' => !is_null($admin->email_verified_at),
                 ];
 
-                return response()->json([
-                    'token' => $token,
+                return AuthCookie::attach(response()->json([
                     'admin' => $payload,
-                ], 200);
+                ], 200), 'admin_token', $token, AuthCookie::adminMinutes());
             }
         } catch (JWTException $e) {
             Log::error('JWT Login Error: ' . $e->getMessage());
@@ -176,29 +179,23 @@ public function register(AdminRegisterRequest $request)
      * @return \Illuminate\Http\JsonResponse
      */
     public function logout(Request $request)
-{
-    try {
-        $token = JWTAuth::getToken();
-        if (!$token) {
-            return response()->json([
-                'success' => false,
-                'message' => 'Token not provided.'
-            ], 401);
+    {
+        try {
+            $token = JWTAuth::getToken();
+            if ($token) {
+                JWTAuth::invalidate($token);
+            }
+        } catch (JWTException $e) {
+            // Already invalid/expired/blacklisted — logout must still
+            // clear the cookie instead of trapping the user in the dashboard.
+            Log::warning('Admin logout token invalidation failed: ' . $e->getMessage());
         }
 
-        JWTAuth::invalidate($token);
-
-        return response()->json([
+        return AuthCookie::detach(response()->json([
             'success' => true,
             'message' => 'Logged out successfully.'
-        ], 200);
-    } catch (JWTException $e) {
-        return response()->json([
-            'success' => false,
-            'message' => 'Failed to logout, token invalidation failed: ' . $e->getMessage()
-        ], 500);
+        ], 200), 'admin_token');
     }
-}
      /**
      * Change the password of the authenticated admin.
      *
@@ -243,22 +240,79 @@ public function register(AdminRegisterRequest $request)
      * @param  \Illuminate\Http\Request  $request
      * @return \Illuminate\Http\JsonResponse
      */
+    /**
+     * Exchange a still-refreshable admin token (cookie or Bearer) for a fresh one.
+     */
+    public function refresh(Request $request)
+    {
+        try {
+            $token = $request->bearerToken() ?? $request->cookie('admin_token');
+            if (!$token) {
+                return response()->json(['message' => 'Token not provided.'], 401);
+            }
+            $payload = JWTAuth::manager()->setRefreshFlow()
+                ->decode(new \Tymon\JWTAuth\Token($token));
+            if ($payload->get('guard') !== 'admin' || $payload->get('impersonation')) {
+                return AuthCookie::detach(
+                    response()->json(['message' => 'Session expired. Please log in again.'], 401),
+                    'admin_token'
+                );
+            }
+            $newToken = JWTAuth::setToken($token)->refresh();
+            return AuthCookie::attach(
+                response()->json(['success' => true], 200),
+                'admin_token',
+                $newToken,
+                AuthCookie::adminMinutes()
+            );
+        } catch (JWTException $e) {
+            return AuthCookie::detach(
+                response()->json(['message' => 'Session expired. Please log in again.'], 401),
+                'admin_token'
+            );
+        }
+    }
+
+    /**
+     * One-time migration: turn a legacy Bearer token into the HttpOnly cookie.
+     */
+    public function sessionCookie(Request $request)
+    {
+        $token = $request->bearerToken();
+        if (!$token) {
+            return response()->json(['message' => 'Token not provided.'], 401);
+        }
+        return AuthCookie::attach(
+            response()->json(['success' => true], 200),
+            'admin_token',
+            $token,
+            AuthCookie::adminMinutes()
+        );
+    }
+
     public function checkToken(Request $request)
     {
-        $token = $request->bearerToken(); // Get the token from the Authorization header
+        $token = $request->bearerToken() ?? $request->cookie('admin_token');
 
         if (!$token) {
             return response()->json(['message' => 'Token not provided.'], 400);
         }
 
         try {
-            $admin = JWTAuth::setToken($token)->authenticate();
+            // AuthenticateAdmin middleware already verified this token against
+            // the admin guard. JWTAuth::authenticate() would use the DEFAULT
+            // (web/user) guard and look the admin's id up in the users table,
+            // returning 401 whenever no customer shares that id.
+            $admin = Auth::guard('admin')->user();
 
             if (!$admin) {
                 return response()->json(['message' => 'Token is invalid or admin not found.'], 401);
             }
 
-            return response()->json(["message"=>"Token is valid"], 200);
+            return response()->json([
+                "message" => "Token is valid",
+                "role" => $admin->role ?? 'super_admin',
+            ], 200);
         } catch (\Tymon\JWTAuth\Exceptions\TokenExpiredException $e) {
             return response()->json(['message' => 'Token has expired.'], 401);
         } catch (\Tymon\JWTAuth\Exceptions\TokenInvalidException $e) {

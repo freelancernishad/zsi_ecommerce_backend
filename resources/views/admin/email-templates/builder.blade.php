@@ -528,7 +528,7 @@
     }
 
     async function sendTestEmail() {
-        const email = prompt("Enter email address to send test to:", "{{ auth()->user()->email ?? '' }}");
+        const email = prompt("Enter email address to send test to:", "{{ Auth::guard('admin')->user()->email ?? '' }}");
         if (!email) return;
 
         const subject = document.getElementById('template-subject').value || "Test Email";

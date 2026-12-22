@@ -61,6 +61,30 @@ class ReviewController extends Controller
             ], 422);
         }
 
+        // Prevent duplicate reviews for the same product (#41)
+        $alreadyReviewed = Review::where('user_id', Auth::id())
+            ->where('product_id', $request->product_id)
+            ->exists();
+        if ($alreadyReviewed) {
+            return response()->json([
+                'status' => 'error',
+                'message' => 'You have already reviewed this product.',
+            ], 422);
+        }
+
+        // Verified purchase check: only delivered orders (#41)
+        $hasPurchased = \App\Models\OrderItem::where('product_id', $request->product_id)
+            ->whereHas('order', function ($query) {
+                $query->where('user_id', Auth::id())->where('status', 'delivered');
+            })
+            ->exists();
+        if (!$hasPurchased) {
+            return response()->json([
+                'status' => 'error',
+                'message' => 'You can only review products from your delivered orders.',
+            ], 422);
+        }
+
         try {
             $imageUrls = [];
             if ($request->hasFile('images')) {

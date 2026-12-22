@@ -41,9 +41,39 @@ class ProductController extends Controller
         Cache::store('file')->forget($cacheKey);
     }
 
+    // Admin needs cost/supplier fields visible; mirror of Product::$hidden (#20)
+    private const ADMIN_VISIBLE_PRODUCT_FIELDS = [
+        'cost_per_item', 'sync_markup_type', 'sync_markup_value',
+        'amazon_asin', 'amazon_url', 'aliexpress_product_id', 'aliexpress_url',
+        'aliexpress_store_name', 'cj_product_id', 'cj_spu',
+        'walmart_item_id', 'walmart_product_url', 'walmart_upc',
+        'alibaba_product_id', 'alibaba_url', 'alibaba_supplier_name',
+        'alibaba_moq', 'supplier_shipping_cost',
+    ];
+
+    private const ADMIN_VISIBLE_VARIANT_FIELDS = [
+        'cj_vid', 'cj_variant_sku', 'cj_weight',
+        'amazon_asin', 'amazon_variant_sku',
+        'aliexpress_sku_id', 'aliexpress_variant_sku',
+        'walmart_variant_id', 'walmart_variant_sku',
+        'alibaba_sku_id', 'alibaba_variant_sku',
+        'supplier_shipping_cost',
+    ];
+
+    protected function revealProductForAdmin(Product $product): Product
+    {
+        $product->makeVisible(self::ADMIN_VISIBLE_PRODUCT_FIELDS);
+        if ($product->relationLoaded('variants')) {
+            $product->variants->each(
+                fn ($variant) => $variant->makeVisible(self::ADMIN_VISIBLE_VARIANT_FIELDS)
+            );
+        }
+        return $product;
+    }
+
     public function index(Request $request)
     {
-        $perPage = $request->get('per_page', 8);
+        $perPage = max(1, min(100, (int) $request->get('per_page', 8)));
 
         $query = $this->buildFilteredProductsQuery($request, [
             'category:id,name,slug,parent_id',
@@ -102,7 +132,7 @@ class ProductController extends Controller
             $product->suggested_category = $mismatch['suggested_category'];
             $product->suggested_category_id = $mismatch['suggested_category_id'];
 
-            return $product;
+            return $this->revealProductForAdmin($product);
         });
 
         return response()->json([
@@ -696,7 +726,12 @@ class ProductController extends Controller
     {
         $request->validate([
             'name' => 'required|string|max:255',
-            'price' => 'required|numeric',
+            'price' => 'required|numeric|min:0',
+            'sale_price' => 'nullable|numeric|min:0|lte:price',
+            'original_price' => 'nullable|numeric|min:0',
+            'cost_per_item' => 'nullable|numeric|min:0',
+            'quantity' => 'nullable|integer|min:0',
+            'stock_quantity' => 'nullable|integer|min:0',
             'category_id' => 'required|exists:categories,id',
             'images.*' => 'nullable|image|mimes:jpeg,png,jpg,webp|max:2048',
             'variant_images.*' => 'nullable|image|mimes:jpeg,png,jpg,webp,gif|max:4096',
@@ -783,14 +818,14 @@ class ProductController extends Controller
             
             $product->categories()->sync($allCategoryIds);
 
-            return response()->json(['status' => 'success', 'data' => $product->load(['images', 'variants', 'categories'])]);
+            return response()->json(['status' => 'success', 'data' => $this->revealProductForAdmin($product->load(['images', 'variants', 'categories']))]);
         });
     }
 
     public function show($id)
     {
         $product = Product::with(['category.parent.parent.parent', 'categories', 'images', 'variants', 'reviews.user'])->findOrFail($id);
-        return response()->json(['status' => 'success', 'data' => $product]);
+        return response()->json(['status' => 'success', 'data' => $this->revealProductForAdmin($product)]);
     }
 
     public function update(Request $request, $id)
@@ -798,10 +833,25 @@ class ProductController extends Controller
         $product = Product::findOrFail($id);
 
         $request->validate([
+            'price' => 'sometimes|numeric|min:0',
+            'sale_price' => 'nullable|numeric|min:0',
+            'original_price' => 'nullable|numeric|min:0',
+            'cost_per_item' => 'nullable|numeric|min:0',
+            'quantity' => 'nullable|integer|min:0',
+            'stock_quantity' => 'nullable|integer|min:0',
             'images.*' => 'nullable|image|mimes:jpeg,png,jpg,webp|max:2048',
             'variant_images.*' => 'nullable|image|mimes:jpeg,png,jpg,webp,gif|max:4096',
             'variant_combinations.*.image_file' => 'nullable|image|mimes:jpeg,png,jpg,webp,gif|max:4096',
         ]);
+
+        // L14: sale price must not exceed the effective price on update either.
+        $effectivePrice = $request->has('price') ? (float) $request->price : (float) $product->price;
+        $effectiveSale = $request->has('sale_price') ? $request->sale_price : $product->sale_price;
+        if ($effectiveSale !== null && $effectiveSale !== '' && (float) $effectiveSale > $effectivePrice + 0.005) {
+            throw \Illuminate\Validation\ValidationException::withMessages([
+                'sale_price' => ['Sale price cannot be greater than the price.'],
+            ]);
+        }
 
         return DB::transaction(function () use ($request, $product) {
             $data = $request->except([
@@ -816,6 +866,13 @@ class ProductController extends Controller
 
             if (array_key_exists('brand_id', $data)) {
                 $data['brand_id'] = $data['brand_id'] ?: null;
+            }
+
+            // Safety belt (#20): empty string means unchanged, never wipe cost/markup
+            foreach (['cost_per_item', 'sync_markup_type', 'sync_markup_value'] as $costField) {
+                if (array_key_exists($costField, $data) && $data[$costField] === '') {
+                    unset($data[$costField]);
+                }
             }
 
             // Map frontend 'quantity' to 'stock_quantity' for mass assignment
@@ -900,7 +957,7 @@ class ProductController extends Controller
                 $product->categories()->sync($allCategoryIds);
             }
 
-            return response()->json(['status' => 'success', 'data' => $product->load(['images', 'variants', 'categories'])]);
+            return response()->json(['status' => 'success', 'data' => $this->revealProductForAdmin($product->load(['images', 'variants', 'categories']))]);
         });
     }
 
@@ -944,6 +1001,32 @@ class ProductController extends Controller
         foreach ($variants as $i => $row) {
             if (!isset($files[$i]) && $request->hasFile("variant_combinations.{$i}.image_file")) {
                 $files[$i] = $request->file("variant_combinations.{$i}.image_file");
+            }
+        }
+
+        // L14: reject negative variant stock/price and discount above price.
+        foreach ($variants as $i => $row) {
+            if (!is_array($row)) {
+                continue;
+            }
+            foreach (['qty', 'available_quantity', 'stock'] as $qtyKey) {
+                if (isset($row[$qtyKey]) && is_numeric($row[$qtyKey]) && (float) $row[$qtyKey] < 0) {
+                    throw \Illuminate\Validation\ValidationException::withMessages([
+                        "variant_combinations.{$i}.{$qtyKey}" => ['Variant stock cannot be negative.'],
+                    ]);
+                }
+            }
+            $rowPrice = isset($row['price']) && is_numeric($row['price']) ? (float) $row['price'] : null;
+            if ($rowPrice !== null && $rowPrice < 0) {
+                throw \Illuminate\Validation\ValidationException::withMessages([
+                    "variant_combinations.{$i}.price" => ['Variant price cannot be negative.'],
+                ]);
+            }
+            $rowDiscount = $row['discount_price'] ?? ($row['discount'] ?? null);
+            if ($rowPrice !== null && is_numeric($rowDiscount) && (float) $rowDiscount > $rowPrice + 0.005) {
+                throw \Illuminate\Validation\ValidationException::withMessages([
+                    "variant_combinations.{$i}.discount_price" => ['Variant discount price cannot exceed the variant price.'],
+                ]);
             }
         }
 

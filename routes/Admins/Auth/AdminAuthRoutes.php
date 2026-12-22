@@ -8,10 +8,13 @@ use App\Http\Controllers\Auth\Admin\AdminPasswordResetController;
 
 Route::prefix('auth/admin')->group(function () {
     Route::post('login', [AdminAuthController::class, 'login'])->name('admin.login')->middleware('throttle:15,1');
+    Route::post('refresh', [AdminAuthController::class, 'refresh'])->middleware('throttle:15,1');
+    // Logout must work even with an expired token / stale cookie.
+    Route::post('logout', [AdminAuthController::class, 'logout']);
 
     Route::middleware(AuthenticateAdmin::class)->group(function () { // Applying admin middleware
-        Route::post('register', [AdminAuthController::class, 'register']);
-        Route::post('logout', [AdminAuthController::class, 'logout']);
+        Route::post('register', [AdminAuthController::class, 'register'])->middleware('admin.role:super_admin');
+        Route::post('session-cookie', [AdminAuthController::class, 'sessionCookie']);
         Route::get('me', [AdminAuthController::class, 'me']);
         Route::post('/profile/update', [AdminAuthController::class, 'updateProfile']);
         Route::post('/change-password', [AdminAuthController::class, 'changePassword']);

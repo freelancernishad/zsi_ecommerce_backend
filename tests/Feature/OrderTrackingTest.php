@@ -32,6 +32,7 @@ class OrderTrackingTest extends TestCase
         Config::set('tenants.original_default_database', 'goldenmarkstore_db');
 
         foreach ([
+            'carts',
             'order_status_histories',
             'order_items',
             'orders',
@@ -173,6 +174,16 @@ class OrderTrackingTest extends TestCase
             $table->text('description')->nullable();
             $table->timestamps();
         });
+
+        Schema::create('carts', function (Blueprint $table) {
+            $table->id();
+            $table->unsignedBigInteger('user_id');
+            $table->unsignedBigInteger('product_id');
+            $table->unsignedBigInteger('variant_id')->nullable();
+            $table->json('selected_options')->nullable();
+            $table->integer('quantity')->default(1);
+            $table->timestamps();
+        });
     }
 
     public function test_resolve_tenant_urls_prefers_site_settings_and_ignores_invalid_or_non_storefront_urls(): void
@@ -289,10 +300,12 @@ class OrderTrackingTest extends TestCase
         // Unauthenticated lookup without email is rejected
         $this->getJson('/api/user/orders/ORD-TEST123456')->assertStatus(401);
 
-        // Unauthenticated lookup by order_number + matching email succeeds (including soft-deleted product)
+        // Unauthenticated lookup by order_number + matching email returns summary view without PII (F12)
         $res1 = $this->getJson('/api/user/orders/ORD-TEST123456?email=owner@example.com');
         $res1->assertStatus(200)
-            ->assertJsonPath('data.id', $order->id)
+            ->assertJsonMissingPath('data.id')
+            ->assertJsonMissingPath('data.shipping_email')
+            ->assertJsonMissingPath('data.shipping_street_address')
             ->assertJsonPath('data.order_number', 'ORD-TEST123456')
             ->assertJsonPath('data.items.0.product.name', 'Archived Product');
 
@@ -300,10 +313,10 @@ class OrderTrackingTest extends TestCase
         $this->actingAs($otherUser, 'api');
         $this->getJson('/api/user/orders/%23ord-test123456')->assertStatus(404);
 
-        // Authenticated as a different user WITH matching email resolves tracking
+        // Authenticated as a different user WITH matching email resolves summary tracking (no PII)
         $res2 = $this->getJson('/api/user/orders/%23ord-test123456?email=owner@example.com');
         $res2->assertStatus(200)
-            ->assertJsonPath('data.id', $order->id)
+            ->assertJsonMissingPath('data.id')
             ->assertJsonPath('data.order_number', 'ORD-TEST123456');
 
         // Numeric lookup remains scoped to authenticated user (cannot read another user's order by numeric ID)

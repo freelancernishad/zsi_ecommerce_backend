@@ -1734,6 +1734,8 @@ class AmazonSmartSyncService
                 $totalStock = 0;
                 $minInStockPrice = null;
                 $minAnyPrice = null;
+                $minVariantOriginalPrice = null;
+                $minAnyVariantOriginalPrice = null;
                 $minPositiveCost = null;
 
                 foreach ($product->variants as $variant) {
@@ -1824,9 +1826,11 @@ class AmazonSmartSyncService
                     if ($effectiveVarPrice > 0) {
                         if ($minAnyPrice === null || $effectiveVarPrice < $minAnyPrice) {
                             $minAnyPrice = $effectiveVarPrice;
+                            $minAnyVariantOriginalPrice = max($newVarPrice, $effectiveVarPrice);
                         }
                         if ($newVarStock > 0 && ($minInStockPrice === null || $effectiveVarPrice < $minInStockPrice)) {
                             $minInStockPrice = $effectiveVarPrice;
+                            $minVariantOriginalPrice = max($newVarPrice, $effectiveVarPrice);
                         }
                     }
                 }
@@ -1883,8 +1887,18 @@ class AmazonSmartSyncService
 
             $product->stock_quantity = $newStock;
             $product->price = $newPrice;
-            if ($product->original_price !== null && (float) $product->original_price > 0 && (float) $product->original_price < $newPrice) {
+            $chosenVariantOriginalPrice = $minVariantOriginalPrice ?? $minAnyVariantOriginalPrice ?? null;
+            if ($chosenVariantOriginalPrice !== null) {
+                $product->original_price = max(round($chosenVariantOriginalPrice, 2), $newPrice);
+            } elseif ((float) ($product->original_price ?? 0) < $newPrice) {
                 $product->original_price = $newPrice;
+            }
+            if ((float) ($product->original_price ?? 0) > 0 && $newPrice / (float) $product->original_price < 0.3) {
+                Log::warning('Suspicious discount after Amazon sync', [
+                    'product_id' => $product->id,
+                    'price' => $newPrice,
+                    'original_price' => $product->original_price,
+                ]);
             }
             if ($suppCost > 0) {
                 $product->cost_per_item = $suppCost;
@@ -2706,6 +2720,26 @@ class AmazonSmartSyncService
                 }
             }
 
+            // Recompute remaining unsynced variants from what actually synced (R3)
+            $syncedNow = array_map(
+                fn ($a) => strtoupper(trim((string) $a)),
+                array_keys($asinDataMap)
+            );
+            $stillUnsynced = [];
+            foreach ($product->variants as $v) {
+                $va = strtoupper(trim((string) ($v->amazon_asin ?: $parentAsin)));
+                if ($va === '' || in_array($va, $syncedNow, true)) {
+                    continue;
+                }
+                if (Cache::has("{$tenant}_detail_view_asin_recent_{$product->id}_{$va}")) {
+                    continue;
+                }
+                if (!empty($v->last_synced_at) && SyncClock::isFresh($v->last_synced_at, $cooldownHours)) {
+                    continue;
+                }
+                $stillUnsynced[] = $va;
+            }
+            $remainingAfter = count(array_unique($stillUnsynced));
             $allDone = $remainingAfter === 0;
             $updateRes = $this->applyVariantPriceStockMap($product, $asinDataMap, $config, $allDone);
             $this->ensureVariantGalleryImages($product, $variant->fresh() ?? $variant, $config);
@@ -4941,6 +4975,8 @@ class AmazonSmartSyncService
 
             $minInStockPrice = null;
             $minAnyPrice = null;
+            $minVariantOriginalPrice = null;
+            $minAnyVariantOriginalPrice = null;
 
             if ($hasVariants) {
                 $hasVariantLastSyncedCol = \Illuminate\Support\Facades\Schema::hasColumn('product_variants', 'last_synced_at');
@@ -5005,9 +5041,11 @@ class AmazonSmartSyncService
                     if ($effectiveVarPrice > 0) {
                         if ($minAnyPrice === null || $effectiveVarPrice < $minAnyPrice) {
                             $minAnyPrice = $effectiveVarPrice;
+                            $minAnyVariantOriginalPrice = max($newVarPrice, $effectiveVarPrice);
                         }
                         if ($newVarStock > 0 && ($minInStockPrice === null || $effectiveVarPrice < $minInStockPrice)) {
                             $minInStockPrice = $effectiveVarPrice;
+                            $minVariantOriginalPrice = max($newVarPrice, $effectiveVarPrice);
                         }
                     }
 
@@ -5054,8 +5092,18 @@ class AmazonSmartSyncService
 
             $product->stock_quantity = $newStock;
             $product->price = $newPrice;
-            if ($product->original_price !== null && (float) $product->original_price > 0 && (float) $product->original_price < $newPrice) {
+            $chosenVariantOriginalPrice = $minVariantOriginalPrice ?? $minAnyVariantOriginalPrice ?? null;
+            if ($chosenVariantOriginalPrice !== null) {
+                $product->original_price = max(round($chosenVariantOriginalPrice, 2), $newPrice);
+            } elseif ((float) ($product->original_price ?? 0) < $newPrice) {
                 $product->original_price = $newPrice;
+            }
+            if ((float) ($product->original_price ?? 0) > 0 && $newPrice / (float) $product->original_price < 0.3) {
+                Log::warning('Suspicious discount after Amazon sync', [
+                    'product_id' => $product->id,
+                    'price' => $newPrice,
+                    'original_price' => $product->original_price,
+                ]);
             }
             if ($suppCost > 0) {
                 $product->cost_per_item = $suppCost;

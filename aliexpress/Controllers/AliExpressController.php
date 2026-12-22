@@ -181,7 +181,7 @@ class AliExpressController extends Controller
     {
         $request->validate([
             'product_id_or_url' => 'required|string',
-            'profit_margin_percent' => 'nullable|numeric|min:-99',
+            'profit_margin_percent' => 'nullable|numeric|min:0|max:500',
             'markup_type' => 'nullable|string|in:percentage,fixed',
             'category_id' => 'required|exists:categories,id',
             'default_stock' => 'nullable|integer|min:1',
@@ -189,9 +189,9 @@ class AliExpressController extends Controller
         ]);
 
         try {
-            $profitMargin = $request->has('profit_margin_percent')
-                ? (float)$request->input('profit_margin_percent')
-                : 0.0;
+            $profitMargin = $request->filled('profit_margin_percent')
+                ? (float) $request->input('profit_margin_percent')
+                : (float) config('aliexpress.default_profit_margin', 20.0);
             $markupType = (string)$request->input('markup_type', 'percentage');
 
             $categoryId = $request->input('category_id') ? (int)$request->input('category_id') : null;
@@ -228,7 +228,7 @@ class AliExpressController extends Controller
         $request->validate([
             'product_ids_or_urls' => 'required|array|min:1',
             'product_ids_or_urls.*' => 'required|string',
-            'profit_margin_percent' => 'nullable|numeric|min:-99',
+            'profit_margin_percent' => 'nullable|numeric|min:0|max:500',
             'markup_type' => 'nullable|string|in:percentage,fixed',
             'category_id' => 'required|exists:categories,id',
             'default_stock' => 'nullable|integer|min:1',
@@ -237,7 +237,9 @@ class AliExpressController extends Controller
         ]);
 
         $items = $request->input('product_ids_or_urls');
-        $profitMargin = $request->has('profit_margin_percent') ? (float)$request->input('profit_margin_percent') : 0.0;
+        $profitMargin = $request->filled('profit_margin_percent')
+            ? (float) $request->input('profit_margin_percent')
+            : (float) config('aliexpress.default_profit_margin', 20.0);
         $markupType = (string)$request->input('markup_type', 'percentage');
         $categoryId = $request->input('category_id') ? (int)$request->input('category_id') : null;
         $defaultStock = $request->input('default_stock') ? (int)$request->input('default_stock') : 50;

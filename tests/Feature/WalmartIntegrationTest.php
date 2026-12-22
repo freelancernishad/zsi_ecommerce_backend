@@ -526,6 +526,7 @@ class WalmartIntegrationTest extends TestCase
             'product_ids_or_urls' => ['900001', '900002'],
             'markup_type' => 'percentage',
             'markup_value' => 10,
+            'category_id' => Category::where('slug', 'electronics')->value('id'),
             'sync' => true,
         ]);
 

@@ -34,6 +34,33 @@ class TaxController extends Controller
         return response()->json(['status' => 'success', 'data' => Tax::findOrFail($id)]);
     }
 
+    public function update(Request $request, $id)
+    {
+        $tax = Tax::findOrFail($id);
+
+        $validated = $request->validate([
+            'country' => 'sometimes|string',
+            'state' => 'sometimes|string',
+            'tax_rate' => 'sometimes|numeric|min:0|max:100',
+        ]);
+
+        $country = $validated['country'] ?? $tax->country;
+        $state = $validated['state'] ?? $tax->state;
+        $duplicate = Tax::where('country', $country)
+            ->where('state', $state)
+            ->where('id', '!=', $tax->id)
+            ->exists();
+        if ($duplicate) {
+            throw \Illuminate\Validation\ValidationException::withMessages([
+                'state' => ['A tax rate already exists for this country and state.'],
+            ]);
+        }
+
+        $tax->update($validated);
+
+        return response()->json(['status' => 'success', 'data' => $tax]);
+    }
+
     public function destroy($id)
     {
         Tax::findOrFail($id)->delete();

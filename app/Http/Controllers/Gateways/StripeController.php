@@ -24,69 +24,90 @@ class StripeController extends Controller
     }
 
     /**
+     * Resolve the payable order for a gateway session from server-side data only.
+     *
+     * Both order_id and order_number must be sent and must match the same row:
+     * order_number (ORD- + 10 random chars, generated in placeOrder) is the
+     * guest's proof of ownership, since these routes are public for guest
+     * checkout. A logged-in user may only pay their own order. Returns
+     * [Order|null, JsonResponse|null] — exactly one element is non-null.
+     */
+    private function resolvePayableOrder(Request $request, $user): array
+    {
+        $orderId = $request->input('order_id');
+        $orderNumber = $request->input('order_number');
+        if (!$orderId || !$orderNumber) {
+            return [null, response()->json(['error' => 'order_id and order_number are required.'], 422)];
+        }
+
+        $order = \App\Models\Order::where('id', $orderId)
+            ->where('order_number', $orderNumber)
+            ->first();
+        if (!$order || ($user && $order->user_id && (int) $order->user_id !== (int) $user->id)) {
+            return [null, response()->json(['error' => 'Order not found.'], 404)];
+        }
+        if (!in_array($order->payment_status, ['pending', 'unpaid'], true)) {
+            return [null, response()->json(['error' => 'Order is not awaiting payment.'], 409)];
+        }
+
+        return [$order, null];
+    }
+
+    /**
      * Create a Checkout Session.
      */
     public function checkout(Request $request)
     {
         $user = auth('api')->user() ?? Auth::user();
-        $items = $request->input('items', []); // Format: [['price_data' => [...], 'quantity' => 1]]
-        $shippingCost = (float) $request->input('shipping_cost', 0);
-        $taxAmount = (float) $request->input('tax', $request->input('tax_amount', 0));
-        $discountAmount = (float) $request->input('discount', 0);
+        [$order, $error] = $this->resolvePayableOrder($request, $user);
+        if ($error) {
+            return $error;
+        }
 
-        if ($shippingCost > 0) {
-            $items[] = [
-                'price_data' => [
-                    'currency' => 'usd',
-                    'product_data' => [
-                        'name' => 'Shipping Fee',
-                    ],
-                    'unit_amount' => (int) round($shippingCost * 100),
+        // Amount comes only from the server-computed order total
+        // (subtotal - coupon discount + shipping + tax, set in placeOrder).
+        // Client-sent items/shipping_cost/tax/discount are ignored entirely.
+        $amountCents = (int) round(((float) $order->total) * 100);
+        if ($amountCents < 50) {
+            return response()->json(['error' => 'Order total is below the minimum chargeable amount.'], 422);
+        }
+        $items = [[
+            'price_data' => [
+                'currency' => 'usd',
+                'product_data' => [
+                    'name' => 'Order ' . $order->order_number,
                 ],
-                'quantity' => 1,
-            ];
-        }
+                'unit_amount' => $amountCents,
+            ],
+            'quantity' => 1,
+        ]];
 
-        if ($taxAmount > 0) {
-            $items[] = [
-                'price_data' => [
-                    'currency' => 'usd',
-                    'product_data' => [
-                        'name' => 'Sales Tax',
-                    ],
-                    'unit_amount' => (int) round($taxAmount * 100),
-                ],
-                'quantity' => 1,
-            ];
-        }
-
-        $extraParams = [];
-        if ($discountAmount > 0) {
-            try {
-                $coupon = \Stripe\Coupon::create([
-                    'amount_off' => (int) round($discountAmount * 100),
-                    'currency' => 'usd',
-                    'duration' => 'once',
-                    'name' => 'Order Discount',
-                ]);
-                $extraParams['discounts'] = [['coupon' => $coupon->id]];
-            } catch (\Exception $e) {
-                \Illuminate\Support\Facades\Log::warning("Stripe Checkout coupon creation failed: " . $e->getMessage());
-            }
-        }
-
-        $successUrl = $request->input('success_url', url('/payment/success'));
-        $cancelUrl = $request->input('cancel_url', url('/payment/cancel'));
+        $allowedHost = parse_url((string) config('app.frontend_url'), PHP_URL_HOST);
+        $safeUrl = function ($url, $fallback) use ($allowedHost) {
+            return (is_string($url) && $allowedHost && parse_url($url, PHP_URL_HOST) === $allowedHost)
+                ? $url
+                : $fallback;
+        };
+        $successUrl = $safeUrl($request->input('success_url'), url('/payment/success'));
+        $cancelUrl = $safeUrl($request->input('cancel_url'), url('/payment/cancel'));
         $saveCard = $request->boolean('save_card', false);
 
-        $metadata = is_array($request->input('metadata')) ? $request->input('metadata') : [];
-        if ($request->filled('order_id')) {
-            $metadata['order_id'] = (string) $request->input('order_id');
-        }
-        if ($request->filled('order_number')) {
-            $metadata['order_number'] = (string) $request->input('order_number');
+        // Metadata is built server-side; client metadata is never trusted
+        // (it could otherwise point the webhook at a different order).
+        $metadata = [
+            'order_id' => (string) $order->id,
+            'order_number' => (string) $order->order_number,
+            'email' => (string) ($order->shipping_email ?? ''),
+            'name' => trim(($order->shipping_first_name ?? '') . ' ' . ($order->shipping_last_name ?? '')),
+        ];
+        if ($user) {
+            $metadata['user_id'] = (string) $user->id;
         }
         $metadata = array_merge($metadata, TenantDatabaseManager::metadataForCurrentTenant($request));
+
+        // Coupon discount is already inside the order total; a Stripe
+        // promotion code must not reduce amount_total below the order total.
+        $extraParams = ['allow_promotion_codes' => false];
 
         try {
             $session = $this->stripeService->createCheckoutSession($user, $items, $successUrl, $cancelUrl, $saveCard, $metadata, $extraParams);
@@ -134,9 +155,14 @@ class StripeController extends Controller
      */
     public function cancelSubscription(Request $request)
     {
-        $subscriptionId = $request->input('subscription_id');
+        $user = $this->resolveAuthenticatedUser();
+        $subscriptionId = (string) $request->input('subscription_id');
 
         try {
+            $sub = \Stripe\Subscription::retrieve($subscriptionId);
+            if (!$user || !$user->stripe_id || $sub->customer !== $user->stripe_id) {
+                return response()->json(['error' => 'Not allowed'], 403);
+            }
             $this->stripeService->cancelSubscription($subscriptionId);
             return response()->json(['message' => 'Subscription canceled successfully']);
         } catch (\Exception $e) {
@@ -150,20 +176,26 @@ class StripeController extends Controller
     public function paymentIntent(Request $request)
     {
         $user = $this->resolveAuthenticatedUser();
-        $amount = $request->input('amount');
-        $currency = $request->input('currency', 'usd');
-        $metadata = is_array($request->input('metadata')) ? $request->input('metadata') : [];
-        if ($request->filled('email') && empty($metadata['email'])) {
-            $metadata['email'] = (string) $request->input('email');
+        [$order, $error] = $this->resolvePayableOrder($request, $user);
+        if ($error) {
+            return $error;
         }
-        if ($request->filled('name') && empty($metadata['name'])) {
-            $metadata['name'] = (string) $request->input('name');
+
+        // Amount/currency come only from the server-computed order total.
+        // Client-sent amount/currency/metadata are ignored entirely.
+        $amount = (int) round(((float) $order->total) * 100);
+        if ($amount < 50) {
+            return response()->json(['error' => 'Order total is below the minimum chargeable amount.'], 422);
         }
-        if ($request->filled('order_id')) {
-            $metadata['order_id'] = (string) $request->input('order_id');
-        }
-        if ($request->filled('order_number')) {
-            $metadata['order_number'] = (string) $request->input('order_number');
+        $currency = 'usd';
+        $metadata = [
+            'order_id' => (string) $order->id,
+            'order_number' => (string) $order->order_number,
+            'email' => (string) ($order->shipping_email ?? ''),
+            'name' => trim(($order->shipping_first_name ?? '') . ' ' . ($order->shipping_last_name ?? '')),
+        ];
+        if ($user) {
+            $metadata['user_id'] = (string) $user->id;
         }
         $metadata = array_merge($metadata, TenantDatabaseManager::metadataForCurrentTenant($request));
         $successUrl = $request->input('success_url', url('/payment/success'));
@@ -197,12 +229,16 @@ class StripeController extends Controller
         $data = (array) $request->input('data', []);
         unset($data['amount'], $data['currency'], $data['customer']);
 
+        if (!$user || !str_starts_with($id, 'pi_')) {
+            return response()->json(['error' => 'Not allowed'], 403);
+        }
+
         try {
-            if ($user && $user->stripe_id && str_starts_with($id, 'pi_')) {
-                $pi = \Stripe\PaymentIntent::retrieve($id);
-                if (!empty($pi->customer) && $pi->customer !== $user->stripe_id) {
-                    return response()->json(['error' => 'Not allowed'], 403);
-                }
+            $pi = \Stripe\PaymentIntent::retrieve($id);
+            $ownsByCustomer = $user->stripe_id && !empty($pi->customer) && $pi->customer === $user->stripe_id;
+            $ownsByMetadata = isset($pi->metadata->user_id) && (string) $pi->metadata->user_id === (string) $user->id;
+            if (!$ownsByCustomer && !$ownsByMetadata) {
+                return response()->json(['error' => 'Not allowed'], 403);
             }
             if (!empty($data)) {
                 $this->stripeService->updatePaymentIntent($id, $data);
@@ -405,7 +441,20 @@ class StripeController extends Controller
      */
     public function getPaymentDetails($sessionId)
     {
+        $user = $this->resolveAuthenticatedUser();
+        if (!$user) {
+            return response()->json(['error' => 'Not allowed'], 403);
+        }
+
         try {
+            $session = \Stripe\Checkout\Session::retrieve($sessionId);
+            $ownsByCustomer = $user->stripe_id && !empty($session->customer) && $session->customer === $user->stripe_id;
+            $ownsByMetadata = (isset($session->metadata->user_id) && (string) $session->metadata->user_id === (string) $user->id)
+                || (isset($session->metadata->email) && strcasecmp((string) $session->metadata->email, (string) $user->email) === 0);
+            if (!$ownsByCustomer && !$ownsByMetadata) {
+                return response()->json(['error' => 'Not allowed'], 403);
+            }
+
             $details = $this->stripeService->retrieveSessionPaymentDetails($sessionId);
             return response()->json(['data' => $details]);
         } catch (\Exception $e) {

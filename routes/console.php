@@ -151,5 +151,12 @@ Schedule::command('products:index-image-signatures --all-tenants')
     ->appendOutputTo(storage_path('logs/image_signature_index.log'))
     ->name('auto-index-product-image-signatures');
 
+// Stripe charge <-> order reconciliation safety net (#13)
+Schedule::command('orders:reconcile-stripe --all-tenants --fix')
+    ->dailyAt('03:30')
+    ->withoutOverlapping()
+    ->appendOutputTo(storage_path('logs/stripe_reconcile.log'))
+    ->name('reconcile-stripe-orders');
+
 
 

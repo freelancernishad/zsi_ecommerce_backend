@@ -1,9 +1,7 @@
 <?php
 
 use Illuminate\Support\Facades\Route;
-use App\Http\Controllers\User\AddressManagement\AddressController;
 use App\Http\Controllers\User\Management\UserPaymentMethodController;
-use App\Http\Controllers\User\UserManagement\UserController;
 
 // Load SystemSettingsRoutes
 if (file_exists($SystemSettingsRoutes = __DIR__.'/Common/SystemSettingsRoutes.php')) {
@@ -243,13 +241,7 @@ if (file_exists($AmazonSyncRoutes = __DIR__.'/Admins/Settings/AmazonSyncRoutes.p
     require $AmazonSyncRoutes;
 }
 
-    Route::group(['prefix' => 'user', 'middleware' => 'auth:api'], function () {
-        Route::put('/profile', [UserController::class, 'updateProfile']);
-        Route::get('/addresses', [AddressController::class, 'index']);
-        Route::post('/addresses', [AddressController::class, 'store']);
-        Route::put('/addresses/{id}', [AddressController::class, 'update']);
-        Route::delete('/addresses/{id}', [AddressController::class, 'destroy']);
-        
+    Route::group(['prefix' => 'user', 'middleware' => \App\Http\Middleware\AuthenticateUser::class], function () {
         Route::get('/payment-methods', [UserPaymentMethodController::class, 'index']);
         Route::post('/payment-methods', [UserPaymentMethodController::class, 'store']);
         Route::put('/payment-methods/{id}', [UserPaymentMethodController::class, 'update']);
@@ -257,7 +249,7 @@ if (file_exists($AmazonSyncRoutes = __DIR__.'/Admins/Settings/AmazonSyncRoutes.p
     });
 
 // Admin Dashboard & Quick Payments API (Authenticated Admin only)
-Route::middleware([\App\Http\Middleware\AttachJwtFromCookie::class, \App\Http\Middleware\AuthenticateAdmin::class])->group(function () {
+Route::middleware([\App\Http\Middleware\AttachJwtFromCookie::class, \App\Http\Middleware\AuthenticateAdmin::class, 'admin.role:admin,super_admin'])->group(function () {
     Route::get('/admin/dashboard/stats', [\App\Http\Controllers\Admin\AdminEcommerceDashboardController::class, 'index']);
     Route::get('/admin/dashboard/overview', [\App\Http\Controllers\Admin\AdminEcommerceDashboardController::class, 'index']);
     Route::get('/admin/dashboard/category-analytics', [\App\Http\Controllers\Admin\AdminEcommerceDashboardController::class, 'categoryAnalytics']);

@@ -88,6 +88,27 @@ class Product extends Model
         'supplier_shipping_cost',
     ];
 
+    protected $hidden = [
+        'cost_per_item',
+        'sync_markup_type',
+        'sync_markup_value',
+        'amazon_asin',
+        'amazon_url',
+        'aliexpress_product_id',
+        'aliexpress_url',
+        'aliexpress_store_name',
+        'cj_product_id',
+        'cj_spu',
+        'walmart_item_id',
+        'walmart_product_url',
+        'walmart_upc',
+        'alibaba_product_id',
+        'alibaba_url',
+        'alibaba_supplier_name',
+        'alibaba_moq',
+        'supplier_shipping_cost',
+    ];
+
     public function brand()
     {
         return $this->belongsTo(Brand::class);

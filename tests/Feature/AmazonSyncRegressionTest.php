@@ -13,6 +13,22 @@ class AmazonSyncRegressionTest extends TestCase
 {
     use RefreshDatabase;
 
+    protected function setUp(): void
+    {
+        parent::setUp();
+        \Illuminate\Support\Facades\Storage::fake('local');
+
+        // Mock AmazonCustomScraperService so tests never hit live scraper API (R3)
+        $customScraper = $this->createMock(\Amazon\Services\AmazonCustomScraperService::class);
+        $customScraper->method('getBaseUrl')->willReturn('https://amazon-scraper-api.invalid');
+        $customScraper->method('fullResyncProduct')->willThrowException(
+            new \Exception('CAPTCHA page detected while scraping Amazon (test double)')
+        );
+        $customScraper->method('fetchPriceStock')->willReturn(['results' => []]);
+        $customScraper->method('fetchVariantGalleryImages')->willReturn([]);
+        $this->app->instance(\Amazon\Services\AmazonCustomScraperService::class, $customScraper);
+    }
+
     public function test_sync_import_does_not_fail_with_unknown_column_last_sync_variant_changes_when_price_updates(): void
     {
         // Exercises the EXACT code path that previously threw:
@@ -292,7 +308,9 @@ class AmazonSyncRegressionTest extends TestCase
 
         $this->assertSame(200, $pollResp->getStatusCode());
         $this->assertTrue($pollJson['success']);
-        $this->assertSame('completed', $pollJson['data']['job']['status']);
+        $this->assertSame('stale_snapshot', $pollJson['data']['job']['status']);
+        $this->assertSame('stored_snapshot', $pollJson['data']['job']['source']);
+        $this->assertTrue($pollJson['data']['job']['stale_snapshot']);
         $this->assertSame(55, $pollJson['data']['job']['synced_count']);
         $this->assertSame(0, $pollJson['data']['job']['pending_count']);
         $this->assertEmpty($pollJson['data']['job']['failed_variants']);
@@ -363,7 +381,9 @@ class AmazonSyncRegressionTest extends TestCase
 
         // Worker restart resumes from persisted JSON state and completes remaining 3 variants
         $afterBatch2 = $jobService->processNextBatch($product->id, null, 5, 10.0);
-        $this->assertSame('completed', $afterBatch2['status']);
+        $this->assertSame('stale_snapshot', $afterBatch2['status']);
+        $this->assertSame('stored_snapshot', $afterBatch2['source']);
+        $this->assertTrue($afterBatch2['stale_snapshot']);
         $this->assertSame(5, $afterBatch2['synced_count']);
         $this->assertSame(0, $afterBatch2['pending_count']);
         $this->assertSame(5, $product->fresh()->variants()->count());
@@ -428,9 +448,10 @@ class AmazonSyncRegressionTest extends TestCase
         $pollResp = $controller->productSyncStatus($pollReq, $product->id);
         $pollJson = $pollResp->getData(true);
 
-        $this->assertSame('completed', $pollJson['data']['job']['status']);
+        $this->assertSame('stale_snapshot', $pollJson['data']['job']['status']);
+        $this->assertSame('stored_snapshot', $pollJson['data']['job']['source']);
         $this->assertSame(3, $pollJson['data']['job']['synced_count']);
-        $this->assertNotNull($product->fresh()->amazon_synced_at);
+        $this->assertNull($product->fresh()->amazon_synced_at);
     }
 
     /**
@@ -519,7 +540,8 @@ class AmazonSyncRegressionTest extends TestCase
         // Poll completes all 5 variants cleanly
         $pollReq = \Illuminate\Http\Request::create("/api/admin/settings/inventory-sync/product-status/{$product->id}", 'GET', ['tick' => '1']);
         $pollJson = $controller->productSyncStatus($pollReq, $product->id)->getData(true);
-        $this->assertSame('completed', $pollJson['data']['job']['status']);
+        $this->assertSame('stale_snapshot', $pollJson['data']['job']['status']);
+        $this->assertSame('stored_snapshot', $pollJson['data']['job']['source']);
         $this->assertSame(5, $pollJson['data']['job']['synced_count']);
     }
 
@@ -574,9 +596,10 @@ class AmazonSyncRegressionTest extends TestCase
 
         $pollReq = \Illuminate\Http\Request::create("/api/admin/settings/inventory-sync/product-status/{$product->id}", 'GET', ['tick' => '1']);
         $pollJson = $controller->productSyncStatus($pollReq, $product->id)->getData(true);
-        $this->assertSame('completed', $pollJson['data']['job']['status']);
+        $this->assertSame('stale_snapshot', $pollJson['data']['job']['status']);
         $this->assertSame('stored_snapshot', $pollJson['data']['job']['source']);
         $this->assertSame(3, $pollJson['data']['job']['synced_count']);
+        $this->assertTrue(\Carbon\Carbon::parse($product->fresh()->amazon_synced_at)->lessThan(now()->subDays(9)));
     }
 
     /**

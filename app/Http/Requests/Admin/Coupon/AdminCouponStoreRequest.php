@@ -11,16 +11,43 @@ class AdminCouponStoreRequest extends FormRequest
         return true;
     }
 
+    protected function prepareForValidation(): void
+    {
+        if ($this->has('code')) {
+            $this->merge(['code' => \App\Models\Coupon\Coupon::normalizeCode((string) $this->input('code'))]);
+        }
+    }
+
     public function rules(): array
     {
         $id = $this->route('id');
         return [
-            'code' => 'required|string|unique:coupons,code' . ($id ? ',' . $id : ''),
+            'code' => [
+                'required',
+                'string',
+                'unique:coupons,code' . ($id ? ',' . $id : ''),
+                function ($attribute, $value, $fail) {
+                    $blocked = ['MAX95', 'TEST94', 'SIHABTEST'];
+                    if (in_array(strtoupper(trim((string) $value)), $blocked, true)) {
+                        $fail('This coupon code is blocked.');
+                    }
+                },
+            ],
             'type' => 'required|string|in:percentage,flat',
-            'value' => 'required|numeric|min:0',
+            'value' => [
+                'required',
+                'numeric',
+                'min:0',
+                function ($attribute, $value, $fail) {
+                    if ($this->input('type') === 'percentage' && $value > 90) {
+                        $fail('Percentage coupon cannot exceed 90%.');
+                    }
+                },
+            ],
             'valid_from' => 'required|date',
             'valid_until' => 'required|date|after:valid_from',
-            'usage_limit' => 'nullable|integer|min:0',
+            'usage_limit' => 'required|integer|min:1',
+            'per_user_limit' => 'nullable|integer|min:1',
             'min_amount' => 'nullable|numeric|min:0',
             'max_amount' => 'nullable|numeric|min:0',
             'is_active' => 'required|boolean',

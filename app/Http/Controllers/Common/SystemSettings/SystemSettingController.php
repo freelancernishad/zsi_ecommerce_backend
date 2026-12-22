@@ -13,9 +13,48 @@ use App\Http\Requests\Common\SystemSettingStoreRequest;
 
 class SystemSettingController extends Controller
 {
+    private const SECRET_KEY_PATTERN = '/(password|passwd|secret|credential|access_key|api_key|app_key|private|token|webhook|bearer|signature|auth_key|signing_key|encryption_key|license_key)/i';
+
+    // F4: Identifiers / public keys that must stay visible in the admin UI.
+    private const NON_SECRET_KEYS = [
+        'stripe_publishable_key',
+        'recaptcha_site_key',
+        'aws_access_key_id',
+        'apple_key_id',
+        'apple_team_id',
+        'google_client_id',
+        'apple_client_id',
+        'paypal_client_id',
+    ];
+
+    private static function isSecretKey(string $key): bool
+    {
+        $k = strtolower(trim($key));
+        if (in_array($k, self::NON_SECRET_KEYS, true)) {
+            return false;
+        }
+        // Non-secret suffixes (webhook_url, token_expiry, *_enabled, ...) stay
+        // visible unless the name itself says secret/credential/private/etc.
+        if (
+            preg_match('/(_url|_uri|_expiry|_expires_at|_ttl|_enabled|_mode)$/', $k)
+            && !preg_match('/(secret|password|passwd|credential|bearer|private|access_key)/', $k)
+        ) {
+            return false;
+        }
+        return preg_match(self::SECRET_KEY_PATTERN, $k) === 1;
+    }
+
     public function index()
     {
-        $settings = SystemSetting::all()->pluck('value', 'key');
+        $rawSettings = SystemSetting::all()->pluck('value', 'key')->toArray();
+        $settings = [];
+        foreach ($rawSettings as $key => $value) {
+            if (self::isSecretKey((string) $key)) {
+                $settings['has_' . $key] = !empty($value);
+                continue;
+            }
+            $settings[$key] = $value;
+        }
         return response()->json($settings);
     }
 
@@ -24,6 +63,10 @@ class SystemSettingController extends Controller
         $settingsData = $request->all();
 
         foreach ($settingsData as $setting) {
+            // F4: Never overwrite stored secrets with blank values
+            if (self::isSecretKey((string) ($setting['key'] ?? '')) && trim((string) ($setting['value'] ?? '')) === '') {
+                continue;
+            }
             // Update the setting in the database and clear the cache automatically
             SystemSetting::setValue($setting['key'], $setting['value']);
         }
@@ -88,6 +131,16 @@ class SystemSettingController extends Controller
         }
 
         $settings = array_merge($systemSettings, $siteSettings);
+
+        // #38: never leak placeholder example apple_redirect_uri to the storefront.
+        $appleRedirectUri = strtolower(trim((string) ($settings['apple_redirect_uri'] ?? '')));
+        if (
+            $appleRedirectUri !== ''
+            && (str_contains($appleRedirectUri, 'your-storefront-domain')
+                || preg_match('#^https?://[^/]+\.example(/|$)#', $appleRedirectUri))
+        ) {
+            $settings['apple_redirect_uri'] = '';
+        }
 
         return response()->json($settings);
     }
