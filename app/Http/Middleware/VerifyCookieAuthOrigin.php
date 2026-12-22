@@ -45,12 +45,24 @@ class VerifyCookieAuthOrigin
 
     /**
      * Normalise to "scheme://host[:port]" or return null when unusable (including "*").
+     * Bare domains without a scheme (e.g. "admin.everythingpet.org") are normalised
+     * using https:// (or http:// for localhost / 127.0.0.1).
      */
     public static function normaliseOrigin(string $value): ?string
     {
         $value = trim($value);
         if ($value === '' || $value === '*') {
             return null;
+        }
+
+        // If no scheme is present, treat bare hostname[:port] as https:// (http:// for local).
+        if (!str_contains($value, '://')) {
+            if (!preg_match('/^[A-Za-z0-9.-]+(?::\d{1,5})?(?:\/.*)?$/', $value)) {
+                return null;
+            }
+            $hostOnly = strtolower(explode(':', explode('/', $value)[0])[0]);
+            $defaultScheme = in_array($hostOnly, ['localhost', '127.0.0.1'], true) ? 'http' : 'https';
+            $value = $defaultScheme . '://' . $value;
         }
 
         $parts = parse_url($value);

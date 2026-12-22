@@ -7,6 +7,40 @@ use Symfony\Component\HttpFoundation\Cookie;
 
 class AuthCookie
 {
+    /**
+     * Cookie domain for the current request host.
+     *
+     * Multi-tenant: each store's api.* subdomain maps to its own parent
+     * domain (config/tenants.php "cookie_domains"). The legacy global
+     * AUTH_COOKIE_DOMAIN is honoured only when it suffix-matches the
+     * request host (or on localhost dev), because a browser silently
+     * rejects a cookie whose Domain does not match the response host.
+     * Unknown hosts get a host-only cookie instead of an invalid one.
+     */
+    public static function resolveDomain(): ?string
+    {
+        $host = strtolower((string) request()->getHost());
+
+        $map = (array) config('tenants.cookie_domains', []);
+        if (isset($map[$host])) {
+            return $map[$host];
+        }
+
+        $configured = config('auth_cookie.domain');
+        if (is_string($configured) && $configured !== '') {
+            $suffix = ltrim(strtolower($configured), '.');
+            if (
+                $host === $suffix ||
+                str_ends_with($host, '.' . $suffix) ||
+                in_array($host, ['localhost', '127.0.0.1'], true)
+            ) {
+                return $configured;
+            }
+        }
+
+        return null;
+    }
+
     public static function make(string $name, string $token, int $minutes): Cookie
     {
         return cookie(
@@ -14,7 +48,7 @@ class AuthCookie
             $token,
             $minutes,
             '/',
-            config('auth_cookie.domain'),
+            self::resolveDomain(),
             config('auth_cookie.secure'),
             true,   // httpOnly — JavaScript cannot read it
             false,  // raw
@@ -29,7 +63,7 @@ class AuthCookie
             '',
             -1,
             '/',
-            config('auth_cookie.domain'),
+            self::resolveDomain(),
             config('auth_cookie.secure'),
             true,
             false,
@@ -48,30 +82,15 @@ class AuthCookie
     }
 
     /**
-     * Expire every variant of the cookie (host-only AND configured-domain).
-     * Browsers keep both when the cookie domain setting changed between
-     * deploys, and the stale duplicate is what traps users in a login
-     * redirect loop. Clearing only one variant does not break the loop.
+     * Expire every variant of the cookie (host-only, resolved tenant domain,
+     * and legacy configured domain). Browsers keep multiple variants when
+     * the cookie domain setting changed between deploys, and a stale
+     * duplicate can trap users in a login redirect loop.
      */
     public static function detachAll(JsonResponse $response, string $name): JsonResponse
     {
-        $domains = [null, config('auth_cookie.domain')];
-
-        // Legacy cleanup: earlier deploys scoped the cookie to the API
-        // host's parent domain. Expire that variant too so a stale
-        // duplicate cannot shadow the new host-only session. Only
-        // suffix-matching domains can be expired from this host.
-        $host = strtolower((string) request()->getHost());
-        foreach (['.goldenmarkstore.com'] as $legacy) {
-            if (str_ends_with($host, $legacy)) {
-                $domains[] = $legacy;
-            }
-        }
-
+        $domains = [null, self::resolveDomain(), config('auth_cookie.domain')];
         foreach (array_unique($domains, SORT_REGULAR) as $domain) {
-            if ($domain === '') {
-                continue;
-            }
             $response->withCookie(cookie(
                 $name, '', -1, '/', $domain,
                 config('auth_cookie.secure'), true, false,

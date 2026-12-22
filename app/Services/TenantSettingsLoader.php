@@ -66,12 +66,20 @@ class TenantSettingsLoader
     {
         $dbKey = TenantDatabaseManager::currentDatabase() ?: 'default';
 
+        // Load CORS origins BEFORE system_settings so a settings failure cannot
+        // prevent the origin whitelist from being configured.
+        self::configureCorsSettings($dbKey);
+
         try {
             $settings = Cache::rememberForever(self::settingsCacheKey($dbKey), function () {
                 return SystemSetting::all()->pluck('value', 'key');
             });
 
             foreach ($settings as $key => $value) {
+                // Never let a DB settings row overwrite CORS configuration.
+                if (is_string($key) && str_starts_with($key, 'cors.')) {
+                    continue;
+                }
                 Config::set($key, $value);
             }
 
@@ -92,8 +100,6 @@ class TenantSettingsLoader
                 self::configureJwtSettings($settings);
                 self::configureTwilioSettings($settings);
             }
-
-            self::configureCorsSettings($dbKey);
         } catch (QueryException $e) {
             Log::error('Error loading system settings: ' . $e->getMessage());
         } catch (\Throwable $e) {
@@ -321,9 +327,10 @@ class TenantSettingsLoader
                         return '';
                     }
                     $origin = trim($origin);
-                    return $origin === '*'
-                        ? '*'
-                        : (\App\Http\Middleware\VerifyCookieAuthOrigin::normaliseOrigin($origin) ?? '');
+                    if ($origin === '' || $origin === '*') {
+                        return '';
+                    }
+                    return \App\Http\Middleware\VerifyCookieAuthOrigin::normaliseOrigin($origin) ?? '';
                 })
                 ->filter()
                 ->unique()
