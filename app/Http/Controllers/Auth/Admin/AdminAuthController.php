@@ -79,7 +79,7 @@ public function register(AdminRegisterRequest $request)
         }
     }
 
-    return AuthCookie::attach(response()->json([
+    return AuthCookie::attachFresh(response()->json([
         'admin' => [
             'email' => $admin->email,
             'name' => $admin->name,
@@ -123,7 +123,7 @@ public function register(AdminRegisterRequest $request)
                     'email_verified' => !is_null($admin->email_verified_at),
                 ];
 
-                return AuthCookie::attach(response()->json([
+                return AuthCookie::attachFresh(response()->json([
                     'admin' => $payload,
                 ], 200), 'admin_token', $token, AuthCookie::adminMinutes());
             }
@@ -191,7 +191,7 @@ public function register(AdminRegisterRequest $request)
             Log::warning('Admin logout token invalidation failed: ' . $e->getMessage());
         }
 
-        return AuthCookie::detach(response()->json([
+        return AuthCookie::detachAll(response()->json([
             'success' => true,
             'message' => 'Logged out successfully.'
         ], 200), 'admin_token');
@@ -253,7 +253,7 @@ public function register(AdminRegisterRequest $request)
             $payload = JWTAuth::manager()->setRefreshFlow()
                 ->decode(new \Tymon\JWTAuth\Token($token));
             if ($payload->get('guard') !== 'admin' || $payload->get('impersonation')) {
-                return AuthCookie::detach(
+                return AuthCookie::detachAll(
                     response()->json(['message' => 'Session expired. Please log in again.'], 401),
                     'admin_token'
                 );
@@ -266,7 +266,7 @@ public function register(AdminRegisterRequest $request)
                 AuthCookie::adminMinutes()
             );
         } catch (JWTException $e) {
-            return AuthCookie::detach(
+            return AuthCookie::detachAll(
                 response()->json(['message' => 'Session expired. Please log in again.'], 401),
                 'admin_token'
             );
@@ -282,7 +282,7 @@ public function register(AdminRegisterRequest $request)
         if (!$token) {
             return response()->json(['message' => 'Token not provided.'], 401);
         }
-        return AuthCookie::attach(
+        return AuthCookie::attachFresh(
             response()->json(['success' => true], 200),
             'admin_token',
             $token,
@@ -306,7 +306,10 @@ public function register(AdminRegisterRequest $request)
             $admin = Auth::guard('admin')->user();
 
             if (!$admin) {
-                return response()->json(['message' => 'Token is invalid or admin not found.'], 401);
+                return AuthCookie::detachAll(
+                    response()->json(['message' => 'Token is invalid or admin not found.'], 401),
+                    'admin_token'
+                );
             }
 
             return response()->json([
@@ -314,11 +317,20 @@ public function register(AdminRegisterRequest $request)
                 "role" => $admin->role ?? 'super_admin',
             ], 200);
         } catch (\Tymon\JWTAuth\Exceptions\TokenExpiredException $e) {
-            return response()->json(['message' => 'Token has expired.'], 401);
+            return AuthCookie::detachAll(
+                response()->json(['message' => 'Token has expired.'], 401),
+                'admin_token'
+            );
         } catch (\Tymon\JWTAuth\Exceptions\TokenInvalidException $e) {
-            return response()->json(['message' => 'Token is invalid.'], 401);
+            return AuthCookie::detachAll(
+                response()->json(['message' => 'Token is invalid.'], 401),
+                'admin_token'
+            );
         } catch (\Tymon\JWTAuth\Exceptions\JWTException $e) {
-            return response()->json(['message' => 'Token is missing or invalid.'], 401);
+            return AuthCookie::detachAll(
+                response()->json(['message' => 'Token is missing or invalid.'], 401),
+                'admin_token'
+            );
         }
     }
 

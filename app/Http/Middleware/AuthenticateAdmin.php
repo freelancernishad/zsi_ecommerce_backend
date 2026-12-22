@@ -3,6 +3,7 @@
 namespace App\Http\Middleware;
 
 // use App\Models\TokenBlacklist; // Import your TokenBlacklist model
+use App\Support\AuthCookie;
 use Closure;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Auth;
@@ -29,7 +30,12 @@ class AuthenticateAdmin
         // Check if the user is authenticated
         if (!Auth::guard('admin')->check()) {
             if ($request->expectsJson()) {
-                return response()->json(['message' => 'Unauthorized'], 401);
+                $response = response()->json(['message' => 'Unauthorized'], 401);
+                // Stale/expired/blacklisted cookie: expire it server-side so
+                // the browser stops replaying it into a login loop.
+                return $request->cookie('admin_token')
+                    ? AuthCookie::detachAll($response, 'admin_token')
+                    : $response;
             }
             return redirect()->route('admin.login.view');
         }
@@ -40,10 +46,16 @@ class AuthenticateAdmin
                 $tokenTenant = \Tymon\JWTAuth\Facades\JWTAuth::parseToken()->getPayload()->get('tenant_db');
                 $currentDb = \App\Services\TenantDatabaseManager::currentDatabase();
                 if (!$tokenTenant || ($currentDb && $tokenTenant !== $currentDb)) {
-                    return response()->json(['message' => 'Unauthorized (tenant mismatch)'], 401);
+                    return AuthCookie::detachAll(
+                        response()->json(['message' => 'Unauthorized (tenant mismatch)'], 401),
+                        'admin_token'
+                    );
                 }
             } catch (\Throwable $e) {
-                return response()->json(['message' => 'Unauthorized'], 401);
+                return AuthCookie::detachAll(
+                    response()->json(['message' => 'Unauthorized'], 401),
+                    'admin_token'
+                );
             }
         }
 
