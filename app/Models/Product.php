@@ -17,6 +17,9 @@ class Product extends Model
         'supplier_unavailable_at' => 'datetime',
     ];
 
+    /** Every place a product can come from; each has its own tax switch in Admin > Tax Rates. */
+    public const TAX_SOURCES = ['manual', 'cj', 'shopify', 'amazon', 'walmart', 'aliexpress', 'alibaba'];
+
     protected $fillable = [
         'name',
         'slug',
