@@ -122,11 +122,14 @@ class CjImportService
             $resolvedMarkupValue = 0.0;
         }
 
+        // Default margin only for new products: a re-import keeps the markup the product has.
+        $hasMarkup = ($existing && ((!empty($existing->sync_markup_type) && $existing->sync_markup_value !== null) || ((float) $existing->cost_per_item > 0 && (float) $existing->price > 0)));
+        if ($resolvedMarkupValue <= 0 && !$hasMarkup) { $resolvedMarkupType = 'percentage'; $db = \App\Models\SiteSetting::getValue('default_markup_percent', 20); $resolvedMarkupValue = is_numeric($db) && (float) $db > 0 ? (float) $db : 20.0; }
         return DB::transaction(function () use ($cjData, $resolvedMarkupType, $resolvedMarkupValue, $categoryId, $existing) {
             $costPrice = $this->parsePrice($cjData['sellPrice'] ?? 0);
-            $salePrice = ($resolvedMarkupType === 'fixed')
-                ? round(max(0, $costPrice + $resolvedMarkupValue), 2)
-                : round(max(0, $costPrice * (1 + ($resolvedMarkupValue / 100))), 2);
+            $salePrice = $costPrice <= 0 ? 0.0 : (($resolvedMarkupType === 'fixed')
+                ? round(max(0.01, $costPrice + $resolvedMarkupValue), 2)
+                : round(max(0.01, $costPrice * (1 + ($resolvedMarkupValue / 100))), 2));
 
             $pid = $cjData['pid'] ?? '';
             $productName = $cjData['productNameEn'] ?? $cjData['productName'] ?? ('cj-product-' . $pid);
@@ -163,12 +166,16 @@ class CjImportService
             // Build JSON variant options array for storefront selectors
             $variantOptions = $this->buildVariantOptions($cjData);
             $shortDesc = $this->extractCleanShortDescription($cjData['description'] ?? '');
+            if (!$existing) \App\Services\ProductDuplicateGuard::assertNotDuplicate($productName, 'cj_product_id', $pid);
+            $cjDescription = \App\Services\ProductDescriptionFallback::ensure($productName,
+                (strlen(trim(strip_tags((string) ($cjData['description'] ?? '')))) >= 30 || !$existing) ? ($cjData['description'] ?? '') : $existing->description);
+            $cjStatus = (\App\Services\ProductDuplicateGuard::isPlaceholderName($productName) || $salePrice <= 0) ? 'draft' : ($existing?->status ?: 'published');
 
             // Create or Update Product
             $cjPayload = [
                 'name' => $cjData['productNameEn'] ?? $cjData['productName'] ?? 'CJ Product',
                 'slug' => $slug,
-                'description' => $cjData['description'] ?? '',
+                'description' => $cjDescription,
                 'short_description' => $shortDesc,
                 'price' => $salePrice,
                 'original_price' => $salePrice,
@@ -179,7 +186,7 @@ class CjImportService
                 'stock_quantity' => $totalStock,
                 'category_id' => $targetCategoryId,
                 'brand_id' => null,
-                'status' => $existing?->status ?: 'published',
+                'status' => $cjStatus,
                 'weight' => (float) ($cjData['productWeight'] ?? 0),
                 'weight_unit' => $cjData['productUnit'] ?? 'g',
                 'variant_options' => $variantOptions,
@@ -257,8 +264,8 @@ class CjImportService
                 foreach ($cjData['variants'] as $v) {
                     $variantCost = $this->parsePrice($v['variantSellPrice'] ?? 0);
                     $variantPrice = ($resolvedMarkupType === 'fixed')
-                        ? round(max(0, $variantCost + $resolvedMarkupValue), 2)
-                        : round(max(0, $variantCost * (1 + ($resolvedMarkupValue / 100))), 2);
+                        ? round(max(0.01, $variantCost + $resolvedMarkupValue), 2)
+                        : round(max(0.01, $variantCost * (1 + ($resolvedMarkupValue / 100))), 2);
 
                     $vStock = 0;
                     foreach (['stock', 'variantStandardQuantity', 'storageNum', 'inventoryNum'] as $stockKey) {

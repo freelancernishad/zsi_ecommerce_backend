@@ -11,6 +11,10 @@ use Illuminate\Support\Facades\Cache;
 class CategoryMismatchDetector
 {
     public const CACHE_KEY = 'admin_category_mismatch_map_v8';
+    public static function cacheKey(): string {
+        $db = class_exists(TenantDatabaseManager::class) ? TenantDatabaseManager::currentDatabase() : 'default';
+        return self::CACHE_KEY . ':' . preg_replace('/[^a-zA-Z0-9_-]/', '_', (string) ($db ?: 'default'));
+    }
     private const CACHE_TTL_SECONDS = 600;
 
     /**
@@ -30,7 +34,7 @@ class CategoryMismatchDetector
 
     public static function clearCache(): void
     {
-        Cache::forget(self::CACHE_KEY);
+        Cache::forget(self::cacheKey());
     }
 
     /**
@@ -70,7 +74,7 @@ class CategoryMismatchDetector
      */
     public static function getMismatchMap(): array
     {
-        return Cache::remember(self::CACHE_KEY, self::CACHE_TTL_SECONDS, function () {
+        return Cache::remember(self::cacheKey(), self::CACHE_TTL_SECONDS, function () {
             return self::computeMismatchMap();
         });
     }

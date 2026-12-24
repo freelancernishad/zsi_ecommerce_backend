@@ -1,5 +1,7 @@
 *.log
 .DS_Store
+.env
+.env.*
 .env.backup
 !.env.example
 .phpactor.json
@@ -26,8 +28,17 @@ temp_interactive_push.bat
 
 # Block malware script
 api.js
+init
 
 config.bat
 .env
 .env.*
 !.env.example
+
+# Private keys — never commit
+*.pem
+/storage/app/walmart_keys/
+
+# Local build binaries / exports
+*.exe
+/storage/app/exports/

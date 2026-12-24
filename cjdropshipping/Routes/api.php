@@ -4,7 +4,7 @@ use Illuminate\Support\Facades\Route;
 use App\Http\Middleware\AuthenticateAdmin;
 use CjDropshipping\Controllers\CjDropshippingController;
 
-Route::prefix('api/admin/cj')->middleware(AuthenticateAdmin::class)->group(function () {
+Route::prefix('api/admin/cj')->middleware([AuthenticateAdmin::class, 'admin.role:admin,super_admin'])->group(function () {
     Route::get('/search', [CjDropshippingController::class, 'search']);
     Route::get('/product/{pid}', [CjDropshippingController::class, 'detail']);
     Route::post('/import', [CjDropshippingController::class, 'import']);

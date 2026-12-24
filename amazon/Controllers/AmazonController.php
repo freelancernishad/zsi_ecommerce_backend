@@ -126,7 +126,7 @@ class AmazonController extends Controller
             'markup_type' => 'nullable|string|in:percentage,fixed',
             'markup_value' => 'nullable|numeric',
             'fixed_markup_amount' => 'nullable|numeric',
-            'category_id' => 'nullable|exists:categories,id',
+            'category_id' => 'required|exists:categories,id',
             'default_stock' => 'nullable|integer|min:1',
             'status' => 'nullable|string|in:published,draft',
         ]);
@@ -138,6 +138,16 @@ class AmazonController extends Controller
         $categoryId = $request->input('category_id');
         $defaultStock = (int) $request->input('default_stock', 20);
         $status = $request->input('status', 'published');
+
+        $existing = $this->importService->findExistingProductByAsin($asinOrUrl);
+        if ($existing) {
+            return response()->json([
+                'success' => false,
+                'already_exists' => true,
+                'message' => "Product already exists in store (#{$existing->id}: {$existing->name}).",
+                'existing_product' => $this->importService->formatExistingProductNotice($existing),
+            ], 409);
+        }
 
         try {
             $importedProduct = $this->importService->importAmazonProduct(
@@ -177,7 +187,7 @@ class AmazonController extends Controller
             'markup_type' => 'nullable|string|in:percentage,fixed',
             'markup_value' => 'nullable|numeric',
             'fixed_markup_amount' => 'nullable|numeric',
-            'category_id' => 'nullable|exists:categories,id',
+            'category_id' => 'required|exists:categories,id',
             'default_stock' => 'nullable|integer|min:1',
             'status' => 'nullable|string|in:published,draft',
             'sync' => 'nullable|boolean',
@@ -242,7 +252,7 @@ class AmazonController extends Controller
         // Spawn background CLI command
         $phpBinary = $this->getPhpCliBinary();
         $artisanPath = base_path('artisan');
-        $cmd = "{$phpBinary} \"{$artisanPath}\" amazon:process-bulk-import {$batchId}";
+        $cmd = escapeshellarg($phpBinary) . ' ' . escapeshellarg($artisanPath) . ' amazon:process-bulk-import ' . escapeshellarg($batchId);
 
         $spawned = $this->spawnBackgroundProcess($cmd);
 
@@ -340,7 +350,7 @@ class AmazonController extends Controller
 
             $phpBinary = $this->getPhpCliBinary();
             $artisanPath = base_path('artisan');
-            $cmd = "{$phpBinary} \"{$artisanPath}\" amazon:process-bulk-import {$batchId}";
+            $cmd = escapeshellarg($phpBinary) . ' ' . escapeshellarg($artisanPath) . ' amazon:process-bulk-import ' . escapeshellarg($batchId);
 
             $spawned = $this->spawnBackgroundProcess($cmd);
 

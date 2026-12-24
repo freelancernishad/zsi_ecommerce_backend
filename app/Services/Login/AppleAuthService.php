@@ -4,6 +4,7 @@ namespace App\Services\Login;
 
 use App\Models\User;
 use Illuminate\Support\Str;
+use App\Support\AuthCookie;
 use Illuminate\Http\Request;
 use Tymon\JWTAuth\Facades\JWTAuth;
 use Illuminate\Support\Facades\Log;
@@ -66,14 +67,12 @@ class AppleAuthService
                 ], 500);
             }
 
-            return response()->json([
+            return AuthCookie::attachFresh(response()->json([
                 'success' => true,
-                'access_token' => $token,
-                'token_type' => 'Bearer',
                 'user' => $user,
                 'profile_completion' => $user->profile_completion,
                 'message' => 'Login successful via Apple',
-            ], 200);
+            ], 200), 'user_token', $token, AuthCookie::userMinutes());
 
         } catch (\Exception $e) {
             return response()->json([
@@ -84,15 +83,45 @@ class AppleAuthService
     }
 
     /**
-     * Decode Apple Identity Token
+     * Verify Apple Identity Token signature (RS256) and claims via Apple JWKS (#38).
      */
     private function decodeAppleIdentityToken($identityToken)
     {
+        if (!is_string($identityToken) || $identityToken === '') {
+            return null;
+        }
         try {
-            $tokenParts = explode(".", $identityToken);
-            $payload = base64_decode(strtr($tokenParts[1], '-_', '+/'));
-            return json_decode($payload, true);
-        } catch (\Exception $e) {
+            if (!class_exists(\Firebase\JWT\JWT::class) || !class_exists(\Firebase\JWT\JWK::class)) {
+                return null;
+            }
+            $jwks = \Illuminate\Support\Facades\Cache::remember('apple_jwks', now()->addHours(12), function () {
+                return \Illuminate\Support\Facades\Http::timeout(10)->get('https://appleid.apple.com/auth/keys')->json();
+            });
+            if (!is_array($jwks) || empty($jwks['keys'])) {
+                return null;
+            }
+            $claims = (array) \Firebase\JWT\JWT::decode($identityToken, \Firebase\JWT\JWK::parseKeySet($jwks));
+            if (($claims['iss'] ?? '') !== 'https://appleid.apple.com') {
+                return null;
+            }
+            // Fail-closed aud verification (#38)
+            // Env wins; fall back to the admin-panel Services ID the frontend used.
+            $expectedAud = config('services.apple.client_id')
+                ?: \App\Models\SiteSetting::getValue('apple_client_id')
+                ?: \App\Models\SystemSetting::getValue('apple_client_id');
+            $expectedAud = is_string($expectedAud) ? trim($expectedAud) : $expectedAud;
+            if (!$expectedAud || ($claims['aud'] ?? '') !== $expectedAud) {
+                return null;
+            }
+            if (empty($claims['email'])) {
+                return null;
+            }
+            $verified = $claims['email_verified'] ?? false;
+            if (!($verified === true || $verified === 'true')) {
+                return null;
+            }
+            return $claims;
+        } catch (\Throwable $e) {
             return null;
         }
     }

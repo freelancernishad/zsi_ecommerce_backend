@@ -9,6 +9,9 @@ use Exception;
 
 class CjDropshippingService
 {
+    /** Why the last getProductDetail() call returned null (e.g. "Product has been removed from shelves"). */
+    public ?string $lastProductError = null;
+
     protected function getBaseUrl(): string
     {
         return \App\Models\SiteSetting::where('key', 'cj_base_url')->value('value')
@@ -198,6 +201,7 @@ class CjDropshippingService
      */
     public function getProductDetail(string $cjProductId, int $maxRetries = 3, int $timeout = 15, bool $includeInventory = true): ?array
     {
+        $this->lastProductError = null;
         $token = $this->getAccessToken();
         $attempt = 0;
 
@@ -247,6 +251,7 @@ class CjDropshippingService
                 }
             }
 
+            $this->lastProductError = trim((string) $message) !== '' ? trim((string) $message) : 'CJ API returned HTTP ' . $response->status();
             Log::error('CJ Product Detail Error:', ['pid' => $cjProductId, 'response' => $json]);
             break;
         }

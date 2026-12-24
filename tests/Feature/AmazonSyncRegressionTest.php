@@ -13,6 +13,22 @@ class AmazonSyncRegressionTest extends TestCase
 {
     use RefreshDatabase;
 
+    protected function setUp(): void
+    {
+        parent::setUp();
+        \Illuminate\Support\Facades\Storage::fake('local');
+
+        // Mock AmazonCustomScraperService so tests never hit live scraper API (R3)
+        $customScraper = $this->createMock(\Amazon\Services\AmazonCustomScraperService::class);
+        $customScraper->method('getBaseUrl')->willReturn('https://amazon-scraper-api.invalid');
+        $customScraper->method('fullResyncProduct')->willThrowException(
+            new \Exception('CAPTCHA page detected while scraping Amazon (test double)')
+        );
+        $customScraper->method('fetchPriceStock')->willReturn(['results' => []]);
+        $customScraper->method('fetchVariantGalleryImages')->willReturn([]);
+        $this->app->instance(\Amazon\Services\AmazonCustomScraperService::class, $customScraper);
+    }
+
     public function test_sync_import_does_not_fail_with_unknown_column_last_sync_variant_changes_when_price_updates(): void
     {
         // Exercises the EXACT code path that previously threw:
@@ -72,7 +88,8 @@ class AmazonSyncRegressionTest extends TestCase
         $product->save();
 
         $resynced = $importService->importAmazonProduct('B0SYNCTEST1', 0.0, $category->id, 20, 'published', 'fixed', -1.0);
-        $this->assertEquals(18.99, (float) $resynced->fresh()->price);
+        $this->assertEquals(18.99, (float) $resynced->fresh()->price); // the saved -1 markup is used, no margin is added
+        $this->assertEquals(-1.0, (float) $resynced->fresh()->sync_markup_value);
         $this->assertStringNotContainsString('}); }));', (string) $resynced->fresh()->description);
     }
 
@@ -292,7 +309,9 @@ class AmazonSyncRegressionTest extends TestCase
 
         $this->assertSame(200, $pollResp->getStatusCode());
         $this->assertTrue($pollJson['success']);
-        $this->assertSame('completed', $pollJson['data']['job']['status']);
+        $this->assertSame('stale_snapshot', $pollJson['data']['job']['status']);
+        $this->assertSame('stored_snapshot', $pollJson['data']['job']['source']);
+        $this->assertTrue($pollJson['data']['job']['stale_snapshot']);
         $this->assertSame(55, $pollJson['data']['job']['synced_count']);
         $this->assertSame(0, $pollJson['data']['job']['pending_count']);
         $this->assertEmpty($pollJson['data']['job']['failed_variants']);
@@ -363,7 +382,9 @@ class AmazonSyncRegressionTest extends TestCase
 
         // Worker restart resumes from persisted JSON state and completes remaining 3 variants
         $afterBatch2 = $jobService->processNextBatch($product->id, null, 5, 10.0);
-        $this->assertSame('completed', $afterBatch2['status']);
+        $this->assertSame('stale_snapshot', $afterBatch2['status']);
+        $this->assertSame('stored_snapshot', $afterBatch2['source']);
+        $this->assertTrue($afterBatch2['stale_snapshot']);
         $this->assertSame(5, $afterBatch2['synced_count']);
         $this->assertSame(0, $afterBatch2['pending_count']);
         $this->assertSame(5, $product->fresh()->variants()->count());
@@ -428,9 +449,10 @@ class AmazonSyncRegressionTest extends TestCase
         $pollResp = $controller->productSyncStatus($pollReq, $product->id);
         $pollJson = $pollResp->getData(true);
 
-        $this->assertSame('completed', $pollJson['data']['job']['status']);
+        $this->assertSame('stale_snapshot', $pollJson['data']['job']['status']);
+        $this->assertSame('stored_snapshot', $pollJson['data']['job']['source']);
         $this->assertSame(3, $pollJson['data']['job']['synced_count']);
-        $this->assertNotNull($product->fresh()->amazon_synced_at);
+        $this->assertNull($product->fresh()->amazon_synced_at);
     }
 
     /**
@@ -519,7 +541,8 @@ class AmazonSyncRegressionTest extends TestCase
         // Poll completes all 5 variants cleanly
         $pollReq = \Illuminate\Http\Request::create("/api/admin/settings/inventory-sync/product-status/{$product->id}", 'GET', ['tick' => '1']);
         $pollJson = $controller->productSyncStatus($pollReq, $product->id)->getData(true);
-        $this->assertSame('completed', $pollJson['data']['job']['status']);
+        $this->assertSame('stale_snapshot', $pollJson['data']['job']['status']);
+        $this->assertSame('stored_snapshot', $pollJson['data']['job']['source']);
         $this->assertSame(5, $pollJson['data']['job']['synced_count']);
     }
 
@@ -574,9 +597,10 @@ class AmazonSyncRegressionTest extends TestCase
 
         $pollReq = \Illuminate\Http\Request::create("/api/admin/settings/inventory-sync/product-status/{$product->id}", 'GET', ['tick' => '1']);
         $pollJson = $controller->productSyncStatus($pollReq, $product->id)->getData(true);
-        $this->assertSame('completed', $pollJson['data']['job']['status']);
+        $this->assertSame('stale_snapshot', $pollJson['data']['job']['status']);
         $this->assertSame('stored_snapshot', $pollJson['data']['job']['source']);
         $this->assertSame(3, $pollJson['data']['job']['synced_count']);
+        $this->assertTrue(\Carbon\Carbon::parse($product->fresh()->amazon_synced_at)->lessThan(now()->subDays(9)));
     }
 
     /**
@@ -851,5 +875,31 @@ class AmazonSyncRegressionTest extends TestCase
         $this->assertEquals(6.97, (float) $parsed['price']);
         $this->assertFalse((bool) $parsed['available']);
         $this->assertSame(0, (int) $parsed['stock']);
+    }
+
+    public function test_scheduled_sync_stops_at_once_when_both_providers_refuse_the_account(): void
+    {
+        foreach (['B0ACCOUNT01', 'B0ACCOUNT02', 'B0ACCOUNT03'] as $i => $asin) {
+            $p = new Product();
+            $p->forceFill(['name' => "Item {$i}", 'slug' => "item-acc-{$i}", 'price' => 10, 'stock_quantity' => 5, 'status' => 'published',
+                'is_amazon_product' => true, 'amazon_asin' => $asin])->save();
+        }
+        $scraper = $this->createMock(\Amazon\Services\AmazonCustomScraperService::class);
+        $scraper->method('fetchPriceStock')->willReturnCallback(fn (array $asins) => ['results' => array_map(
+            fn ($a) => ['asin' => $a, 'error' => "price_stock {$a}: ConnectionError: CONNECT tunnel failed, response 402."], $asins)]);
+        $scraper->expects($this->never())->method('fullResyncProduct');
+        $this->app->instance(\Amazon\Services\AmazonCustomScraperService::class, $scraper);
+
+        $sync = $this->getMockBuilder(AmazonSmartSyncService::class)->setConstructorArgs([])
+            ->onlyMethods(['fetchViaBrightDataLightweight', 'throttleAutoSyncGap', 'resolveDetailViewProviders', 'hasCustomScraperApi'])->getMock();
+        $sync->method('resolveDetailViewProviders')->willReturn(['primary' => 'custom_scraper_api', 'secondary' => 'brightdata_lightweight']);
+        $sync->method('hasCustomScraperApi')->willReturn(true);
+        $sync->expects($this->once())->method('fetchViaBrightDataLightweight')
+            ->willThrowException(new \Exception('BrightData returned HTTP 401 for B0ACCOUNT01'));
+
+        $summary = $sync->runScheduledAutoSync();
+        $this->assertStringContainsString('402', $summary['message']);
+        $this->assertStringContainsString('401', $summary['message']);
+        $this->assertSame(3, Product::where('is_amazon_product', true)->where('stock_quantity', 5)->where('status', 'published')->count());
     }
 }

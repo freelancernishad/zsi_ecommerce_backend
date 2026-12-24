@@ -228,13 +228,17 @@ class ProductVariantSyncService
 
             $rawPrice = $variant['price'] ?? null;
             $price = ($rawPrice !== null && $rawPrice !== '' && is_numeric($rawPrice))
-                ? (float) $rawPrice
-                : (float) $product->price;
+                ? max(0.0, (float) $rawPrice)
+                : max(0.0, (float) $product->price);
 
             $rawDiscount = $variant['discount_price'] ?? ($variant['discount'] ?? null);
             $discountPrice = ($rawDiscount !== null && $rawDiscount !== '' && is_numeric($rawDiscount))
-                ? (float) $rawDiscount
+                ? max(0.0, (float) $rawDiscount)
                 : null;
+            // L14: a discount above the price would charge customers more.
+            if ($discountPrice !== null && $discountPrice > $price) {
+                $discountPrice = null;
+            }
 
             $qty = max(0, (int) ($variant['qty'] ?? $variant['available_quantity'] ?? $variant['stock'] ?? 0));
 

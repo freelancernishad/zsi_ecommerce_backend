@@ -24,25 +24,16 @@ class AdminDashboardController extends Controller
             'machine' => php_uname('m'),
         ];
 
-        // Attempt to get outbound IP
-        try {
-            $outboundIp = @file_get_contents('https://api.ipify.org', false, stream_context_create([
-                'http' => ['timeout' => 5]
-            ]));
-            $systemInfo['outbound_ip'] = $outboundIp ?: 'Unable to detect';
-        } catch (\Exception $e) {
-            $systemInfo['outbound_ip'] = 'Timeout / Error';
-        }
-
-        // Diagnostics Data
+        $systemInfo['outbound_ip'] = 'Not checked';
+        $diagnostics = [];
         $diagnostics = [];
 
         // 3. CPU Info
-        $cpuInfo = @shell_exec("lscpu");
+        $cpuInfo = is_readable('/proc/cpuinfo') ? implode("\n", array_slice(file('/proc/cpuinfo') ?: [], 0, 20)) : null;
         $diagnostics['cpu'] = $cpuInfo ?: (strtoupper(substr(PHP_OS, 0, 3)) === 'WIN' ? "Not supported on Windows" : "Permission denied / Not supported");
 
         // 4. RAM Info
-        $ram = @shell_exec("free -m");
+        $ram = is_readable('/proc/meminfo') ? implode("\n", array_slice(file('/proc/meminfo') ?: [], 0, 5)) : null;
         $diagnostics['ram'] = $ram ?: (strtoupper(substr(PHP_OS, 0, 3)) === 'WIN' ? "Not supported on Windows" : "Permission denied / Not supported");
 
         // 5. PHP Extensions
@@ -70,22 +61,8 @@ class AdminDashboardController extends Controller
         // 9. cURL Test
         $diagnostics['curl_status'] = function_exists('curl_version') ? 'Working' : 'Not Installed';
 
-        // 10. SMTP Connectivity
-        $smtp = ["Gmail" => ["smtp.gmail.com", 587], "Outlook" => ["smtp.office365.com", 587], "Yahoo" => ["smtp.mail.yahoo.com", 587]];
         $diagnostics['smtp'] = [];
-        foreach ($smtp as $name => $data) {
-            $c = @fsockopen($data[0], $data[1], $e1, $e2, 3);
-            $diagnostics['smtp'][$name] = $c ? 'Reachable' : 'Blocked';
-            if ($c) fclose($c);
-        }
-
-        // 11. DNS Lookup
-        $domains = ["google.com", "cloudflare.com", "github.com"];
         $diagnostics['dns'] = [];
-        foreach ($domains as $d) {
-            $diagnostics['dns'][$d] = gethostbyname($d);
-        }
-
         // 12. File Permissions (Current Public Path)
         $diagnostics['permissions'] = [];
         $files = array_slice(scandir(public_path()), 0, 10); // Limit to 10
@@ -103,17 +80,7 @@ class AdminDashboardController extends Controller
         arsort($modFiles);
         $diagnostics['recent_files'] = array_slice($modFiles, 0, 10, true);
 
-        // 14. Error Log
-        $log = ini_get('error_log');
-        $diagnostics['error_log'] = "No error log found";
-        if ($log && file_exists($log)) {
-            $lines = file($log);
-            $diagnostics['error_log'] = implode("", array_slice($lines, -15));
-        } elseif (file_exists(storage_path('logs/laravel.log'))) {
-            $lines = file(storage_path('logs/laravel.log'));
-            $diagnostics['error_log'] = implode("", array_slice($lines, -15));
-        }
-
+        $diagnostics['error_log'] = 'Log tail disabled for security';
         // 15. OPcache
         $diagnostics['opcache'] = "OPcache not enabled";
         if (function_exists('opcache_get_status')) {
@@ -126,7 +93,7 @@ class AdminDashboardController extends Controller
         $diagnostics['processes'] = 'Shell execution disabled for security';
 
         // 19. Request Headers & Safe ENV
-        $diagnostics['headers'] = getallheaders();
+        $diagnostics['headers'] = []; // request headers may carry credentials; never render them
         $safeENV = ["PATH", "USER", "HOME", "TMP", "TEMP"];
         $diagnostics['env'] = [];
         foreach ($_SERVER as $k => $v) {

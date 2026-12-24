@@ -772,8 +772,7 @@ class SupplierPriceCompareService
         }
 
         try {
-            $resp = Http::withOptions(['verify' => false])
-                ->withHeaders([
+            $resp = Http::withHeaders([
                     'User-Agent' => 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
                     'Accept' => 'image/webp,image/jpeg,image/png,image/*;q=0.8',
                 ])
@@ -1722,7 +1721,6 @@ class SupplierPriceCompareService
                 $reqs = [];
                 foreach ($imageTasks as $key => $imgUrl) {
                     $reqs[] = $pool->as($key)
-                        ->withOptions(['verify' => false])
                         ->withHeaders([
                             'User-Agent' => 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
                             'Accept' => 'image/webp,image/jpeg,image/png,image/*;q=0.8',

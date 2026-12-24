@@ -78,7 +78,8 @@ class SyncWalmartInventoryCommand extends Command
 
                 if (!$forced && !empty($cfg['last_sync_at'])) {
                     $freqHours = max(1, (int) ($cfg['sync_frequency_hours'] ?? 6));
-                    $hoursPassed = now()->diffInHours(Carbon::parse($cfg['last_sync_at']));
+                    // Carbon 3 returns a signed value: always measure from the past to now.
+                    $hoursPassed = (int) floor(Carbon::parse($cfg['last_sync_at'])->diffInHours(now()));
                     if ($hoursPassed < $freqHours) {
                         $this->info("[{$dbName}] Frequency {$freqHours}h not elapsed ({$hoursPassed}h passed); skipping.");
                         continue;

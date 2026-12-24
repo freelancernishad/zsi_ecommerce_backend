@@ -16,12 +16,13 @@ class SyncAlibabaInventoryCommand extends Command
         $limit = max(1, (int) $this->option('limit'));
         $products = Product::where('is_alibaba_product', true)
             ->whereNotNull('alibaba_product_id')
-            ->orderBy('alibaba_synced_at', 'asc')
+            ->supplierSyncOrder('alibaba_synced_at')
             ->take($limit)
             ->get();
 
         $synced = 0;
         foreach ($products as $product) {
+            $product->markSupplierSyncAttempt();
             $res = $inventoryService->syncProduct($product);
             if (!empty($res['synced'])) {
                 $synced++;

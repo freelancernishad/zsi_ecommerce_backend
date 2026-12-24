@@ -14,10 +14,15 @@ Route::prefix('auth/user')->group(function () {
         Route::post('login/google', [AuthUserController::class, 'login']);
         Route::post('login/apple', [AuthUserController::class, 'login']);
         Route::post('register', [AuthUserController::class, 'register']);
+        Route::post('refresh', [AuthUserController::class, 'refresh']);
+        Route::post('impersonate/exchange', [AuthUserController::class, 'impersonationExchange']);
     });
 
+    // Logout must work even with an expired token / stale cookie.
+    Route::post('logout', [AuthUserController::class, 'logout']);
+
     Route::middleware(AuthenticateUser::class)->group(function () { // Applying user middleware
-        Route::post('logout', [AuthUserController::class, 'logout']);
+        Route::post('session-cookie', [AuthUserController::class, 'sessionCookie']);
         Route::get('me', [AuthUserController::class, 'me']);
         Route::post('change-password', [AuthUserController::class, 'changePassword']);
         Route::get('check-token', [AuthUserController::class, 'checkToken']);

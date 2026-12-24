@@ -17,7 +17,7 @@ class ProductImportController extends Controller
     {
         $request->validate([
             'file'          => 'required|file|mimes:csv,txt|max:51200', // max 50MB
-            'category_id'   => 'nullable',
+            'category_id'   => 'required|integer|exists:categories,id',
             'default_stock' => 'nullable|numeric|min:0',
             'price_markup'  => 'nullable|numeric|min:-99',
             'status'        => 'nullable|string|in:published,draft',
@@ -143,6 +143,7 @@ class ProductImportController extends Controller
         }
 
         $importedProductsCount = 0;
+        $skippedDuplicates = [];
         $importedVariantsCount = 0;
         $importedImagesCount   = 0;
 
@@ -154,7 +155,7 @@ class ProductImportController extends Controller
 
                 // Product basic fields
                 $title       = $this->getValue($firstRow, $headerMap, 'Title') ?: ucfirst(str_replace('-', ' ', $key));
-                $bodyHtml    = $this->getValue($firstRow, $headerMap, 'Body (HTML)') ?: '';
+                $bodyHtml    = \App\Services\ProductDescriptionFallback::ensure($title, $this->getValue($firstRow, $headerMap, 'Body (HTML)') ?: '');
                 $vendor      = $this->getValue($firstRow, $headerMap, 'Vendor');
                 $tagsRaw     = $this->getValue($firstRow, $headerMap, 'Tags');
                 $seoTitle    = $this->getValue($firstRow, $headerMap, 'SEO Title');
@@ -219,8 +220,8 @@ class ProductImportController extends Controller
                         }
                     }
 
-                    $rawPrice   = (float) ($this->getValue($r, $headerMap, 'Variant Price') ?: 0);
-                    $rawCompare = (float) ($this->getValue($r, $headerMap, 'Variant Compare At Price') ?: 0);
+                    $rawPrice   = max(0.0, (float) ($this->getValue($r, $headerMap, 'Variant Price') ?: 0));
+                    $rawCompare = max(0.0, (float) ($this->getValue($r, $headerMap, 'Variant Compare At Price') ?: 0));
                     $rawQty     = $this->getValue($r, $headerMap, 'Variant Inventory Qty');
                     $sku        = $this->getValue($r, $headerMap, 'Variant SKU');
 
@@ -263,9 +264,29 @@ class ProductImportController extends Controller
                 }
 
                 // Base Product Price & Sale Price
-                $basePrice         = count($variantRows) > 0 ? $variantRows[0]['price'] : 0;
-                $baseSalePrice     = count($variantRows) > 0 ? $variantRows[0]['discount_price'] : null;
+                // Parent price comes from the first variant that actually has a
+                // price; a zero-priced first variant must not make the whole
+                // product $0.00 on the storefront.
+                $firstPricedVariant = null;
+                foreach ($variantRows as $vr) {
+                    if ((float) ($vr['price'] ?? 0) > 0) {
+                        $firstPricedVariant = $vr;
+                        break;
+                    }
+                }
+                $basePrice         = $firstPricedVariant['price'] ?? 0;
+                $baseSalePrice     = $firstPricedVariant['discount_price'] ?? null;
                 $baseOriginalPrice = $baseSalePrice ? $basePrice : null;
+
+                // Never publish a product with no price anywhere: it would show
+                // as $0.00 (and could check out free). Import it as draft so an
+                // admin can set a real price first. Existing products keep their
+                // current status on re-import only if the CSV carries a price;
+                // a price-less re-import also drops to draft rather than
+                // overwriting a good price with 0 in public.
+                $effectiveStatus = $basePrice > 0
+                    ? ($forcedStatus ?: ($published ? 'published' : 'draft'))
+                    : 'draft';
 
                 // Build variant_options JSON
                 $variantOptionsFormatted = [];
@@ -304,7 +325,7 @@ class ProductImportController extends Controller
                         'original_price'    => $baseOriginalPrice,
                         'stock_quantity'    => $totalStock,
                         'category_id'       => $categoryId ?: $product->category_id,
-                        'status'            => $forcedStatus ?: ($published ? 'published' : 'draft'),
+                        'status'            => $effectiveStatus,
                         'tags'              => $tags,
                         'variant_options'   => !empty($variantOptionsFormatted) ? $variantOptionsFormatted : null,
                         'import_source'     => 'shopify',
@@ -314,16 +335,9 @@ class ProductImportController extends Controller
                     $product->images()->delete();
                     $product->variants()->delete();
                 } else {
-                    // Generate slug
+                    $dup = \App\Services\ProductDuplicateGuard::findPossibleDuplicate($title);
+                    if ($dup) { $skippedDuplicates[] = ['title' => $title, 'existing_product_id' => $dup->id]; continue; }
                     $slug = Str::slug($title);
-                    if (Product::where('slug', $slug)->exists()) {
-                        $slug .= '-' . time() . '-' . rand(10, 99);
-                    }
-
-                    // Ensure main SKU is unique if colliding with another product
-                    if ($mainSku && Product::where('sku', $mainSku)->exists()) {
-                        $mainSku = $mainSku . '-' . rand(100, 999);
-                    }
 
                     // Create Product
                     $product = Product::create([
@@ -337,7 +351,7 @@ class ProductImportController extends Controller
                         'stock_quantity'    => $totalStock,
                         'sku'               => $mainSku,
                         'category_id'       => $categoryId,
-                        'status'            => $forcedStatus ?: ($published ? 'published' : 'draft'),
+                        'status'            => $effectiveStatus,
                         'url_handle'        => $key,
                         'tags'              => $tags,
                         'variant_options'   => !empty($variantOptionsFormatted) ? $variantOptionsFormatted : null,
@@ -387,6 +401,7 @@ class ProductImportController extends Controller
                     'imported_products' => $importedProductsCount,
                     'imported_variants' => $importedVariantsCount,
                     'imported_images'   => $importedImagesCount,
+                    'skipped_duplicates' => $skippedDuplicates,
                 ],
             ]);
 

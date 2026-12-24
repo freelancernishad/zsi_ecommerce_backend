@@ -53,7 +53,7 @@ class BlogCategoryController extends Controller
         $category = BlogCategory::create([
             'name' => $request->input('name'),
             'slug' => $slug,
-            'description' => $request->input('description'),
+            'description' => \App\Services\HtmlSanitizer::clean($request->input('description')),
             'parent_id' => $request->input('parent_id'),
         ]);
 
@@ -105,7 +105,7 @@ class BlogCategoryController extends Controller
 
         $data = [
             'name' => $request->input('name'),
-            'description' => $request->input('description'),
+            'description' => \App\Services\HtmlSanitizer::clean($request->input('description')),
             'parent_id' => $request->input('parent_id'),
         ];
 

@@ -66,12 +66,20 @@ class TenantSettingsLoader
     {
         $dbKey = TenantDatabaseManager::currentDatabase() ?: 'default';
 
+        // Load CORS origins BEFORE system_settings so a settings failure cannot
+        // prevent the origin whitelist from being configured.
+        self::configureCorsSettings($dbKey);
+
         try {
             $settings = Cache::rememberForever(self::settingsCacheKey($dbKey), function () {
                 return SystemSetting::all()->pluck('value', 'key');
             });
 
             foreach ($settings as $key => $value) {
+                // Never let a DB settings row overwrite CORS configuration.
+                if (is_string($key) && str_starts_with($key, 'cors.')) {
+                    continue;
+                }
                 Config::set($key, $value);
             }
 
@@ -92,8 +100,6 @@ class TenantSettingsLoader
                 self::configureJwtSettings($settings);
                 self::configureTwilioSettings($settings);
             }
-
-            self::configureCorsSettings($dbKey);
         } catch (QueryException $e) {
             Log::error('Error loading system settings: ' . $e->getMessage());
         } catch (\Throwable $e) {
@@ -127,6 +133,8 @@ class TenantSettingsLoader
         };
 
         $fallback = config('mail.fallback', []);
+        $envMailer = config('mail.env_mailer');
+        $envMailer = is_string($envMailer) && trim($envMailer) !== '' ? strtolower(trim($envMailer)) : null;
 
         $mailer = $pick('mail_mailer', 'MAIL_MAILER', null);
         $host = $pick('mail_host', 'MAIL_HOST');
@@ -137,20 +145,59 @@ class TenantSettingsLoader
         $fromAddress = $pick('mail_from_address', 'MAIL_FROM_ADDRESS');
         $fromName = $pick('mail_from_name', 'MAIL_FROM_NAME');
 
-        $hasCustomHost = $host !== null;
-        if (!$hasCustomHost) {
-            $mailer = $mailer ?? ($fallback['mailer'] ?? 'smtp');
-            $host = $fallback['host'] ?? 'mail.privateemail.com';
-            $port = $port ?? ($fallback['port'] ?? 465);
-            $rawEncryption = $rawEncryption ?? ($fallback['encryption'] ?? 'ssl');
-            $username = $username ?? ($fallback['username'] ?? 'developer@zsi.ai');
-
-            $fallbackPassword = $fallback['password'] ?? null;
-            if ($password === null && is_scalar($fallbackPassword) && (string) $fallbackPassword !== '') {
-                $password = (string) $fallbackPassword;
+        // Kill-switch: an explicit non-delivering env mailer (staging/test)
+        // always wins. DB settings and the SMTP fallback must never turn a
+        // log/array environment into real outgoing mail.
+        if (in_array($envMailer, ['log', 'array'], true)) {
+            Config::set('mail.default', $envMailer);
+            if ($fromAddress !== null) {
+                Config::set('mail.from.address', $fromAddress);
             }
-        } else {
-            $mailer = $mailer ?? ($fallback['mailer'] ?? 'smtp');
+            if ($fromName !== null) {
+                Config::set('mail.from.name', $fromName);
+            }
+            if (app()->resolved('mail.manager')) {
+                try {
+                    $mailManager = app('mail.manager');
+                    if (method_exists($mailManager, 'forgetMailers')) {
+                        $mailManager->forgetMailers();
+                    }
+                    $mailManager->purge($envMailer);
+                    $mailManager->purge();
+                } catch (\Throwable $e) {
+                    Log::warning('Failed to purge mail manager after tenant switch: ' . $e->getMessage());
+                }
+            }
+            return;
+        }
+
+        // DB setting wins when present; otherwise the env mailer; the
+        // hardcoded fallback is only the last resort (previous behaviour
+        // for tenants with no mail settings at all).
+        $mailer = $mailer ?? $envMailer ?? ($fallback['mailer'] ?? 'smtp');
+
+        if ($host === null) {
+            // Respect env-provided SMTP settings before falling back to
+            // the hardcoded fallback host. env_host (not
+            // mailers.smtp.host) tells us whether MAIL_HOST was really
+            // set, since the smtp array defaults the host to 127.0.0.1.
+            $envHost = config('mail.env_host');
+            if (is_string($envHost) && trim($envHost) !== '' && $envMailer !== null) {
+                $host = $envHost;
+                $port = $port ?? config('mail.mailers.smtp.port');
+                $username = $username ?? config('mail.mailers.smtp.username');
+                $password = $password ?? config('mail.mailers.smtp.password');
+            } else {
+                $host = $fallback['host'] ?? null;
+                $port = $port ?? ($fallback['port'] ?? 465);
+                $rawEncryption = $rawEncryption ?? ($fallback['encryption'] ?? 'ssl');
+                $username = $username ?? ($fallback['username'] ?? null);
+
+                $fallbackPassword = $fallback['password'] ?? null;
+                if ($password === null && is_scalar($fallbackPassword) && (string) $fallbackPassword !== '') {
+                    $password = (string) $fallbackPassword;
+                }
+            }
         }
 
         if ($fromAddress === null && !empty($fallback['from_address'])) {
@@ -272,10 +319,19 @@ class TenantSettingsLoader
     protected static function configureCorsSettings(string $dbKey): void
     {
         try {
-            // Query live allowed_origins on each request so direct DB edits (e.g. phpMyAdmin)
-            // take effect immediately without requiring cache:clear.
-            $origins = AllowedOrigin::pluck('origin_url')
-                ->map(fn ($origin) => is_string($origin) ? trim($origin) : '')
+            // Query live allowed_origins on each request and merge with CORS_ALLOWED_ORIGINS env base.
+            $origins = collect((array) config('cors.allowed_origins_base', []))
+                ->merge(AllowedOrigin::pluck('origin_url'))
+                ->map(function ($origin) {
+                    if (!is_string($origin)) {
+                        return '';
+                    }
+                    $origin = trim($origin);
+                    if ($origin === '' || $origin === '*') {
+                        return '';
+                    }
+                    return \App\Http\Middleware\VerifyCookieAuthOrigin::normaliseOrigin($origin) ?? '';
+                })
                 ->filter()
                 ->unique()
                 ->values()

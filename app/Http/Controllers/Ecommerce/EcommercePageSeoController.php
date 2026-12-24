@@ -11,6 +11,8 @@ use Illuminate\Support\Facades\Schema;
 
 class EcommercePageSeoController extends Controller
 {
+    private const MAX_AUTO_DISCOVERED = 500;
+
     /**
      * Fetch SEO & Schema metadata for a normalized route path on the active tenant.
      */
@@ -63,7 +65,7 @@ class EcommercePageSeoController extends Controller
         }
 
         $path = PageSeoMeta::normalizePath($rawPath);
-        if (strlen($path) > 200) {
+        if (strlen($path) > 200 || !preg_match('#^/[A-Za-z0-9/_\-]*$#', $path)) {
             return response()->json(['success' => false, 'registered' => false], 422);
         }
 
@@ -87,7 +89,11 @@ class EcommercePageSeoController extends Controller
                 return response()->json(['success' => true, 'registered' => false]);
             }
 
-            $branding = PageSeoSyncService::resolveTenantBranding();
+            // This endpoint is public: stop invented paths from filling the table.
+            if (PageSeoMeta::where('source_type', 'auto_discovered')->count() >= self::MAX_AUTO_DISCOVERED) {
+                return response()->json(['success' => true, 'registered' => false]);
+            }
+
             $name = PageSeoSyncService::humanizePath($path);
 
             PageSeoMeta::firstOrCreate(
@@ -96,7 +102,7 @@ class EcommercePageSeoController extends Controller
                     'name' => $name,
                     'category' => PageSeoSyncService::inferCategoryFromPath($path),
                     'source_type' => 'auto_discovered',
-                    'meta_title' => "{$name} | {$branding['storeName']}",
+                    'meta_title' => $name,
                     'robots' => PageSeoSyncService::inferRobotsFromPath($path),
                     'schema_type' => 'WebPage',
                     'schema_mode' => 'default',

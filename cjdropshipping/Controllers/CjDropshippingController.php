@@ -97,7 +97,7 @@ class CjDropshippingController extends Controller
             'cj_product_id' => 'required|string',
             'profit_margin_percent' => 'nullable|numeric|min:-99',
             'markup_type' => 'nullable|string|in:percentage,fixed',
-            'category_id' => 'nullable|exists:categories,id',
+            'category_id' => 'required|exists:categories,id',
         ]);
 
         $cjProductId = $request->input('cj_product_id');
@@ -136,7 +136,7 @@ class CjDropshippingController extends Controller
             'cj_product_ids.*' => 'required|string',
             'profit_margin_percent' => 'nullable|numeric|min:-99',
             'markup_type' => 'nullable|string|in:percentage,fixed',
-            'category_id' => 'nullable|exists:categories,id',
+            'category_id' => 'required|exists:categories,id',
             'sync' => 'nullable|boolean',
         ]);
 
@@ -190,7 +190,7 @@ class CjDropshippingController extends Controller
         // Spawn background CLI process (works on both Windows & Linux without cron job or queue workers)
         $phpBinary = $this->getPhpCliBinary();
         $artisanPath = base_path('artisan');
-        $cmd = "{$phpBinary} \"{$artisanPath}\" cj:process-bulk-import {$batchId}";
+        $cmd = escapeshellarg($phpBinary) . ' ' . escapeshellarg($artisanPath) . ' cj:process-bulk-import ' . escapeshellarg($batchId);
 
         $spawned = $this->spawnBackgroundProcess($cmd);
 
@@ -288,7 +288,7 @@ class CjDropshippingController extends Controller
 
             $phpBinary = $this->getPhpCliBinary();
             $artisanPath = base_path('artisan');
-            $cmd = "{$phpBinary} \"{$artisanPath}\" cj:process-bulk-import {$batchId}";
+            $cmd = escapeshellarg($phpBinary) . ' ' . escapeshellarg($artisanPath) . ' cj:process-bulk-import ' . escapeshellarg($batchId);
 
             $spawned = $this->spawnBackgroundProcess($cmd);
 
@@ -411,6 +411,14 @@ class CjDropshippingController extends Controller
     public function fulfillOrder($orderId)
     {
         $order = Order::with(['items.product', 'items.variant'])->findOrFail($orderId);
+        if (!empty($order->cj_order_id)) {
+            return response()->json(['success' => true, 'message' => 'Already submitted to CJ Dropshipping.', 'data' => ['orderId' => $order->cj_order_id, 'status' => $order->cj_order_status]]);
+        }
+        $isCod = in_array(strtolower((string) $order->payment_method), ['cod','cash_on_delivery','cash'], true);
+        if (in_array(strtolower((string) $order->status), ['cancelled','refunded'], true)
+            || (!$isCod && !in_array(strtolower((string) $order->payment_status), ['paid','partially_refunded'], true))) {
+            return response()->json(['success' => false, 'message' => 'Only paid (or COD) orders can be sent to the supplier.'], 422);
+        }
 
         $cjItems = [];
         foreach ($order->items as $item) {
@@ -448,6 +456,8 @@ class CjDropshippingController extends Controller
                     'cj_order_id' => $cjResponse['data']['orderId'] ?? ('CJ-' . time()),
                     'cj_order_status' => 'Submitted',
                     'fulfillment_status' => 'processing',
+                    'supplier_order_status' => 'submitted_cj',
+                    'supplier_order_ref' => (string) ($cjResponse['data']['orderId'] ?? ''),
                 ]);
 
                 return response()->json([

@@ -577,7 +577,6 @@ class ProductImageSearchService
                         foreach ($chunk as $item) {
                             $reqs[] = $pool->as((string) $item['product_id'])
                                 ->withOptions([
-                                    'verify' => false,
                                     'curl' => [CURLOPT_IPRESOLVE => CURL_IPRESOLVE_V4],
                                 ])
                                 ->withHeaders([
@@ -1391,7 +1390,6 @@ class ProductImageSearchService
                         foreach ($remoteQueue as $item) {
                             $reqs[] = $pool->as((string) $item['num'])
                                 ->withOptions([
-                                    'verify' => false,
                                     'curl' => [CURLOPT_IPRESOLVE => CURL_IPRESOLVE_V4],
                                 ])
                                 ->withHeaders([

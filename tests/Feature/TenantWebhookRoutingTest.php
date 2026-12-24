@@ -43,6 +43,7 @@ class TenantWebhookRoutingTest extends TestCase
         Config::set('services.stripe.webhook', null);
         Config::set('services.stripe.secret', null);
 
+        Schema::dropIfExists('order_items');
         Schema::dropIfExists('order_status_histories');
         Schema::dropIfExists('orders');
         Schema::dropIfExists('carts');
@@ -71,10 +72,23 @@ class TenantWebhookRoutingTest extends TestCase
             $table->decimal('tax', 10, 2)->default(0);
             $table->decimal('total', 10, 2)->default(0);
             $table->string('status')->default('pending');
+            $table->string('delivery_status')->nullable();
             $table->string('payment_method')->nullable();
             $table->string('payment_status')->default('pending');
+            $table->boolean('stock_deducted')->default(false);
+            $table->timestamp('restocked_at')->nullable();
             $table->string('transaction_id')->nullable();
             $table->json('payment_details')->nullable();
+            $table->timestamps();
+        });
+
+        Schema::create('order_items', function (Blueprint $table) {
+            $table->id();
+            $table->unsignedBigInteger('order_id');
+            $table->unsignedBigInteger('product_id')->nullable();
+            $table->unsignedBigInteger('variant_id')->nullable();
+            $table->integer('quantity')->default(1);
+            $table->decimal('price', 15, 2)->default(0);
             $table->timestamps();
         });
 
@@ -273,6 +287,7 @@ class TenantWebhookRoutingTest extends TestCase
             'type' => 'payment.succeeded',
             'data' => [
                 'payment_status' => 'succeeded',
+                'amount' => 120,
                 'tracking_id' => 'trk_zsi_12345',
                 'merchant_transaction_id' => 'ORD-TENANT-999',
                 'metadata' => [
@@ -407,6 +422,9 @@ class TenantWebhookRoutingTest extends TestCase
             'data' => [
                 'object' => [
                     'id' => 'cs_quick_tenant_55',
+                    'payment_status' => 'paid',
+                    'amount_total' => 7500,
+                    'currency' => 'usd',
                     'payment_intent' => 'pi_quick_tenant_55',
                     'metadata' => [
                         'payment_id' => (string) $payment->id,

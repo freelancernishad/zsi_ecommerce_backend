@@ -2,7 +2,6 @@
 
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Route;
-use Illuminate\Support\Facades\Artisan;
 use App\Http\Middleware\AuthenticateAdmin;
 use App\Http\Middleware\AttachJwtFromCookie;
 use App\Http\Middleware\AuthenticateUser;
@@ -53,14 +52,6 @@ Route::middleware([AttachJwtFromCookie::class, AuthenticateAdmin::class])->group
             return "❌ Database connection failed" . $detail;
         }
     });
-
-    Route::get('/run-migrate', function () {
-        Artisan::call('migrate', ['--force' => true]);
-        return "Migrations completed!";
-    });
-
-    // For web routes
-    Route::get('/clear-cache', [App\Http\Controllers\Common\SystemSettings\SystemSettingController::class, 'clearCache']);
 
     Route::get('/payment/test-intent', function () {
         $stripeKey = config('services.stripe.key');

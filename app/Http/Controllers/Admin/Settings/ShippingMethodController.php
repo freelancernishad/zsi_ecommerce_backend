@@ -35,6 +35,21 @@ class ShippingMethodController extends Controller
         return response()->json(['status' => 'success', 'data' => ShippingMethod::findOrFail($id)]);
     }
 
+    public function update(Request $request, $id)
+    {
+        $method = ShippingMethod::findOrFail($id);
+
+        $validated = $request->validate([
+            'name' => 'sometimes|string|unique:shipping_methods,name,' . $method->id,
+            'cost' => 'sometimes|numeric|min:0',
+            'is_active' => 'sometimes|boolean',
+        ]);
+
+        $method->update($validated);
+
+        return response()->json(['status' => 'success', 'data' => $method]);
+    }
+
     public function destroy($id)
     {
         ShippingMethod::findOrFail($id)->delete();

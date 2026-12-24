@@ -14,9 +14,11 @@ use Illuminate\Support\Facades\Route;
 // stripe trigger payment_intent.succeeded
 
 Route::post('/webhook', [StripeWebhookController::class, 'handle']); 
-Route::post('/calculate-tax', [StripeController::class, 'calculateTax']);
-Route::post('/checkout', [StripeController::class, 'checkout']);
-Route::post('/payment-intent', [StripeController::class, 'paymentIntent']);
+Route::post('/calculate-tax', [StripeController::class, 'calculateTax'])->middleware('throttle:30,1');
+Route::middleware([\App\Http\Middleware\OptionalAuthenticateUser::class])->group(function () {
+    Route::post('/checkout', [StripeController::class, 'checkout']);
+    Route::post('/payment-intent', [StripeController::class, 'paymentIntent']);
+});
 
 Route::middleware([AuthenticateUser::class])->group(function () {
     Route::post('/subscribe', [StripeController::class, 'subscribe']);

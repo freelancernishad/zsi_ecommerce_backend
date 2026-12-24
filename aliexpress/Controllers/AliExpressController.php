@@ -22,6 +22,14 @@ class AliExpressController extends Controller
         $this->importService = $importService;
     }
 
+    /** Default margin from the admin DB setting (never a new env flag). */
+    private function defaultProfitMargin(): float
+    {
+        $value = \App\Models\SiteSetting::getValue('aliexpress_default_profit_margin', 20);
+        $margin = is_numeric($value) ? (float) $value : 20.0;
+        return $margin > 0 ? $margin : 20.0;
+    }
+
     /**
      * Fetch and search AliExpress product categories.
      */
@@ -181,17 +189,17 @@ class AliExpressController extends Controller
     {
         $request->validate([
             'product_id_or_url' => 'required|string',
-            'profit_margin_percent' => 'nullable|numeric|min:-99',
+            'profit_margin_percent' => 'nullable|numeric|gt:0|max:500',
             'markup_type' => 'nullable|string|in:percentage,fixed',
-            'category_id' => 'nullable|exists:categories,id',
+            'category_id' => 'required|exists:categories,id',
             'default_stock' => 'nullable|integer|min:1',
             'status' => 'nullable|string|in:published,draft',
         ]);
 
         try {
-            $profitMargin = $request->has('profit_margin_percent')
-                ? (float)$request->input('profit_margin_percent')
-                : 0.0;
+            $profitMargin = $request->filled('profit_margin_percent')
+                ? (float) $request->input('profit_margin_percent')
+                : $this->defaultProfitMargin();
             $markupType = (string)$request->input('markup_type', 'percentage');
 
             $categoryId = $request->input('category_id') ? (int)$request->input('category_id') : null;
@@ -228,16 +236,18 @@ class AliExpressController extends Controller
         $request->validate([
             'product_ids_or_urls' => 'required|array|min:1',
             'product_ids_or_urls.*' => 'required|string',
-            'profit_margin_percent' => 'nullable|numeric|min:-99',
+            'profit_margin_percent' => 'nullable|numeric|gt:0|max:500',
             'markup_type' => 'nullable|string|in:percentage,fixed',
-            'category_id' => 'nullable|exists:categories,id',
+            'category_id' => 'required|exists:categories,id',
             'default_stock' => 'nullable|integer|min:1',
             'status' => 'nullable|string|in:published,draft',
             'sync' => 'nullable|boolean',
         ]);
 
         $items = $request->input('product_ids_or_urls');
-        $profitMargin = $request->has('profit_margin_percent') ? (float)$request->input('profit_margin_percent') : 0.0;
+        $profitMargin = $request->filled('profit_margin_percent')
+            ? (float) $request->input('profit_margin_percent')
+            : $this->defaultProfitMargin();
         $markupType = (string)$request->input('markup_type', 'percentage');
         $categoryId = $request->input('category_id') ? (int)$request->input('category_id') : null;
         $defaultStock = $request->input('default_stock') ? (int)$request->input('default_stock') : 50;
@@ -324,7 +334,7 @@ class AliExpressController extends Controller
         // Spawn background CLI process (works on both Windows & Linux without cron job or queue workers)
         $phpBinary = $this->getPhpCliBinary();
         $artisanPath = base_path('artisan');
-        $cmd = "{$phpBinary} \"{$artisanPath}\" aliexpress:process-bulk-import {$batchId}";
+        $cmd = escapeshellarg($phpBinary) . ' ' . escapeshellarg($artisanPath) . ' aliexpress:process-bulk-import ' . escapeshellarg($batchId);
 
         $spawned = $this->spawnBackgroundProcess($cmd);
 

@@ -71,17 +71,8 @@ class AmazonSmartSyncCommand extends Command
                     continue;
                 }
 
-                if (!$isForced && !empty($config['last_sync_at'])) {
-                    $freqHours = max(1, (int) $config['sync_frequency_hours']);
-                    $hoursPassed = Carbon::parse($config['last_sync_at'])->diffInHours(now());
-                    if ($hoursPassed < $freqHours) {
-                        $this->info("[{$dbName}] Skipping Amazon Smart Sync: {$hoursPassed}h passed, configured frequency is {$freqHours}h.");
-                        continue;
-                    }
-                }
-
-                $this->info("[{$dbName}] Starting Amazon Smart Sync [Provider: {$config['sync_provider']}, Tier: {$tier}]...");
-                $summary = $smartSyncService->runSmartSync($limit, $tier, $isForced);
+                $this->info("[{$dbName}] Starting 2-Tier Amazon Auto-Sync (12h Price/Stock + 3d Full Resync, 2–5s gap) [Tier: {$tier}]...");
+                $summary = $smartSyncService->runScheduledAutoSync($limit, $tier, $isForced);
 
                 if (!empty($summary['message'])) {
                     $this->warn("[{$dbName}] {$summary['message']}");

@@ -4,9 +4,9 @@ namespace App\Http\Controllers\Common;
 
 use App\Http\Controllers\Controller;
 use App\Services\ProductImageSearchService;
+use App\Support\SafeRemoteImage;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
-use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Log;
 
 class ProductImageSearchController extends Controller
@@ -43,21 +43,10 @@ class ProductImageSearchController extends Controller
             $mimeType = $file->getMimeType() ?: 'image/jpeg';
         } elseif (!empty($validated['image_url'])) {
             try {
-                $resp = Http::withOptions([
-                    'verify' => false,
-                    'curl' => [CURLOPT_IPRESOLVE => CURL_IPRESOLVE_V4],
-                ])->withHeaders([
-                    'User-Agent' => 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
-                    'Accept' => 'image/webp,image/jpeg,image/png,image/*;q=0.8',
-                ])->timeout(8)->get($validated['image_url']);
-
-                if ($resp->successful()) {
-                    $bytes = $resp->body();
-                    $hdr = $resp->header('Content-Type') ?: 'image/jpeg';
-                    $mimeType = explode(';', $hdr)[0];
-                    if (!str_starts_with($mimeType, 'image/')) {
-                        $mimeType = 'image/jpeg';
-                    }
+                $remote = app(SafeRemoteImage::class)->fetch($validated['image_url']);
+                if ($remote !== null) {
+                    $bytes = $remote['bytes'];
+                    $mimeType = $remote['mime'];
                 }
             } catch (\Throwable $e) {
                 Log::warning('Image search URL fetch failed: ' . $e->getMessage());
@@ -84,7 +73,7 @@ class ProductImageSearchController extends Controller
 
             return response()->json([
                 'success' => false,
-                'message' => 'Image search failed: ' . $e->getMessage(),
+                'message' => 'Image search failed. Please try again.',
             ], 500);
         }
     }

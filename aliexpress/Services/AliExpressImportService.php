@@ -139,13 +139,22 @@ class AliExpressImportService
                 }
             } else {
                 $resolvedMarkupType = 'percentage';
-                $resolvedMarkupValue = 0.0;
+                $dbDefault = \App\Models\SiteSetting::getValue('aliexpress_default_profit_margin', 20);
+                    $resolvedMarkupValue = is_numeric($dbDefault) && (float) $dbDefault > 0 ? (float) $dbDefault : 20.0;
             }
 
+            // Default margin only for new products: a re-import keeps the markup the product has.
+            $hasMarkup = ($existingProduct && ((!empty($existingProduct->sync_markup_type) && $existingProduct->sync_markup_value !== null) || ((float) $existingProduct->cost_per_item > 0 && (float) $existingProduct->price > 0)));
+            if ($resolvedMarkupValue <= 0 && !$hasMarkup) {
+                $dbDefault = \App\Models\SiteSetting::getValue('aliexpress_default_profit_margin', 20);
+                $resolvedMarkupType = 'percentage';
+                $resolvedMarkupValue = is_numeric($dbDefault) && (float) $dbDefault > 0 ? (float) $dbDefault : 20.0;
+            }
             $costPrice = (float)($aliData['costPrice'] ?? 0);
             $retailPrice = ($resolvedMarkupType === 'fixed')
-                ? round(max(0, $costPrice + $resolvedMarkupValue), 2)
-                : round(max(0, $costPrice * (1 + ($resolvedMarkupValue / 100))), 2);
+                ? round(max(0.01, $costPrice + $resolvedMarkupValue), 2)
+                : round(max(0.01, $costPrice * (1 + ($resolvedMarkupValue / 100))), 2);
+            if ($costPrice <= 0) $retailPrice = 0.0;
 
             $productName = $aliData['title'] ?? ('AliExpress Product ' . $productId);
 
@@ -159,11 +168,24 @@ class AliExpressImportService
             if ($existingProduct) {
                 $slug = $existingProduct->slug;
             } else {
-                $count = Product::where('slug', 'LIKE', "{$baseSlug}%")->count();
-                if ($count > 0) {
-                    $slug = "{$baseSlug}-" . ($count + 1);
-                }
+                \App\Services\ProductDuplicateGuard::assertNotDuplicate($productName, 'aliexpress_product_id', $productId);
             }
+            $isPlaceholder = \App\Services\ProductDuplicateGuard::isPlaceholderName($productName)
+                || str_contains((string) ($aliData['mainImage'] ?? ''), 'images.unsplash.com')
+                || $retailPrice <= 0;
+            if ($isPlaceholder) {
+                $status = 'draft';
+            }
+            if ($isPlaceholder && $existingProduct
+                && !\App\Services\ProductDuplicateGuard::isPlaceholderName((string) $existingProduct->name)) {
+                // Keep the real name/description/images; only the status drops to draft.
+                $productName = $existingProduct->name;
+                $aliDescription = $existingProduct->description;
+            } else {
+                $aliDescription = \App\Services\ProductDescriptionFallback::ensure($productName,
+                    (strlen(trim(strip_tags((string) ($aliData['description'] ?? '')))) >= 30 || !$existingProduct) ? ($aliData['description'] ?? '') : $existingProduct->description);
+            }
+            if ($retailPrice > 1000) \Illuminate\Support\Facades\Log::warning('High import price', ['price' => $retailPrice, 'name' => $productName]);
 
             // Preserve existing category on re-import, or use requested/fallback category
             $finalCategoryId = $categoryId ?: ($existingProduct?->category_id ?: (Category::first()?->id ?? 1));
@@ -213,8 +235,8 @@ class AliExpressImportService
                 'name' => $productName,
                 'slug' => $slug,
                 'sku' => str_starts_with((string)($aliData['spu'] ?? ''), 'ALI-') ? $aliData['spu'] : ('ALI-' . $productId),
-                'description' => $aliData['description'] ?? '',
-                'short_description' => Str::limit(strip_tags($aliData['description'] ?? ''), 250),
+                'description' => $aliDescription,
+                'short_description' => Str::limit(strip_tags($aliDescription), 250),
                 'cost_per_item' => $costPrice,
                 'sync_markup_type' => $resolvedMarkupType,
                 'sync_markup_value' => $resolvedMarkupValue,
@@ -248,8 +270,9 @@ class AliExpressImportService
             // Sync Product Images
             $mainImage = $aliData['mainImage'] ?? null;
             $galleryImages = $aliData['images'] ?? [];
+            $existingHasImages = $existingProduct && ProductImage::where('product_id', $product->id)->exists();
 
-            if ($mainImage) {
+            if ($mainImage && !($isPlaceholder && $existingHasImages)) {
                 // Delete old images if re-importing
                 ProductImage::where('product_id', $product->id)->delete();
 

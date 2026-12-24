@@ -22,6 +22,7 @@ class UserPaymentMethod extends Model
         'brand_icon'
     ];
 
+    protected $casts = ['is_default' => 'boolean'];
     protected $appends = ['brand_icon_url'];
 
     public function getBrandIconUrlAttribute()

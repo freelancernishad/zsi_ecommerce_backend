@@ -73,6 +73,8 @@ class WalmartImportService
 
             $markupType = $this->resolveMarkupType($options, $existingProduct, $settings);
             $markupValue = $this->resolveMarkupValue($options, $markupType, $existingProduct, $settings);
+            // Default margin only without a saved markup: a re-import keeps what the product has.
+            if ($markupValue <= 0 && $existingProduct?->sync_markup_value === null) { $markupType = 'percentage'; $markupValue = 20.0; }
             $defaultStock = isset($options['default_stock']) && is_numeric($options['default_stock'])
                 ? max(0, (int) $options['default_stock'])
                 : max(0, (int) ($settings['default_stock'] ?? 0));
@@ -201,11 +203,13 @@ class WalmartImportService
                     $existingProduct->update($updatePayload);
                     $product = $existingProduct;
                 } else {
+                    \App\Services\ProductDuplicateGuard::assertNotDuplicate((string) $dto->title, 'walmart_item_id', $dto->productId);
+                    if (\App\Services\ProductDuplicateGuard::isPlaceholderName($dto->title) || $retailPrice <= 0) $requestedStatus = 'draft';
                     $sku = $dto->sku ?: ('WMT-' . $dto->productId);
                     $createPayload = array_merge($basePayload, [
                         'name' => $dto->title,
                         'slug' => $slug,
-                        'description' => $dto->description ?? '',
+                        'description' => \App\Services\ProductDescriptionFallback::ensure((string) $dto->title, $dto->description ?? '', array_filter([(string) ($dto->brand ?? '')])),
                         'short_description' => $dto->shortDescription ?: Str::limit(strip_tags((string) ($dto->description ?? '')), 250),
                         'sku' => $sku,
                         'barcode' => $dto->upc ?: $dto->gtin,

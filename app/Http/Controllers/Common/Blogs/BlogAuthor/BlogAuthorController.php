@@ -45,7 +45,7 @@ class BlogAuthorController extends Controller
         $author = BlogAuthor::create([
             'name' => $request->input('name'),
             'role' => $request->input('role'),
-            'description' => $request->input('description'),
+            'description' => \App\Services\HtmlSanitizer::clean($request->input('description')),
             'avatar_url' => $avatarUrl,
             'socials' => $this->normalizeSocials($request->input('socials')),
         ]);
@@ -86,7 +86,7 @@ class BlogAuthorController extends Controller
         $author->update([
             'name' => $request->input('name'),
             'role' => $request->input('role'),
-            'description' => $request->input('description'),
+            'description' => \App\Services\HtmlSanitizer::clean($request->input('description')),
             'avatar_url' => $avatarUrl,
             'socials' => $this->normalizeSocials($request->input('socials')),
         ]);

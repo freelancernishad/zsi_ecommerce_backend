@@ -56,7 +56,7 @@ class ProcessAliExpressBulkImportCommand extends Command
         $importService = app(AliExpressImportService::class);
 
         $itemsInput = $batchData['items_input'];
-        $profitMargin = (float)($batchData['profit_margin_percent'] ?? 0);
+        $profitMargin = (float)($batchData['profit_margin_percent'] ?? 0); if ($profitMargin <= 0) { $db = \App\Models\SiteSetting::getValue('aliexpress_default_profit_margin', 20); $profitMargin = is_numeric($db) && (float) $db > 0 ? (float) $db : 20.0; }
         $markupType = (string)($batchData['markup_type'] ?? 'percentage');
         $categoryId = isset($batchData['category_id']) ? (int)$batchData['category_id'] : null;
         $defaultStock = (int)($batchData['default_stock'] ?? 50);

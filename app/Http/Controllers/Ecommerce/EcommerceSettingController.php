@@ -20,6 +20,7 @@ class EcommerceSettingController extends Controller
             'homepage',
             'seo',
             'font-family',
+            'font_family',
             'chat',
             'footer',
             'navigation',
@@ -30,6 +31,8 @@ class EcommerceSettingController extends Controller
             'payments',
             'shipping',
             'tax_sources',
+            'sitemap',
+            'robots',
         ];
 
         if (!in_array((string) $group, $allowedPublicGroups, true)) {
@@ -56,10 +59,55 @@ class EcommerceSettingController extends Controller
             ], $settings, $announcementSettings);
         }
 
-        // NEVER expose any secret, password, key, or token in public settings responses
-        foreach (array_keys($settings) as $key) {
-            if (preg_match('/(password|secret|api_key|private_key|access_token|webhook|app_key|app_secret|passwd|token)/i', (string) $key)) {
-                unset($settings[$key]);
+        // F3: Explicit allowlist for payments group; broad denylist + *_key default-deny for all other groups.
+        if ($group === 'payments') {
+            $allowedPaymentKeys = [
+                'cod_enabled',
+                'cod_instructions',
+                'cod_extra_fee',
+                'stripe_enabled',
+                'stripe_card_enabled',
+                'stripe_checkout_session_enabled',
+                'stripe_publishable_key',
+                'stripe_mode',
+                'stripe_apple_pay_enabled',
+                'stripe_google_pay_enabled',
+                'stripe_link_enabled',
+                'stripe_bank_enabled',
+                'stripe_amazon_pay_enabled',
+                'paypal_enabled',
+                'paypal_mode',
+                'paypal_client_id',
+                'bkash_enabled',
+                'sslcommerz_enabled',
+                'googlepay_enabled',
+                'zsi_pay_enabled',
+                'zsi_pay_mode',
+                'zsi_pay_base_url',
+                'zsi_pay_project_id',
+                'zsi_pay_sandbox',
+                'manual_payment_enabled',
+                'manual_payment_instructions',
+                'currency',
+                'currency_symbol',
+            ];
+            $settings = array_intersect_key($settings, array_flip($allowedPaymentKeys));
+        } else {
+            $publicKeyAllowlist = [
+                'stripe_publishable_key',
+                'recaptcha_site_key',
+            ];
+            foreach (array_keys($settings) as $key) {
+                $keyStr = (string) $key;
+                if (in_array($keyStr, $publicKeyAllowlist, true)) {
+                    continue;
+                }
+                if (
+                    preg_match('/(password|secret|private|token|webhook|passwd|credential|signature|client_secret|access_key|auth_key|license|api_key|app_key|app_secret|encryption)/i', $keyStr)
+                    || str_ends_with(strtolower($keyStr), '_key')
+                ) {
+                    unset($settings[$key]);
+                }
             }
         }
 

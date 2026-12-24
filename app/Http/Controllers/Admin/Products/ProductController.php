@@ -16,7 +16,9 @@ use Carbon\Carbon;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Http\Request;
 use Illuminate\Support\Str;
+use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
+use App\Services\TenantDatabaseManager;
 use Maatwebsite\Excel\Facades\Excel;
 use PhpOffice\PhpSpreadsheet\IOFactory;
 
@@ -33,9 +35,46 @@ class ProductController extends Controller
         $this->variantSyncService = $variantSyncService;
     }
 
+    protected function clearHomePublicCache(): void
+    {
+        $cacheKey = 'home_public_v4_' . (TenantDatabaseManager::currentDatabase() ?: 'default');
+        Cache::store('file')->forget($cacheKey);
+    }
+
+    // Admin needs cost/supplier fields visible; mirror of Product::$hidden (#20)
+    private const ADMIN_VISIBLE_PRODUCT_FIELDS = [
+        'cost_per_item', 'sync_markup_type', 'sync_markup_value',
+        'supplier_unavailable_supplier', 'supplier_unavailable_reason',
+        'amazon_asin', 'amazon_url', 'aliexpress_product_id', 'aliexpress_url',
+        'aliexpress_store_name', 'cj_product_id', 'cj_spu',
+        'walmart_item_id', 'walmart_product_url', 'walmart_upc',
+        'alibaba_product_id', 'alibaba_url', 'alibaba_supplier_name',
+        'alibaba_moq', 'supplier_shipping_cost',
+    ];
+
+    private const ADMIN_VISIBLE_VARIANT_FIELDS = [
+        'cj_vid', 'cj_variant_sku', 'cj_weight',
+        'amazon_asin', 'amazon_variant_sku',
+        'aliexpress_sku_id', 'aliexpress_variant_sku',
+        'walmart_variant_id', 'walmart_variant_sku',
+        'alibaba_sku_id', 'alibaba_variant_sku',
+        'supplier_shipping_cost',
+    ];
+
+    protected function revealProductForAdmin(Product $product): Product
+    {
+        $product->makeVisible(self::ADMIN_VISIBLE_PRODUCT_FIELDS);
+        if ($product->relationLoaded('variants')) {
+            $product->variants->each(
+                fn ($variant) => $variant->makeVisible(self::ADMIN_VISIBLE_VARIANT_FIELDS)
+            );
+        }
+        return $product;
+    }
+
     public function index(Request $request)
     {
-        $perPage = $request->get('per_page', 8);
+        $perPage = max(1, min(100, (int) $request->get('per_page', 8)));
 
         $query = $this->buildFilteredProductsQuery($request, [
             'category:id,name,slug,parent_id',
@@ -66,6 +105,12 @@ class ProductController extends Controller
             } elseif ($product->is_aliexpress_product && !empty($product->aliexpress_product_id)) {
                 $syncSupplier = 'aliexpress';
                 $rawSyncedAt = $product->aliexpress_synced_at;
+            } elseif ($product->is_alibaba_product && !empty($product->alibaba_product_id)) {
+                $syncSupplier = 'alibaba';
+                $rawSyncedAt = $product->alibaba_synced_at;
+            } elseif ($product->is_walmart_product && !empty($product->walmart_item_id)) {
+                $syncSupplier = 'walmart';
+                $rawSyncedAt = $product->walmart_synced_at;
             }
 
             $syncedCarbon = SyncClock::parseFromDb($rawSyncedAt);
@@ -88,7 +133,7 @@ class ProductController extends Controller
             $product->suggested_category = $mismatch['suggested_category'];
             $product->suggested_category_id = $mismatch['suggested_category_id'];
 
-            return $product;
+            return $this->revealProductForAdmin($product);
         });
 
         return response()->json([
@@ -527,8 +572,29 @@ class ProductController extends Controller
             $query->orderBy($sortColumn, $sortDir);
         }
 
-        if ($status && $status !== 'all') {
+        $isTrashedQuery = in_array((string) $status, ['trashed', 'deleted'], true)
+            || $request->boolean('only_trashed');
+
+        if ($isTrashedQuery) {
+            $query->onlyTrashed();
+        } elseif ($status === 'supplier_unavailable') {
+            // Auto-unpublished because the supplier removed the product.
+            if (Product::hasSupplierUnavailableColumns()) {
+                $query->supplierUnavailable();
+            } else {
+                $query->whereRaw('1 = 0');
+            }
+        } elseif ($status && $status !== 'all') {
             $query->where('status', $status);
+        }
+
+        if ($request->has('is_campaign') && $request->get('is_campaign') !== '' && $request->get('is_campaign') !== null) {
+            $rawCampaign = strtolower((string) $request->get('is_campaign'));
+            if (in_array($rawCampaign, ['1', 'true', 'yes'], true)) {
+                $query->where('is_campaign', true);
+            } elseif (in_array($rawCampaign, ['0', 'false', 'no'], true)) {
+                $query->where('is_campaign', false);
+            }
         }
 
         $importSource = $request->get('import_source') ?: $request->get('source');
@@ -551,6 +617,20 @@ class ProductController extends Controller
                       ->orWhere('is_aliexpress_product', 1)
                       ->orWhereNotNull('aliexpress_product_id')
                       ->orWhere('sku', 'LIKE', 'ALI-%');
+                });
+            } elseif ($importSource === 'alibaba') {
+                $query->where(function ($q) {
+                    $q->where('import_source', 'alibaba')
+                      ->orWhere('is_alibaba_product', 1)
+                      ->orWhereNotNull('alibaba_product_id')
+                      ->orWhere('sku', 'LIKE', 'ALB-%');
+                });
+            } elseif ($importSource === 'walmart') {
+                $query->where(function ($q) {
+                    $q->where('import_source', 'walmart')
+                      ->orWhere('is_walmart_product', 1)
+                      ->orWhereNotNull('walmart_item_id')
+                      ->orWhere('sku', 'LIKE', 'WMT-%');
                 });
             } elseif ($importSource === 'shopify') {
                 $query->where(function ($q) {
@@ -576,6 +656,18 @@ class ProductController extends Controller
                             ->where(function ($a) {
                                 $a->where('is_amazon_product', 0)
                                   ->orWhereNull('is_amazon_product');
+                            })
+                            ->where(function ($al) {
+                                $al->where('is_aliexpress_product', 0)
+                                  ->orWhereNull('is_aliexpress_product');
+                            })
+                            ->where(function ($ab) {
+                                $ab->where('is_alibaba_product', 0)
+                                  ->orWhereNull('is_alibaba_product');
+                            })
+                            ->where(function ($w) {
+                                $w->where('is_walmart_product', 0)
+                                  ->orWhereNull('is_walmart_product');
                             })
                             ->where(function ($u) {
                                 $u->whereNull('url_handle')
@@ -604,11 +696,30 @@ class ProductController extends Controller
             }
         }
 
-        if ($search) {
-            $query->where(function ($q) use ($search) {
-                $q->where('name', 'like', "%{$search}%")
-                    ->orWhere('sku', 'like', "%{$search}%")
-                    ->orWhere('barcode', 'like', "%{$search}%");
+        if ($search !== null && trim((string) $search) !== '') {
+            $searchTerm = trim((string) $search);
+            $numericId = preg_match('/^#?(\d+)$/', $searchTerm, $idMatch) ? (int) $idMatch[1] : null;
+
+            $query->where(function ($q) use ($searchTerm, $numericId) {
+                $q->where('products.name', 'like', "%{$searchTerm}%")
+                    ->orWhere('products.sku', 'like', "%{$searchTerm}%")
+                    ->orWhere('products.barcode', 'like', "%{$searchTerm}%")
+                    ->orWhere('products.amazon_asin', 'like', "%{$searchTerm}%")
+                    ->orWhereHas('variants', function ($vq) use ($searchTerm) {
+                        $vq->where('sku', 'like', "%{$searchTerm}%")
+                            ->orWhere('amazon_asin', 'like', "%{$searchTerm}%")
+                            ->orWhere('amazon_variant_sku', 'like', "%{$searchTerm}%")
+                            ->orWhere('cj_variant_sku', 'like', "%{$searchTerm}%")
+                            ->orWhere('aliexpress_variant_sku', 'like', "%{$searchTerm}%")
+                            ->orWhere('walmart_variant_sku', 'like', "%{$searchTerm}%")
+                            ->orWhere('alibaba_variant_sku', 'like', "%{$searchTerm}%")
+                            ->orWhere('title', 'like', "%{$searchTerm}%")
+                            ->orWhere('combination_label', 'like', "%{$searchTerm}%");
+                    });
+
+                if ($numericId !== null && $numericId > 0) {
+                    $q->orWhere('products.id', $numericId);
+                }
             });
         }
 
@@ -623,7 +734,12 @@ class ProductController extends Controller
     {
         $request->validate([
             'name' => 'required|string|max:255',
-            'price' => 'required|numeric',
+            'price' => 'required|numeric|min:0',
+            'sale_price' => 'nullable|numeric|min:0|lte:price',
+            'original_price' => 'nullable|numeric|min:0',
+            'cost_per_item' => 'nullable|numeric|min:0',
+            'quantity' => 'nullable|integer|min:0',
+            'stock_quantity' => 'nullable|integer|min:0',
             'category_id' => 'required|exists:categories,id',
             'images.*' => 'nullable|image|mimes:jpeg,png,jpg,webp|max:2048',
             'variant_images.*' => 'nullable|image|mimes:jpeg,png,jpg,webp,gif|max:4096',
@@ -641,8 +757,8 @@ class ProductController extends Controller
             $product = Product::create([
                 'name'                  => $request->name,
                 'slug'                  => Str::slug($request->name) . '-' . time(),
-                'description'           => $request->description,
-                'short_description'      => $request->short_description,
+                'description'           => \App\Services\HtmlSanitizer::clean($request->description),
+                'short_description'      => \App\Services\HtmlSanitizer::clean($request->short_description),
                 'price'                 => $request->price,
                 'sale_price'            => $request->sale_price,
                 'original_price'        => $request->original_price ?? ($request->sale_price && $request->sale_price < $request->price ? $request->price : null),
@@ -654,7 +770,7 @@ class ProductController extends Controller
                 'sub_category_id'       => $request->sub_category_id,
                 'sub_sub_category_id'   => $request->sub_sub_category_id,
                 'brand_id'              => $request->brand_id ?: null,
-                'status'                => $request->status ?? 'published',
+                'status'                => in_array($request->status, ['published','draft','archived'], true) ? $request->status : 'draft',
                 'weight'                => $request->weight,
                 'weight_unit'           => $request->weight_unit ?? 'kg',
                 'height'                => $request->height,
@@ -669,9 +785,9 @@ class ProductController extends Controller
                 'charge_tax'            => $request->charge_tax ?? true,
                 'tags'                  => $request->has('tags') ? array_values($request->tags) : [],
                 'variant_options'       => $request->has('variant_options') ? json_decode($request->variant_options, true) : null,
-                'size_guide'            => $request->size_guide,
-                'shipping_policy'       => $request->shipping_policy,
-                'return_policy'         => $request->return_policy,
+                'size_guide'            => \App\Services\HtmlSanitizer::clean($request->size_guide),
+                'shipping_policy'       => \App\Services\HtmlSanitizer::clean($request->shipping_policy),
+                'return_policy'         => \App\Services\HtmlSanitizer::clean($request->return_policy),
                 'import_source'         => 'manual',
             ]);
 
@@ -710,14 +826,14 @@ class ProductController extends Controller
             
             $product->categories()->sync($allCategoryIds);
 
-            return response()->json(['status' => 'success', 'data' => $product->load(['images', 'variants', 'categories'])]);
+            return response()->json(['status' => 'success', 'data' => $this->revealProductForAdmin($product->load(['images', 'variants', 'categories']))]);
         });
     }
 
     public function show($id)
     {
         $product = Product::with(['category.parent.parent.parent', 'categories', 'images', 'variants', 'reviews.user'])->findOrFail($id);
-        return response()->json(['status' => 'success', 'data' => $product]);
+        return response()->json(['status' => 'success', 'data' => $this->revealProductForAdmin($product)]);
     }
 
     public function update(Request $request, $id)
@@ -725,10 +841,25 @@ class ProductController extends Controller
         $product = Product::findOrFail($id);
 
         $request->validate([
+            'price' => 'sometimes|numeric|min:0',
+            'sale_price' => 'nullable|numeric|min:0',
+            'original_price' => 'nullable|numeric|min:0',
+            'cost_per_item' => 'nullable|numeric|min:0',
+            'quantity' => 'nullable|integer|min:0',
+            'stock_quantity' => 'nullable|integer|min:0',
             'images.*' => 'nullable|image|mimes:jpeg,png,jpg,webp|max:2048',
             'variant_images.*' => 'nullable|image|mimes:jpeg,png,jpg,webp,gif|max:4096',
             'variant_combinations.*.image_file' => 'nullable|image|mimes:jpeg,png,jpg,webp,gif|max:4096',
         ]);
+
+        // L14: sale price must not exceed the effective price on update either.
+        $effectivePrice = $request->has('price') ? (float) $request->price : (float) $product->price;
+        $effectiveSale = $request->has('sale_price') ? $request->sale_price : $product->sale_price;
+        if ($effectiveSale !== null && $effectiveSale !== '' && (float) $effectiveSale > $effectivePrice + 0.005) {
+            throw \Illuminate\Validation\ValidationException::withMessages([
+                'sale_price' => ['Sale price cannot be greater than the price.'],
+            ]);
+        }
 
         return DB::transaction(function () use ($request, $product) {
             $data = $request->except([
@@ -739,10 +870,34 @@ class ProductController extends Controller
                 'sync_variants',
                 'variant_options',
                 'size_guide',
+                // Sync-owned stamp; never settable from an admin payload.
+                'supplier_unavailable_at',
+                'supplier_unavailable_supplier',
+                'supplier_unavailable_reason',
             ]);
 
+            foreach (['description','short_description','shipping_policy','return_policy'] as $richField) {
+                if (array_key_exists($richField, $data)) $data[$richField] = \App\Services\HtmlSanitizer::clean($data[$richField]);
+            }
+            if (!array_key_exists('status', $data) || $data['status'] === '' || $data['status'] === null) {
+                unset($data['status']); // preserve existing (incl. draft)
+            } elseif (!in_array($data['status'], ['published','draft','archived'], true)) {
+                throw \Illuminate\Validation\ValidationException::withMessages(['status' => ['Invalid product status.']]);
+            }
+            $newStatus = $data['status'] ?? $product->status;
+            $newPrice = array_key_exists('price', $data) ? (float) $data['price'] : (float) $product->price;
+            if ($newStatus === 'published' && $newPrice <= 0) {
+                throw \Illuminate\Validation\ValidationException::withMessages(['price' => ['A published product must have a price above zero.']]);
+            }
             if (array_key_exists('brand_id', $data)) {
                 $data['brand_id'] = $data['brand_id'] ?: null;
+            }
+
+            // Safety belt (#20): empty string means unchanged, never wipe cost/markup
+            foreach (['cost_per_item', 'sync_markup_type', 'sync_markup_value'] as $costField) {
+                if (array_key_exists($costField, $data) && $data[$costField] === '') {
+                    unset($data[$costField]);
+                }
             }
 
             // Map frontend 'quantity' to 'stock_quantity' for mass assignment
@@ -751,11 +906,10 @@ class ProductController extends Controller
                 unset($data['quantity']);
             }
             
-            // Handle tags explicitly to allow clearing all tags
-            if (!$request->has('tags')) {
-                $data['tags'] = [];
+            if ($request->has('tags')) {
+                $data['tags'] = is_array($request->tags) ? array_values($request->tags) : [];
             } else {
-                $data['tags'] = array_values($request->tags);
+                unset($data['tags']); // absent means unchanged, not clear
             }
 
             // Ensure booleans fallbacks if not sent in the payload
@@ -770,10 +924,15 @@ class ProductController extends Controller
             }
 
             if ($request->has('size_guide')) {
-                $product->size_guide = $request->size_guide;
+                $product->size_guide = \App\Services\HtmlSanitizer::clean($request->size_guide);
             }
 
             $product->update($data);
+
+            // Manual republish overrides a supplier-unavailable stamp.
+            if ($newStatus === 'published' && !empty($product->supplier_unavailable_at)) {
+                $product->clearSupplierUnavailable();
+            }
 
             if ($request->has('name')) {
                 // Only update slug if name actually changed significantly
@@ -808,6 +967,10 @@ class ProductController extends Controller
                 );
             }
 
+            if ($product->variants()->exists()) {
+                $product->stock_quantity = (int) $product->variants()->sum('available_quantity');
+                $product->save();
+            }
             // Sync categories on update
             if ($request->has('category_ids') || $request->has('category_id') || $request->has('sub_category_id') || $request->has('sub_sub_category_id')) {
                 $allCategoryIds = [];
@@ -827,7 +990,7 @@ class ProductController extends Controller
                 $product->categories()->sync($allCategoryIds);
             }
 
-            return response()->json(['status' => 'success', 'data' => $product->load(['images', 'variants', 'categories'])]);
+            return response()->json(['status' => 'success', 'data' => $this->revealProductForAdmin($product->load(['images', 'variants', 'categories']))]);
         });
     }
 
@@ -874,6 +1037,32 @@ class ProductController extends Controller
             }
         }
 
+        // L14: reject negative variant stock/price and discount above price.
+        foreach ($variants as $i => $row) {
+            if (!is_array($row)) {
+                continue;
+            }
+            foreach (['qty', 'available_quantity', 'stock'] as $qtyKey) {
+                if (isset($row[$qtyKey]) && is_numeric($row[$qtyKey]) && (float) $row[$qtyKey] < 0) {
+                    throw \Illuminate\Validation\ValidationException::withMessages([
+                        "variant_combinations.{$i}.{$qtyKey}" => ['Variant stock cannot be negative.'],
+                    ]);
+                }
+            }
+            $rowPrice = isset($row['price']) && is_numeric($row['price']) ? (float) $row['price'] : null;
+            if ($rowPrice !== null && $rowPrice < 0) {
+                throw \Illuminate\Validation\ValidationException::withMessages([
+                    "variant_combinations.{$i}.price" => ['Variant price cannot be negative.'],
+                ]);
+            }
+            $rowDiscount = $row['discount_price'] ?? ($row['discount'] ?? null);
+            if ($rowPrice !== null && is_numeric($rowDiscount) && (float) $rowDiscount > $rowPrice + 0.005) {
+                throw \Illuminate\Validation\ValidationException::withMessages([
+                    "variant_combinations.{$i}.discount_price" => ['Variant discount price cannot exceed the variant price.'],
+                ]);
+            }
+        }
+
         return [
             'variants' => $variants,
             'files' => $files,
@@ -884,15 +1073,80 @@ class ProductController extends Controller
     public function destroy($id)
     {
         $product = Product::findOrFail($id);
-        
+
         DB::transaction(function () use ($product) {
-            // Delete related cart items
-            \App\Models\Cart::where('product_id', $product->id)->delete();
-            
+            $variantIds = $product->variants()->withTrashed()->pluck('id')->all();
+            \App\Models\Cart::where('product_id', $product->id)
+                ->when(!empty($variantIds), function ($q) use ($variantIds) {
+                    $q->orWhereIn('variant_id', $variantIds);
+                })
+                ->delete();
+
             $product->delete();
         });
+        $this->clearHomePublicCache();
 
-        return response()->json(['status' => 'success', 'message' => 'Product deleted successfully']);
+        return response()->json(['status' => 'success', 'message' => 'Product moved to trash successfully']);
+    }
+
+    public function restore($id)
+    {
+        $product = Product::onlyTrashed()->findOrFail($id);
+
+        DB::transaction(function () use ($product) {
+            $product->restore();
+        });
+
+        return response()->json([
+            'status' => 'success',
+            'message' => 'Product restored successfully',
+            'data' => $product->fresh(),
+        ]);
+    }
+
+    public function forceDestroy($id)
+    {
+        $product = Product::withTrashed()->findOrFail($id);
+
+        DB::transaction(function () use ($product) {
+            $variantIds = $product->variants()->withTrashed()->pluck('id')->all();
+            \App\Models\Cart::where('product_id', $product->id)
+                ->when(!empty($variantIds), function ($q) use ($variantIds) {
+                    $q->orWhereIn('variant_id', $variantIds);
+                })
+                ->delete();
+
+            $product->forceDelete();
+        });
+
+        return response()->json([
+            'status' => 'success',
+            'message' => 'Product permanently deleted successfully',
+        ]);
+    }
+
+    public function bulkUpdateCampaign(Request $request)
+    {
+        $request->validate([
+            'product_ids' => 'required|array|min:1',
+            'product_ids.*' => 'integer|exists:products,id',
+            'is_campaign' => 'required|boolean',
+        ]);
+
+        $isCampaign = $request->boolean('is_campaign');
+        $updatedCount = Product::whereIn('id', $request->product_ids)->update([
+            'is_campaign' => $isCampaign,
+        ]);
+        $this->clearHomePublicCache();
+
+        return response()->json([
+            'status' => 'success',
+            'updated_count' => $updatedCount,
+            'is_campaign' => $isCampaign,
+            'message' => $isCampaign
+                ? "{$updatedCount} product(s) added to campaign successfully."
+                : "{$updatedCount} product(s) removed from campaign successfully.",
+        ]);
     }
 
     public function bulkUpdateStatus(Request $request)
@@ -903,7 +1157,19 @@ class ProductController extends Controller
             'status' => 'required|in:published,draft,archived',
         ]);
 
-        Product::whereIn('id', $request->product_ids)->update(['status' => $request->status]);
+        if ($request->status === 'published') {
+                $bulkUpdate = ['status' => 'published'];
+                if (Product::hasSupplierUnavailableColumns()) {
+                    // Manual republish overrides a supplier-unavailable stamp.
+                    $bulkUpdate['supplier_unavailable_at'] = null;
+                    $bulkUpdate['supplier_unavailable_supplier'] = null;
+                    $bulkUpdate['supplier_unavailable_reason'] = null;
+                }
+                Product::whereIn('id', $request->product_ids)->where('price', '>', 0)->update($bulkUpdate);
+            } else {
+                Product::whereIn('id', $request->product_ids)->update(['status' => $request->status]);
+            }
+        $this->clearHomePublicCache();
 
         return response()->json([
             'status' => 'success',
@@ -914,20 +1180,92 @@ class ProductController extends Controller
     public function bulkDestroy(Request $request)
     {
         $request->validate([
-            'product_ids' => 'required|array',
+            'product_ids' => 'required|array|min:1',
             'product_ids.*' => 'integer|exists:products,id',
         ]);
 
         DB::transaction(function () use ($request) {
-            // Delete related cart items
-            \App\Models\Cart::whereIn('product_id', $request->product_ids)->delete();
-            
+            $variantIds = ProductVariant::withTrashed()
+                ->whereIn('product_id', $request->product_ids)
+                ->pluck('id')
+                ->all();
+
+            \App\Models\Cart::whereIn('product_id', $request->product_ids)
+                ->when(!empty($variantIds), function ($q) use ($variantIds) {
+                    $q->orWhereIn('variant_id', $variantIds);
+                })
+                ->delete();
+
             Product::destroy($request->product_ids);
+        });
+        $this->clearHomePublicCache();
+
+        return response()->json([
+            'status' => 'success',
+            'message' => count($request->product_ids) . ' product(s) moved to trash successfully'
+        ]);
+    }
+
+    public function bulkRestore(Request $request)
+    {
+        $request->validate([
+            'product_ids' => 'required|array|min:1',
+            'product_ids.*' => 'integer',
+        ]);
+
+        $restoredCount = 0;
+
+        DB::transaction(function () use ($request, &$restoredCount) {
+            $products = Product::onlyTrashed()->whereIn('id', $request->product_ids)->get();
+            foreach ($products as $product) {
+                $product->restore();
+                $restoredCount++;
+            }
         });
 
         return response()->json([
             'status' => 'success',
-            'message' => count($request->product_ids) . ' products deleted successfully'
+            'restored_count' => $restoredCount,
+            'message' => "{$restoredCount} product(s) restored successfully.",
+        ]);
+    }
+
+    public function bulkForceDestroy(Request $request)
+    {
+        $request->validate([
+            'product_ids' => 'required|array|min:1',
+            'product_ids.*' => 'integer',
+        ]);
+
+        $deletedCount = 0;
+
+        DB::transaction(function () use ($request, &$deletedCount) {
+            $products = Product::withTrashed()->whereIn('id', $request->product_ids)->get();
+            $productIds = $products->pluck('id')->all();
+
+            if (!empty($productIds)) {
+                $variantIds = ProductVariant::withTrashed()
+                    ->whereIn('product_id', $productIds)
+                    ->pluck('id')
+                    ->all();
+
+                \App\Models\Cart::whereIn('product_id', $productIds)
+                    ->when(!empty($variantIds), function ($q) use ($variantIds) {
+                        $q->orWhereIn('variant_id', $variantIds);
+                    })
+                    ->delete();
+
+                foreach ($products as $product) {
+                    $product->forceDelete();
+                    $deletedCount++;
+                }
+            }
+        });
+
+        return response()->json([
+            'status' => 'success',
+            'deleted_count' => $deletedCount,
+            'message' => "{$deletedCount} product(s) permanently deleted.",
         ]);
     }
 
@@ -1029,18 +1367,11 @@ class ProductController extends Controller
             'product_ids' => 'required|array|min:1',
             'product_ids.*' => 'integer|exists:products,id',
             'markup_type' => 'required|in:percentage,fixed',
-            'markup_value' => 'required|numeric|min:-10000|max:10000',
+            'markup_value' => 'required|numeric|gt:0|max:10000',
         ]);
 
         $type = $validated['markup_type'];
         $value = (float) $validated['markup_value'];
-
-        if ($type === 'percentage' && $value < -99) {
-            return response()->json([
-                'status' => 'error',
-                'message' => 'Percentage margin cannot be less than -99%.',
-            ], 422);
-        }
 
         $updatedCount = 0;
 

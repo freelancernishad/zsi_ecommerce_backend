@@ -2,6 +2,7 @@
 
 namespace App\Services\Login;
 
+use App\Support\AuthCookie;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Auth;
 use Illuminate\Support\Facades\Hash;
@@ -41,39 +42,43 @@ class GoogleAuthService
                     $redirectUri = rtrim($frontendUrl, '/') . $path;
                 }
 
-                $tokenResponse = Http::post('https://oauth2.googleapis.com/token', [
-                    'code' => $code,
-                    'client_id' => $clientId,
-                    'client_secret' => $clientSecret,
-                    'redirect_uri' => $redirectUri,
-                    'grant_type' => 'authorization_code',
-                ]);
+                // Google's token endpoint requires form encoding; short timeouts
+                // so a hung upstream cannot hang the login request (M20).
+                $tokenResponse = Http::asForm()
+                    ->connectTimeout(3)
+                    ->timeout(5)
+                    ->post('https://oauth2.googleapis.com/token', [
+                        'code' => $code,
+                        'client_id' => $clientId,
+                        'client_secret' => $clientSecret,
+                        'redirect_uri' => $redirectUri,
+                        'grant_type' => 'authorization_code',
+                    ]);
 
-                if ($tokenResponse->failed()) {
+                $accessToken = $tokenResponse->json('access_token');
+                if ($tokenResponse->failed() || !$accessToken) {
                     return response()->json([
-                        'error' => 'Failed to exchange Google orientation code.',
-                        'details' => $tokenResponse->json()
-                    ], 400);
+                        'error' => 'Invalid Google credentials.',
+                    ], 401);
                 }
-
-                $accessToken = $tokenResponse->json()['access_token'];
             }
 
             if (!$accessToken) {
                 return response()->json([
-                    'error' => 'No access token or code provided.',
-                ], 400);
+                    'error' => 'Invalid Google credentials.',
+                ], 401);
             }
 
-            // Fetch user data from Google API
-            $response = Http::get('https://www.googleapis.com/oauth2/v3/userinfo', [
-                'access_token' => $accessToken,
-            ]);
+            // Fetch user data from Google API (token in header, not query string)
+            $response = Http::withToken($accessToken)
+                ->connectTimeout(3)
+                ->timeout(5)
+                ->get('https://www.googleapis.com/oauth2/v3/userinfo');
 
             if ($response->failed() || !isset($response['email'])) {
                 return response()->json([
-                    'error' => 'Invalid access token or Google API error.',
-                ], 400);
+                    'error' => 'Invalid Google credentials.',
+                ], 401);
             }
 
             $userData = $response->json();
@@ -114,17 +119,17 @@ class GoogleAuthService
                 ], 500);
             }
 
-            return response()->json([
+            return AuthCookie::attachFresh(response()->json([
                 'success' => true,
-                'token' => $token,
                 'user' => $userPayload,
-            ], 200);
+            ], 200), 'user_token', $token, AuthCookie::userMinutes());
 
-        } catch (\Exception $e) {
+        } catch (\Throwable $e) {
+            // Log server-side only; never leak transport/DB details to the client.
+            \Illuminate\Support\Facades\Log::error('Google authentication failed: ' . $e->getMessage());
             return response()->json([
-                'error' => 'An error occurred during Google authentication.',
-                'details' => $e->getMessage(),
-            ], 500);
+                'error' => 'Invalid Google credentials.',
+            ], 401);
         }
     }
 }

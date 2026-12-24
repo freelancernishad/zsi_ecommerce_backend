@@ -3,6 +3,7 @@
 namespace App\Services;
 
 use App\Mail\OrderConfirmationMail;
+use App\Mail\OrderShippedMail;
 use App\Models\Order;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
@@ -80,6 +81,46 @@ class OrderEmailService
                 Log::warning("Failed to revert confirmation_email_sent_at for Order #{$order->id}: " . $revertErr->getMessage());
             }
 
+            return false;
+        }
+    }
+
+    /** Send shipped email at most once per order. */
+    public function sendOrderShipped(Order $order): bool
+    {
+        $recipient = null;
+        try {
+            $claimed = DB::transaction(function () use ($order, &$recipient) {
+                $locked = Order::with('user')->where('id', $order->id)->lockForUpdate()->first();
+                if (!$locked) return false;
+                $details = is_array($locked->payment_details) ? $locked->payment_details : [];
+                if (!empty($locked->shipped_email_sent_at) || !empty($details['shipped_email_sent_at'])) return false;
+                $candidate = trim((string) ($locked->shipping_email ?: $locked->user?->email ?: ''));
+                if ($candidate === '' || !filter_var($candidate, FILTER_VALIDATE_EMAIL)) return false;
+                $recipient = $candidate;
+                $details['shipped_email_sent_at'] = now()->toIso8601String();
+                $locked->payment_details = $details;
+                if (\Illuminate\Support\Facades\Schema::hasColumn('orders', 'shipped_email_sent_at')) {
+                    $locked->shipped_email_sent_at = now();
+                }
+                $locked->save();
+                return true;
+            });
+        } catch (\Throwable $e) { Log::error('Shipped email lock failed: ' . $e->getMessage()); return false; }
+        if (!$claimed || !$recipient) return false;
+        try {
+            $fresh = Order::with(['items.product','items.variant','user'])->find($order->id);
+            if (!$fresh) return false;
+            Mail::to($recipient)->send(new OrderShippedMail($fresh));
+            return true;
+        } catch (\Throwable $e) {
+            Log::error('Shipped email failed: ' . $e->getMessage());
+            try { DB::transaction(function () use ($order) {
+                $locked = Order::where('id', $order->id)->lockForUpdate()->first();
+                if ($locked) { $d = is_array($locked->payment_details) ? $locked->payment_details : []; unset($d['shipped_email_sent_at']); $locked->payment_details = $d;
+                    if (\Illuminate\Support\Facades\Schema::hasColumn('orders','shipped_email_sent_at')) $locked->shipped_email_sent_at = null;
+                    $locked->save(); }
+            }); } catch (\Throwable $ignored) {}
             return false;
         }
     }

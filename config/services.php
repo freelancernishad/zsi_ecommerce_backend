@@ -41,6 +41,10 @@ return [
         'webhook' => env('STRIPE_WEBHOOK_SECRET'),
     ],
 
+    'abstractapi' => [
+        'email_validation_key' => env('ABSTRACTAPI_EMAIL_KEY'),
+    ],
+
     'gemini' => [
         'key' => env('GEMINI_API_KEY'),
     ],
@@ -48,6 +52,19 @@ return [
     'cj' => [
         'api_key' => env('CJ_API_KEY'),
         'base_url' => env('CJ_BASE_URL', 'https://developers.cjdropshipping.com/api2.0/v1'),
+    ],
+
+    'apple' => [
+        'client_id' => env('APPLE_CLIENT_ID'),
+        // Reserved for future server-to-server code exchange; not read yet.
+        'team_id' => env('APPLE_TEAM_ID'),
+        'key_id' => env('APPLE_KEY_ID'),
+        'private_key_path' => env('APPLE_PRIVATE_KEY_PATH'),
+    ],
+
+    'revalidate' => [
+        'secret' => env('REVALIDATE_SECRET'),
+        'frontend_url' => env('FRONTEND_URL'),
     ],
 
 ];

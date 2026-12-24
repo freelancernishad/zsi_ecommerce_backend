@@ -11,7 +11,7 @@ class OrderItem extends Model
 
     protected $fillable = [
         'order_id', 'product_id', 'variant_id', 'quantity', 'price',
-        'regular_price', 'discount_price'
+        'regular_price', 'discount_price', 'restocked_qty'
     ];
 
     public function order()

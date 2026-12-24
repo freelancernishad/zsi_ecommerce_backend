@@ -12,6 +12,7 @@ class VerifyEmail extends Mailable
 
     protected $user;
     protected $verify_url;
+    protected $plainToken;
 
     /**
      * Create a new notification instance.
@@ -20,10 +21,13 @@ class VerifyEmail extends Mailable
      * @param  string  $verify_url
      * @return void
      */
-    public function __construct($user, $verify_url)
+    public function __construct($user, $verify_url, $plainToken = null)
     {
         $this->user = $user;
         $this->verify_url = $verify_url;
+        // Only the SHA-256 of this token is stored in the DB; the plain
+        // value exists solely in the emailed link.
+        $this->plainToken = $plainToken;
     }
 
 
@@ -43,6 +47,7 @@ class VerifyEmail extends Mailable
                      ->with([
                          'user' => $this->user,
                          'verify_url' => $this->verify_url,
+                        'plainToken' => $this->plainToken,
                      ]);
      }
 }

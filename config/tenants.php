@@ -63,6 +63,27 @@ return [
 
     /*
     |--------------------------------------------------------------------------
+    | Auth Cookie Domain per API Host
+    |--------------------------------------------------------------------------
+    |
+    | Each store has its own api.* subdomain pointing at this same backend.
+    | The auth cookie must be scoped to that store's parent domain so the
+    | admin/storefront subdomains can see it. A browser rejects a cookie
+    | whose Domain does not suffix-match the response host, so this must
+    | be resolved per request host — never from the Origin header and
+    | never one global value for all tenants.
+    |
+    */
+    'cookie_domains' => [
+        'api.goldenmarkstore.com'     => '.goldenmarkstore.com',
+        'api.bismillahfashionusa.com' => '.bismillahfashionusa.com',
+        'api.ebsdeals.com'            => '.ebsdeals.com',
+        'api.cheaperbro.com'          => '.cheaperbro.com',
+        'api.everythingpet.org'       => '.everythingpet.org',
+    ],
+
+    /*
+    |--------------------------------------------------------------------------
     | Default Fallback Database
     |--------------------------------------------------------------------------
     */

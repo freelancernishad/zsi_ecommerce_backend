@@ -6,6 +6,7 @@ use App\Http\Controllers\Controller;
 use App\Models\Order;
 use App\Models\OrderStatusHistory;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Auth;
 use Illuminate\Support\Facades\DB;
 use App\Utils\LogAction;
 
@@ -48,6 +49,9 @@ class OrderController extends Controller
                 }
             } elseif ($status === 'in_progress') {
                 $query->whereIn('delivery_status', ['pending', 'processing']);
+            } elseif ($status === 'refund_needed') {
+                // Money that arrived but could not be refunded automatically.
+                $query->whereNotNull('payment_details->refund_needed');
             }
         }
 
@@ -65,17 +69,66 @@ class OrderController extends Controller
         }
 
         // Sorting
-        $sortBy = $request->get('sort_by', 'created_at');
-        $sortOrder = $request->get('sort_order', 'desc');
+        $sortBy = in_array($request->get('sort_by'), ['created_at', 'total', 'id', 'status', 'payment_status'], true)
+            ? $request->get('sort_by') : 'created_at';
+        $sortOrder = strtolower((string) $request->get('sort_order', 'desc')) === 'asc' ? 'asc' : 'desc';
         $query->orderBy($sortBy, $sortOrder);
 
-        $perPage = $request->get('per_page', 8);
+        $rawPerPage = $request->get('per_page', 8);
+        $perPage = is_numeric($rawPerPage) ? max(1, min(100, (int) $rawPerPage)) : 8;
         $orders = $query->paginate($perPage);
 
         return response()->json([
             'status' => 'success',
             'data' => $orders
         ]);
+    }
+
+    public function exportCsv(Request $request)
+    {
+        $query = Order::query()->latest();
+        if ($request->filled('status') && $request->status !== 'all') $query->where('status', $request->status);
+        if ($request->filled('search')) { $s = $request->search; $query->where(fn ($q) => $q->where('order_number','like',"%{$s}%")->orWhere('shipping_email','like',"%{$s}%")); }
+        return response()->stream(function () use ($query) {
+            $f = fopen('php://output','w');
+            fputcsv($f, ['Order ID','Order Number','Customer','Email','Status','Payment Status','Total','Created At']);
+            $query->chunk(500, function ($orders) use ($f) {
+                foreach ($orders as $o) fputcsv($f, array_map([\App\Services\HtmlSanitizer::class,'csvCell'],
+                    [$o->id,$o->order_number,trim(($o->shipping_first_name??'').' '.($o->shipping_last_name??'')),$o->shipping_email,$o->status,$o->payment_status,$o->total,optional($o->created_at)->format('Y-m-d H:i:s')]));
+            });
+            fclose($f);
+        }, 200, ['Content-Type'=>'text/csv','Content-Disposition'=>'attachment; filename="orders_export_'.date('Y-m-d_H-i').'.csv"']);
+    }
+
+    public function supplierQueue(Request $request)
+    {
+        $orders = Order::with(['items.product', 'items.variant'])
+            ->whereNotIn('status', ['cancelled', 'refunded', 'returned', 'shipped', 'out_for_delivery', 'delivered', 'completed'])
+            ->where(function ($q) {
+                $q->whereIn('payment_status', ['paid', 'partially_refunded'])
+                  ->orWhereRaw("LOWER(COALESCE(payment_method,'')) IN ('cod','cash_on_delivery','cash')");
+            })
+            ->latest()->limit(200)->get();
+        $rows = [];
+        foreach ($orders as $order) {
+            foreach ($order->items as $item) {
+                $prod = $item->product;
+                if (!$prod) continue;
+                $supplier = null; $supplierRef = null; $already = false;
+                if ($prod->is_cj_product) { $supplier = 'cj'; $supplierRef = $prod->cj_product_id; $already = !empty($order->cj_order_id); }
+                elseif ($prod->is_alibaba_product) { $supplier = 'alibaba'; $supplierRef = $prod->alibaba_product_id; $already = !empty($order->alibaba_order_id); }
+                elseif ($prod->is_aliexpress_product) { $supplier = 'aliexpress'; $supplierRef = $prod->aliexpress_product_id; }
+                elseif ($prod->is_amazon_product) { $supplier = 'amazon'; $supplierRef = $prod->amazon_asin; }
+                elseif ($prod->is_walmart_product) { $supplier = 'walmart'; $supplierRef = $prod->walmart_item_id; }
+                if (!$supplier || $already) continue;
+                $rows[] = ['order_id'=>$order->id,'order_number'=>$order->order_number,'payment_status'=>$order->payment_status,
+                    'status'=>$order->status,'supplier'=>$supplier,'supplier_ref'=>$supplierRef,
+                    'product_id'=>$prod->id,'product_name'=>$prod->name,'variant'=>$item->variant?->combination_label,'quantity'=>$item->quantity,
+                    'action'=> $supplier === 'cj' ? 'POST /api/admin/cj/orders/' . $order->id . '/fulfill'
+                        : ($supplier === 'alibaba' ? 'POST /api/admin/alibaba/orders/create with local_order_id=' . $order->id : 'Order manually from supplier')];
+            }
+        }
+        return response()->json(['status' => 'success', 'data' => $rows]);
     }
 
     public function stats()
@@ -102,25 +155,51 @@ class OrderController extends Controller
 
     public function update(Request $request, $id)
     {
-        $order = Order::with('items')->findOrFail($id);
-
         $request->validate([
             'items' => 'required|array',
             'items.*.id' => 'required|exists:order_items,id',
-            'items.*.quantity' => 'required|integer|min:1',
+            'items.*.quantity' => 'required|integer|min:1|max:' . (int) config('cart.max_quantity', 1000),
             'items.*.price' => 'required|numeric|min:0',
             'items.*.regular_price' => 'nullable|numeric|min:0',
             'items.*.discount_price' => 'nullable|numeric|min:0',
             'shipping_cost' => 'nullable|numeric|min:0',
             'discount' => 'nullable|numeric|min:0',
+            'notes' => 'nullable|string|max:2000',
         ]);
 
-        DB::beginTransaction();
         try {
-            // Update items
-            foreach ($request->items as $itemData) {
-                $item = $order->items()->find($itemData['id']);
-                if ($item) {
+            $order = DB::transaction(function () use ($request, $id) {
+                $order = Order::with('items')->whereKey($id)->lockForUpdate()->firstOrFail();
+
+                $state = strtolower((string) ($order->delivery_status ?: $order->status));
+                if (in_array($state, ['cancelled', 'refunded'], true)
+                    || strtolower((string) $order->payment_status) === 'refunded') {
+                    throw new \DomainException('A cancelled or refunded order cannot be edited.');
+                }
+
+                // M10: net stock delta per variant/product, applied only when
+                // this order's stock was actually deducted and not restocked.
+                $adjustStock = $order->stock_deducted && !$order->restocked_at;
+                $deltas = []; // key "v:{variant_id}" or "p:{product_id}" => [variantId, productId, delta]
+                $addDelta = function ($item, int $delta) use (&$deltas) {
+                    if ($delta === 0) {
+                        return;
+                    }
+                    $key = $item->variant_id ? 'v:' . $item->variant_id : 'p:' . $item->product_id;
+                    if (!isset($deltas[$key])) {
+                        $deltas[$key] = [$item->variant_id ? (int) $item->variant_id : null, (int) $item->product_id, 0];
+                    }
+                    $deltas[$key][2] += $delta;
+                };
+
+                $keptItemIds = [];
+                foreach ($request->items as $itemData) {
+                    $item = $order->items->firstWhere('id', (int) $itemData['id']);
+                    if (!$item) {
+                        throw new \DomainException('One or more items do not belong to this order.');
+                    }
+                    $addDelta($item, (int) $itemData['quantity'] - (int) $item->quantity);
+
                     $reg = $itemData['regular_price'] ?? $item->regular_price ?? $itemData['price'];
                     $disc = $itemData['discount_price'] ?? $item->discount_price ?? 0;
                     $sellingPrice = max(0, $reg - $disc);
@@ -131,48 +210,69 @@ class OrderController extends Controller
                         'regular_price' => $reg,
                         'discount_price' => $disc,
                     ]);
+                    $keptItemIds[] = $item->id;
                 }
-            }
 
-            // Recalculate Subtotal based on the updated items
-            $subtotal = $order->items()->sum(DB::raw('quantity * price'));
-
-            // Get Tax Rate for the order's state
-            $taxRate = 0;
-            if ($order->shipping_state && $order->shipping_country) {
-                $taxRecord = DB::table('taxes')
-                    ->where('country', $order->shipping_country)
-                    ->where('state', $order->shipping_state)
-                    ->first();
-                
-                if ($taxRecord) {
-                    $taxRate = $taxRecord->tax_rate;
+                // Removed items give their full quantity back.
+                foreach ($order->items as $existingItem) {
+                    if (!in_array($existingItem->id, $keptItemIds, true)) {
+                        $addDelta($existingItem, -(int) $existingItem->quantity);
+                    }
                 }
-            }
+                $order->items()->whereNotIn('id', $keptItemIds)->delete();
 
-            $taxAmount = ($subtotal * $taxRate) / 100;
-            $shippingCost = $request->get('shipping_cost', $order->shipping_cost);
-            $discount = $request->get('discount', $order->discount);
-            $total = $subtotal + $taxAmount + $shippingCost - $discount;
+                if ($adjustStock) {
+                    $stock = app(\App\Services\OrderStockService::class);
+                    foreach ($deltas as [$variantId, $productId, $delta]) {
+                        $stock->applyDelta($variantId, $productId, $delta);
+                    }
+                }
 
-            // Update Order Totals
-            $order->update([
-                'subtotal' => $subtotal,
-                'tax' => $taxAmount,
-                'shipping_cost' => $shippingCost,
-                'discount' => $discount,
-                'total' => $total,
-            ]);
+                // Recalculate Subtotal based on the updated items
+                $subtotal = $order->items()->sum(DB::raw('quantity * price'));
 
-            DB::commit();
+                $taxRate = 0;
+                if ($order->shipping_state && $order->shipping_country) {
+                    $taxRecord = DB::table('taxes')
+                        ->where('country', $order->shipping_country)
+                        ->where('state', $order->shipping_state)
+                        ->first();
+                    if ($taxRecord) {
+                        $taxRate = $taxRecord->tax_rate;
+                    }
+                }
+
+                $shippingCost = (float) $request->get('shipping_cost', $order->shipping_cost);
+                $discount = min((float) $request->get('discount', $order->discount), $subtotal + $shippingCost);
+                $taxAmount = round((max(0, $subtotal - min($discount, $subtotal)) * $taxRate) / 100, 2);
+                $total = max(0, round($subtotal + $taxAmount + $shippingCost - $discount, 2));
+
+                $updatePayload = [
+                    'subtotal' => $subtotal,
+                    'tax' => $taxAmount,
+                    'shipping_cost' => $shippingCost,
+                    'discount' => $discount,
+                    'total' => $total,
+                ];
+                if ($request->exists('notes')) {
+                    $updatePayload['notes'] = $request->get('notes');
+                }
+                $order->update($updatePayload);
+
+                return $order;
+            });
+
             return response()->json([
                 'status' => 'success',
                 'message' => 'Order updated and recalculated successfully',
                 'data' => $order->load('items')
             ]);
-
+        } catch (\DomainException $e) {
+            return response()->json([
+                'status' => 'error',
+                'message' => $e->getMessage()
+            ], 422);
         } catch (\Exception $e) {
-            DB::rollBack();
             return response()->json([
                 'status' => 'error',
                 'message' => 'Failed to update order: ' . $e->getMessage()
@@ -182,125 +282,205 @@ class OrderController extends Controller
 
     public function updateStatus(Request $request, $id)
     {
-        $request->validate([
-            'payment_status' => 'nullable|string',
-            'fulfillment_status' => 'nullable|string',
-            'delivery_status' => 'nullable|string',
-            'status' => 'nullable|string',
-            'courier_name' => 'nullable|string',
-            'tracking_number' => 'nullable|string',
-            'tracking_url' => 'nullable|string',
-            'shipped_at' => 'nullable|date',
-        ]);
-
-        $order = Order::findOrFail($id);
-        
-        $updateData = $request->only([
-            'payment_status', 'fulfillment_status', 'delivery_status', 'status',
-            'courier_name', 'tracking_number', 'tracking_url', 'shipped_at'
-        ]);
-
-        if ($request->has('status') && !$request->has('delivery_status')) {
-            $updateData['delivery_status'] = $request->status;
-        } elseif ($request->has('delivery_status') && !$request->has('status')) {
-            $updateData['status'] = $request->delivery_status;
-        }
-
-        $previousStatus = strtolower((string) ($order->delivery_status ?: $order->status));
-
-        // Auto-set shipped_at if delivery_status is 'shipped' and not already set
-        if (($request->delivery_status === 'shipped' || $request->status === 'shipped') && !$order->shipped_at) {
-            $updateData['shipped_at'] = now();
-        }
-
-        $order->update($updateData);
-
-        $newStatus = strtolower((string) ($updateData['delivery_status'] ?? $updateData['status'] ?? $previousStatus));
-        // Restore inventory when an order is cancelled for the first time (#12)
-        if ($newStatus === 'cancelled' && $previousStatus !== 'cancelled' && in_array(strtolower((string) $order->payment_status), ['paid', 'processing'], true)) {
-            $order->loadMissing('items');
-            foreach ($order->items as $item) {
-                if ($item->variant_id) {
-                    \App\Models\ProductVariant::where('id', $item->variant_id)->increment('available_quantity', (int) $item->quantity);
-                } else {
-                    \App\Models\Product::where('id', $item->product_id)->increment('stock_quantity', (int) $item->quantity);
-                }
-            }
-        }
-
-        if ($request->has('delivery_status') || $request->has('status')) {
-            $newStatus = $request->delivery_status ?? $request->status;
-            LogAction::record($order->user_id, 'order_status_updated', "Order #{$order->order_number} status updated to {$newStatus}", ['order_id' => $order->id, 'new_status' => $newStatus]);
-        }
-
-        return response()->json([
-            'status' => 'success', 
-            'message' => "Order status/tracking updated successfully",
-            'data' => $order
-        ]);
-    }
-
-    /**
-     * Update an existing order's items, shipping, discount, or totals (#23).
-     */
-    public function update(Request $request, $id)
-    {
-        $order = Order::with('items')->findOrFail($id);
-
         $validated = $request->validate([
-            'shipping_cost' => 'nullable|numeric|min:0',
-            'discount' => 'nullable|numeric|min:0',
-            'tax' => 'nullable|numeric|min:0',
-            'notes' => 'nullable|string|max:2000',
-            'items' => 'nullable|array',
-            'items.*.product_id' => 'required_with:items|integer|exists:products,id',
-            'items.*.variant_id' => 'nullable|integer',
-            'items.*.quantity' => 'required_with:items|integer|min:1',
-            'items.*.price' => 'required_with:items|numeric|min:0',
+            'payment_status' => 'nullable|string|in:unpaid,pending,processing,paid,failed,cancelled,refunded,partially_refunded',
+            'fulfillment_status' => 'nullable|string|in:unfulfilled,partial,fulfilled,returned,cancelled',
+            'delivery_status' => 'nullable|string|in:pending,processing,confirmed,shipped,out_for_delivery,delivered,completed,cancelled,return_requested,returned,refunded',
+            'status' => 'nullable|string|in:pending,processing,confirmed,shipped,out_for_delivery,delivered,completed,cancelled,return_requested,returned,refunded',
+            'courier_name' => 'nullable|string|max:100',
+            'tracking_number' => 'nullable|string|max:100',
+            'tracking_url' => ['nullable', 'string', 'max:500', 'url:http,https'],
+            'shipped_at' => 'nullable|date',
+            'manual_payment_note' => 'nullable|string|max:500',
         ]);
 
-        $subtotal = (float) $order->subtotal;
-        if (isset($validated['items'])) {
-            $subtotal = 0.0;
-            $order->items()->delete();
-            foreach ($validated['items'] as $itemData) {
-                $qty = (int) $itemData['quantity'];
-                $price = (float) $itemData['price'];
-                $subtotal += ($qty * $price);
-                $order->items()->create([
-                    'product_id' => $itemData['product_id'],
-                    'variant_id' => $itemData['variant_id'] ?? null,
-                    'quantity' => $qty,
-                    'price' => $price,
-                ]);
-            }
+        // M22: manually marking an order paid/refunded needs admin or super_admin.
+        if ($request->filled('payment_status')
+            && in_array(strtolower((string) $request->payment_status), ['paid', 'refunded', 'partially_refunded'], true)
+            && !in_array(optional(\Illuminate\Support\Facades\Auth::guard('admin')->user())->role ?? 'super_admin', ['admin', 'super_admin'], true)) {
+            return response()->json([
+                'status' => 'error',
+                'message' => 'Your role does not allow changing payment status.',
+            ], 403);
         }
 
-        $shippingCost = array_key_exists('shipping_cost', $validated) && $validated['shipping_cost'] !== null
-            ? (float) $validated['shipping_cost']
-            : (float) $order->shipping_cost;
-        $discount = array_key_exists('discount', $validated) && $validated['discount'] !== null
-            ? min((float) $validated['discount'], $subtotal)
-            : (float) $order->discount;
-        $tax = array_key_exists('tax', $validated) && $validated['tax'] !== null
-            ? (float) $validated['tax']
-            : (float) $order->tax;
+        // M8: allowed delivery/status transitions. Cancelled/refunded are
+        // terminal — a cancelled order can never come back (kills H4 loop).
+        $deliveryTransitions = [
+            'pending' => ['processing', 'confirmed', 'cancelled'],
+            'processing' => ['confirmed', 'shipped', 'cancelled'],
+            'confirmed' => ['processing', 'shipped', 'cancelled'],
+            'shipped' => ['out_for_delivery', 'delivered', 'returned'],
+            'out_for_delivery' => ['delivered', 'shipped', 'returned'],
+            'delivered' => ['completed', 'return_requested', 'returned'],
+            'completed' => ['return_requested', 'returned'],
+            'return_requested' => ['returned', 'delivered'],
+            'returned' => ['refunded'],
+            'cancelled' => [],
+            'refunded' => [],
+            'draft' => ['pending', 'cancelled'],
+        ];
+        $paymentTransitions = [
+            'unpaid' => ['pending', 'processing', 'paid', 'failed', 'cancelled'],
+            'pending' => ['processing', 'paid', 'failed', 'cancelled'],
+            'processing' => ['paid', 'failed'],
+            'paid' => [], // refund only via refund endpoint
+            'failed' => ['pending', 'paid'],
+            'cancelled' => [],
+            'partially_refunded' => [],
+            'refunded' => [],
+        ];
+        $fulfillmentTransitions = [
+            'unfulfilled' => ['partial', 'fulfilled', 'cancelled'],
+            'partial' => ['fulfilled', 'returned', 'cancelled'],
+            'fulfilled' => ['returned'],
+            'returned' => [],
+            'cancelled' => [],
+        ];
 
-        $total = max(0, round($subtotal - $discount + $shippingCost + $tax, 2));
+        if (!empty($validated['status']) && !empty($validated['delivery_status'])
+            && strtolower($validated['status']) !== strtolower($validated['delivery_status'])) {
+            return response()->json(['status' => 'error', 'message' => 'status and delivery_status must match.'], 422);
+        }
+        // Cancelling a paid order refunds first (Stripe) or flags manual payout.
+        // The transition is validated BEFORE money moves: an invalid cancel
+        // (e.g. shipped -> cancelled) must never issue a refund (R2).
+        $cancelRefund = [null, 0.0, false];
+        $requestedStatus = strtolower((string) ($validated['delivery_status'] ?? $validated['status'] ?? ''));
+        if ($requestedStatus === 'cancelled') {
+            $existingOrder = Order::findOrFail($id);
+            $prev = strtolower((string) ($existingOrder->delivery_status ?: $existingOrder->status));
+            if ($prev !== 'cancelled' && !in_array('cancelled', $deliveryTransitions[$prev] ?? [], true)) {
+                return response()->json(['status' => 'error',
+                    'message' => "Order status cannot move from '{$prev}' to 'cancelled'."], 422);
+            }
+            if ($prev !== 'cancelled') {
+                try { $cancelRefund = \App\Services\OrderRefundService::refundRemainingOnCancel($existingOrder); }
+                catch (\Throwable $e) { return response()->json(['status'=>'error','message'=>'Refund failed, order not cancelled: ' . $e->getMessage()], 422); }
+            }
+        }
+        try {
+            $order = DB::transaction(function () use ($request, $validated, $id, $deliveryTransitions, $paymentTransitions, $fulfillmentTransitions, $cancelRefund) {
+                $order = Order::whereKey($id)->lockForUpdate()->firstOrFail();
 
-        $order->update([
-            'subtotal' => round($subtotal, 2),
-            'shipping_cost' => round($shippingCost, 2),
-            'discount' => round($discount, 2),
-            'tax' => round($tax, 2),
-            'total' => $total,
-            'notes' => array_key_exists('notes', $validated) ? $validated['notes'] : $order->notes,
-        ]);
+                $updateData = $request->only([
+                    'payment_status', 'fulfillment_status', 'delivery_status', 'status',
+                    'courier_name', 'tracking_number', 'tracking_url', 'shipped_at'
+                ]);
+                if ($request->has('status') && !$request->has('delivery_status')) {
+                    $updateData['delivery_status'] = $request->status;
+                } elseif ($request->has('delivery_status') && !$request->has('status')) {
+                    $updateData['status'] = $request->delivery_status;
+                }
+
+                $previousStatus = strtolower((string) ($order->delivery_status ?: $order->status ?: 'pending'));
+                $newStatus = strtolower((string) ($updateData['delivery_status'] ?? $previousStatus));
+                $previousPayment = strtolower((string) ($order->payment_status ?: 'pending'));
+                $newPayment = strtolower((string) ($updateData['payment_status'] ?? $previousPayment));
+                $previousFulfillment = strtolower((string) ($order->fulfillment_status ?: 'unfulfilled'));
+                $newFulfillment = strtolower((string) ($updateData['fulfillment_status'] ?? $previousFulfillment));
+                $isCod = in_array(strtolower((string) $order->payment_method), ['cod', 'cash_on_delivery', 'cash'], true);
+
+                if ($newStatus !== $previousStatus
+                    && !in_array($newStatus, $deliveryTransitions[$previousStatus] ?? [], true)) {
+                    throw new \DomainException("Order status cannot move from '{$previousStatus}' to '{$newStatus}'.");
+                }
+                if ($newPayment !== $previousPayment) {
+                    if (in_array($newPayment, ['refunded', 'partially_refunded'], true)) {
+                        throw new \DomainException('Use the refund action to refund an order; payment status cannot be set to refunded directly.');
+                    }
+                    if (!in_array($newPayment, $paymentTransitions[$previousPayment] ?? [], true)) {
+                        throw new \DomainException("Payment status cannot move from '{$previousPayment}' to '{$newPayment}'.");
+                    }
+                }
+                // Cancelling forces fulfillment cancelled regardless of payload.
+                if ($newStatus === 'cancelled' && $previousStatus !== 'cancelled') {
+                    $updateData['fulfillment_status'] = 'cancelled';
+                    $newFulfillment = 'cancelled';
+                } elseif ($newFulfillment !== $previousFulfillment
+                    && !in_array($newFulfillment, $fulfillmentTransitions[$previousFulfillment] ?? [], true)) {
+                    throw new \DomainException("Fulfillment status cannot move from '{$previousFulfillment}' to '{$newFulfillment}'.");
+                }
+
+                // Unpaid gateway orders cannot ship/deliver. COD and
+                // manual-paid (same request) are exempt.
+                if (in_array($newStatus, ['shipped', 'out_for_delivery', 'delivered', 'completed'], true)
+                    && $newStatus !== $previousStatus
+                    && !$isCod
+                    && !in_array($newPayment, ['paid', 'partially_refunded'], true)
+                    // Refunded on the way: the parcel must still be able to arrive.
+                    && !($newPayment === 'refunded' && \App\Services\OrderRefundService::goodsHaveLeft($order))) {
+                    throw new \DomainException('This order is not paid yet. Mark it paid (with a note) before shipping or delivering.');
+                }
+
+                if ($newStatus === 'shipped' && !$order->shipped_at) {
+                    $updateData['shipped_at'] = now();
+                }
+
+                // M8/H4: manual paid deducts stock exactly once (conditional);
+                // COD orders were already deducted at checkout, flag stops double.
+                $manualPaid = $newPayment === 'paid' && $previousPayment !== 'paid';
+                if ($manualPaid) {
+                    $details = is_array($order->payment_details) ? $order->payment_details : [];
+                    $details['manual_paid'] = [
+                        'by_user_id' => optional(auth('admin')->user())->id,
+                        'by_name' => optional(auth('admin')->user())->name,
+                        'note' => $validated['manual_payment_note'] ?? null,
+                        'previous_payment_status' => $previousPayment,
+                        'payment_method' => $order->payment_method,
+                        'marked_at' => now()->toIso8601String(),
+                    ];
+                    $updateData['payment_details'] = $details;
+                }
+
+                $order->update($updateData);
+
+                if ($manualPaid) {
+                    app(\App\Services\OrderStockService::class)->deductOnce($order, conditional: true);
+                }
+
+                if ($newStatus === 'cancelled' && $previousStatus !== 'cancelled') {
+                    app(\App\Services\OrderStockService::class)->restockOnce($order);
+                    \App\Services\OrderRefundService::applyCancelRefund($order, $cancelRefund[0], $cancelRefund[1], $cancelRefund[2]);
+                    \App\Services\OrderRefundService::releaseCouponUsage($order);
+                }
+
+                if ($newStatus === 'returned' && $previousStatus !== 'returned') {
+                    app(\App\Services\OrderStockService::class)->restockOnce($order);
+                }
+
+                if ($manualPaid || $newStatus !== $previousStatus) {
+                    $order->statusHistories()->create([
+                        'status' => $newStatus,
+                        'description' => $manualPaid
+                            ? 'Marked as paid manually by admin' . (!empty($validated['manual_payment_note']) ? ': ' . $validated['manual_payment_note'] : '.')
+                            : "Order status updated to {$newStatus} by admin.",
+                    ]);
+                }
+
+                return $order;
+            });
+        } catch (\DomainException $e) {
+            return response()->json(['status' => 'error', 'message' => $e->getMessage()], 422);
+        }
+
+        if (in_array(strtolower((string) ($order->delivery_status ?: $order->status)), ['shipped','out_for_delivery'], true)) {
+            try { app(\App\Services\OrderEmailService::class)->sendOrderShipped($order->fresh()); } catch (\Throwable $e) {}
+        }
+        if ($request->has('delivery_status') || $request->has('status') || $request->has('payment_status')) {
+            LogAction::record($order->user_id, 'order_status_updated', "Order #{$order->order_number} status updated", [
+                'order_id' => $order->id,
+                'status' => $order->status,
+                'delivery_status' => $order->delivery_status,
+                'payment_status' => $order->payment_status,
+                'manual_payment_note' => $validated['manual_payment_note'] ?? null,
+            ]);
+        }
 
         return response()->json([
             'status' => 'success',
-            'message' => 'Order updated successfully.',
-            'data' => $order->fresh('items'),
+            'message' => "Order status/tracking updated successfully",
+            'data' => $order->fresh()
         ]);
     }
 
@@ -308,6 +488,14 @@ class OrderController extends Controller
      * Issue a full or partial Stripe refund for an order (#12).
      */
     public function refund(Request $request, $id)
+    {
+        // Serialize refunds per order: concurrent partial refunds must not
+        // both read the same already-refunded amount and over-refund.
+        return \Illuminate\Support\Facades\Cache::lock('order-refund-' . $id, 30)
+            ->block(10, fn () => $this->refundLocked($request, $id));
+    }
+
+    private function refundLocked(Request $request, $id)
     {
         $order = Order::with('items')->findOrFail($id);
         $validated = $request->validate([
@@ -322,8 +510,18 @@ class OrderController extends Controller
             ], 422);
         }
 
+        $alreadyRefunded = (float) ($order->payment_details['refund_amount'] ?? 0);
+        $maxRefundable = round((float) $order->total - $alreadyRefunded, 2);
+        $refundAmount = isset($validated['amount']) ? (float) $validated['amount'] : $maxRefundable;
+
+        if ($refundAmount > $maxRefundable + 0.01) {
+            return response()->json([
+                'status' => 'error',
+                'message' => "Refund exceeds refundable amount ({$maxRefundable}).",
+            ], 422);
+        }
+
         $txId = (string) ($order->transaction_id ?? '');
-        $refundAmount = isset($validated['amount']) ? (float) $validated['amount'] : (float) $order->total;
 
         if ($order->payment_gateway === 'stripe' && str_starts_with($txId, 'pi_')) {
             $stripeSecret = \App\Models\SiteSetting::where('key', 'stripe_secret_key')->value('value')
@@ -338,27 +536,41 @@ class OrderController extends Controller
             $refund = \Stripe\Refund::create([
                 'payment_intent' => $txId,
                 'amount' => (int) round($refundAmount * 100),
-            ]);
+            ], ['idempotency_key' => 'order-refund-' . $order->id . '-' . (int) round($totalRefundedBefore = ($alreadyRefunded + $refundAmount) * 100)]);
             $refundId = $refund->id;
         } else {
-            $refundId = 'REF-' . strtoupper(uniqid());
+            return response()->json([
+                'status' => 'error',
+                'message' => 'Automatic refund is only available for Stripe orders. Refund manually via the gateway, then update the order.',
+            ], 422);
         }
 
-        $isFullRefund = $refundAmount >= (float) $order->total - 0.01;
+        $totalRefunded = round($alreadyRefunded + $refundAmount, 2);
+        $isFullRefund = $totalRefunded >= (float) $order->total - 0.01;
+        // Goods that already left keep their delivery status and are not put
+        // back in stock here: that happens when the order or item is returned.
+        $cancelOrder = $isFullRefund && !\App\Services\OrderRefundService::goodsHaveLeft($order);
         $order->update([
             'payment_status' => $isFullRefund ? 'refunded' : 'partially_refunded',
-            'status' => $isFullRefund ? 'cancelled' : $order->status,
-            'delivery_status' => $isFullRefund ? 'cancelled' : $order->delivery_status,
+            'status' => $cancelOrder ? 'cancelled' : $order->status,
+            'delivery_status' => $cancelOrder ? 'cancelled' : $order->delivery_status,
             'payment_details' => array_merge(is_array($order->payment_details) ? $order->payment_details : [], [
                 'refund_id' => $refundId,
-                'refund_amount' => $refundAmount,
+                'refund_amount' => $totalRefunded,
                 'refund_reason' => $validated['reason'] ?? 'Admin refund',
                 'refunded_at' => now()->toIso8601String(),
             ]),
         ]);
 
+        if ($cancelOrder) {
+            app(\App\Services\OrderStockService::class)->restockOnce($order);
+        }
+        if ($isFullRefund) {
+            \App\Services\OrderRefundService::releaseCouponUsage($order);
+        }
+
         $order->statusHistories()->create([
-            'status' => $isFullRefund ? 'cancelled' : $order->status,
+            'status' => $order->delivery_status ?: $order->status,
             'description' => "Refund of \${$refundAmount} issued ({$refundId}).",
         ]);
 
@@ -369,64 +581,153 @@ class OrderController extends Controller
         ]);
     }
 
+    /** The admin has sent the flagged money back by hand (Stripe/ZSI Pay dashboard, cash). */
+    public function refundDone($id)
+    {
+        $order = DB::transaction(function () use ($id) {
+            $order = Order::whereKey($id)->lockForUpdate()->firstOrFail();
+
+            return \App\Services\OrderRefundService::settleManualRefund($order, Auth::guard('admin')->id()) ? $order : null;
+        });
+
+        if (!$order) {
+            return response()->json(['status' => 'error', 'message' => 'This order has no refund waiting.'], 422);
+        }
+
+        return response()->json([
+            'status' => 'success',
+            'message' => 'Refund marked as done.',
+            'data' => $order->fresh(),
+        ]);
+    }
+
     public function addStatusHistory(Request $request, $id)
     {
         $request->validate([
-            'status' => 'required|string',
-            'location' => 'nullable|string',
-            'description' => 'nullable|string',
+            'status' => 'required|string|max:100',
+            'location' => 'nullable|string|max:255',
+            'description' => 'nullable|string|max:2000',
         ]);
 
         $order = Order::findOrFail($id);
 
+        // M9: exact timeline-label mapping. Free text never advances status
+        // by substring ("undelivered" must not become "delivered").
+        $label = trim(preg_replace('/[^a-z ]+/', ' ', strtolower((string) $request->status)));
+        $label = trim(preg_replace('/\s+/', ' ', $label));
+
+        $timelineMap = [
+            'confirmed' => 'processing',
+            'order processed' => 'processing',
+            'processing' => 'processing',
+            'packaging' => 'processing',
+            'packed' => 'processing',
+            'quality check' => 'processing',
+            'ready for dispatch' => 'processing',
+            'dispatched' => 'shipped',
+            'handed over' => 'shipped',
+            'sorting center' => 'shipped',
+            'in transit' => 'shipped',
+            'delivery hub' => 'shipped',
+            'shipped' => 'shipped',
+            'out for delivery' => 'out_for_delivery',
+            'successfully delivered' => 'delivered',
+            'delivered' => 'delivered',
+            'returned to origin' => 'returned',
+            'returned' => 'returned',
+            'cancelled' => 'cancelled',
+            'canceled' => 'cancelled',
+            'cancelled by customer' => 'cancelled',
+            'canceled by customer' => 'cancelled',
+        ];
+        // Negative / informational labels: log only, never advance.
+        $logOnly = ['undelivered', 'not delivered', 'delivery failed', 'failed attempt', 'delayed', 'attempt failed'];
+
+        $mapped = in_array($label, $logOnly, true) ? null : ($timelineMap[$label] ?? null);
+        $statusApplied = false;
+
+        if ($mapped !== null) {
+            $deliveryTransitions = [
+                'pending' => ['processing', 'confirmed', 'cancelled'],
+                'processing' => ['confirmed', 'shipped', 'cancelled'],
+                'confirmed' => ['processing', 'shipped', 'cancelled'],
+                'shipped' => ['out_for_delivery', 'delivered', 'returned'],
+                'out_for_delivery' => ['delivered', 'shipped', 'returned'],
+                'delivered' => ['completed', 'return_requested', 'returned'],
+                'completed' => ['return_requested', 'returned'],
+                'return_requested' => ['returned', 'delivered'],
+                'returned' => ['refunded'],
+                'cancelled' => [],
+                'refunded' => [],
+                'draft' => ['pending', 'cancelled'],
+            ];
+            $previousStatus = strtolower((string) ($order->delivery_status ?: $order->status ?: 'pending'));
+            $isCod = in_array(strtolower((string) $order->payment_method), ['cod', 'cash_on_delivery', 'cash'], true);
+            $unpaidAdvance = in_array($mapped, ['shipped', 'out_for_delivery', 'delivered'], true)
+                && $mapped !== $previousStatus && !$isCod
+                && !in_array(strtolower((string) $order->payment_status), ['paid', 'partially_refunded'], true)
+                && !(strtolower((string) $order->payment_status) === 'refunded' && \App\Services\OrderRefundService::goodsHaveLeft($order));
+            if (!$unpaidAdvance && ($mapped === $previousStatus || in_array($mapped, $deliveryTransitions[$previousStatus] ?? [], true))) {
+                $orderUpdates = ['status' => $mapped, 'delivery_status' => $mapped];
+                if ($mapped === 'delivered') {
+                    $orderUpdates['fulfillment_status'] = 'fulfilled';
+                }
+                if ($mapped === 'shipped' && !$order->shipped_at) {
+                    $orderUpdates['shipped_at'] = now();
+                }
+                if ($mapped === 'cancelled') {
+                    $orderUpdates['fulfillment_status'] = 'cancelled';
+                }
+                if ($mapped === 'cancelled' && $previousStatus !== 'cancelled') {
+                    try { $cr = \App\Services\OrderRefundService::refundRemainingOnCancel($order); }
+                    catch (\Throwable $e) { return response()->json(['status'=>'error','message'=>'Refund failed, order not cancelled: ' . $e->getMessage()], 422); }
+                    $order->update($orderUpdates);
+                    app(\App\Services\OrderStockService::class)->restockOnce($order);
+                    \App\Services\OrderRefundService::applyCancelRefund($order, $cr[0], $cr[1], $cr[2]);
+                    \App\Services\OrderRefundService::releaseCouponUsage($order);
+                } else {
+                    $order->update($orderUpdates);
+                    if ($mapped === 'returned' && $previousStatus !== 'returned') {
+                        app(\App\Services\OrderStockService::class)->restockOnce($order);
+                    }
+                }
+                if ($mapped === 'shipped') {
+                    try { app(\App\Services\OrderEmailService::class)->sendOrderShipped($order->fresh()); } catch (\Throwable $e) {}
+                }
+                $statusApplied = true;
+            }
+        }
+
+        // History is written only after any refund/transition succeeded,
+        // so a failed cancel never leaves a misleading 'cancelled' log.
         $history = $order->statusHistories()->create([
             'status' => $request->status,
             'location' => $request->location,
             'description' => $request->description,
         ]);
 
-        // Auto-advance order status based on timeline activity
-        $stLower = strtolower($request->status);
-        $orderUpdates = [];
-
-        if (str_contains($stLower, 'deliver')) {
-            $orderUpdates['status'] = 'delivered';
-            $orderUpdates['delivery_status'] = 'delivered';
-            $orderUpdates['fulfillment_status'] = 'fulfilled';
-        } elseif (str_contains($stLower, 'ship') || str_contains($stLower, 'dispatch') || str_contains($stLower, 'transit')) {
-            $orderUpdates['status'] = 'shipped';
-            $orderUpdates['delivery_status'] = 'shipped';
-            if (!$order->shipped_at) {
-                $orderUpdates['shipped_at'] = now();
-            }
-        } elseif (str_contains($stLower, 'process') || str_contains($stLower, 'packag') || str_contains($stLower, 'confirm') || str_contains($stLower, 'ready')) {
-            if ($order->status === 'pending' || $order->delivery_status === 'pending') {
-                $orderUpdates['status'] = 'processing';
-                $orderUpdates['delivery_status'] = 'processing';
-            }
-        }
-
-        if (!empty($orderUpdates)) {
-            $order->update($orderUpdates);
-        }
-
         LogAction::record($order->user_id, 'order_history_added', "New tracking log added for Order #{$order->order_number}: {$request->status}", ['order_id' => $order->id, 'status' => $request->status]);
 
         return response()->json([
             'status' => 'success',
             'message' => "Order tracking log added successfully",
-            'data' => $history
+            'data' => $history,
+            'status_applied' => $statusApplied,
+            'order_status' => $order->fresh()->delivery_status,
         ]);
     }
 
     public function store(Request $request)
     {
         $request->validate([
-            'items'                   => 'required|array|min:1',
+            'items'                   => 'required|array|min:1|max:100',
             'items.*.product_id'      => 'required|exists:products,id',
             'items.*.variant_id'      => 'nullable|exists:product_variants,id',
-            'items.*.quantity'        => 'required|integer|min:1',
-            'items.*.price'           => 'required|numeric|min:0',
+            'items.*.quantity'        => 'required|integer|min:1|max:' . (int) config('cart.max_quantity', 1000),
+            // Accepted for backward compatibility with the admin UI, but
+            // ignored: unit price always comes from the server. Use the
+            // order-level 'discount' field for a special admin discount.
+            'items.*.price'           => 'nullable|numeric|min:0',
             'shipping_first_name'     => 'required|string',
             'shipping_last_name'      => 'required|string',
             'shipping_email'          => 'required|email',
@@ -440,16 +741,131 @@ class OrderController extends Controller
             'payment_method_name'     => 'nullable|string',
             'shipping_cost'           => 'nullable|numeric|min:0',
             'discount'                => 'nullable|numeric|min:0',
+            'notes'                   => 'nullable|string|max:2000',
         ]);
 
         DB::beginTransaction();
         try {
+            // Resolve server prices, validate variants and deduct stock.
+            // Duplicate lines are aggregated first so stock and the
+            // quantity cap (L5) are checked against the total, not
+            // line by line.
+            $aggregated = [];
+            foreach ($request->items as $item) {
+                $key = (int) $item['product_id'] . '|' . (isset($item['variant_id']) && $item['variant_id'] !== null ? (int) $item['variant_id'] : '');
+                if (!isset($aggregated[$key])) {
+                    $aggregated[$key] = [
+                        'product_id' => (int) $item['product_id'],
+                        'variant_id' => isset($item['variant_id']) && $item['variant_id'] !== null ? (int) $item['variant_id'] : null,
+                        'quantity' => 0,
+                    ];
+                }
+                $aggregated[$key]['quantity'] += (int) $item['quantity'];
+            }
+
+            $maxQuantity = (int) config('cart.max_quantity', 1000);
+            $resolvedItems = [];
+            $subtotal = 0.0;
+            foreach ($aggregated as $line) {
+                if ($line['quantity'] > $maxQuantity) {
+                    throw \Illuminate\Validation\ValidationException::withMessages([
+                        'items' => ["Quantity per item cannot exceed {$maxQuantity}."],
+                    ]);
+                }
+
+                $product = \App\Models\Product::lockForUpdate()->findOrFail($line['product_id']);
+                $variant = null;
+
+                if ($line['variant_id'] !== null) {
+                    $variant = \App\Models\ProductVariant::lockForUpdate()->find($line['variant_id']);
+                    if (!$variant || (int) $variant->product_id !== (int) $product->id) {
+                        throw \Illuminate\Validation\ValidationException::withMessages([
+                            'items' => ['Selected variant does not belong to this product.'],
+                        ]);
+                    }
+                } else {
+                    // A product with options cannot be packed, priced or stocked
+                    // correctly without one. A single option needs no choice.
+                    $options = \App\Models\ProductVariant::where('product_id', $product->id)
+                        ->lockForUpdate()->limit(2)->get();
+                    if ($options->count() > 1) {
+                        throw \Illuminate\Validation\ValidationException::withMessages([
+                            'items' => ["Please choose an option (size, colour) for '{$product->name}'."],
+                        ]);
+                    }
+                    $variant = $options->first();
+                }
+
+                // A variant without its own price sells at the product price.
+                if ($variant && ((float) $variant->price > 0 || (float) $variant->discount_price > 0)) {
+                    $regularPrice = (float) ($variant->price ?? 0);
+                    $unitPrice = (float) ($variant->discount_price ?? 0) > 0
+                        ? (float) $variant->discount_price
+                        : $regularPrice;
+                } else {
+                    $regularPrice = (float) ($product->price ?? 0);
+                    $unitPrice = (float) ($product->sale_price ?? 0) > 0
+                        ? (float) $product->sale_price
+                        : $regularPrice;
+                }
+
+                // Deduct exactly like checkout / OrderStockService: conditional
+                // when stock is finite, unconditional for continue-selling.
+                // stock_deducted=true below and restockOnce() restocks every
+                // line, so skipping the decrement here would inflate stock
+                // on cancel.
+                if ($variant) {
+                    if ($product->continue_selling) {
+                        \App\Models\ProductVariant::where('id', $variant->id)
+                            ->decrement('available_quantity', $line['quantity']);
+                    } else {
+                        $updated = \App\Models\ProductVariant::where('id', $variant->id)
+                            ->where('available_quantity', '>=', $line['quantity'])
+                            ->decrement('available_quantity', $line['quantity']);
+                        if (!$updated) {
+                            throw \Illuminate\Validation\ValidationException::withMessages([
+                                'items' => ["Insufficient stock for product '{$product->name}'."],
+                            ]);
+                        }
+                    }
+                } else {
+                    if ($product->continue_selling) {
+                        \App\Models\Product::where('id', $product->id)
+                            ->decrement('stock_quantity', $line['quantity']);
+                    } else {
+                        $updated = \App\Models\Product::where('id', $product->id)
+                            ->where('stock_quantity', '>=', $line['quantity'])
+                            ->decrement('stock_quantity', $line['quantity']);
+                        if (!$updated) {
+                            throw \Illuminate\Validation\ValidationException::withMessages([
+                                'items' => ["Insufficient stock for product '{$product->name}'."],
+                            ]);
+                        }
+                    }
+                }
+
+                $subtotal += $unitPrice * $line['quantity'];
+                $resolvedItems[] = [
+                    'product_id' => $product->id,
+                    'variant_id' => $variant?->id,
+                    'quantity' => $line['quantity'],
+                    'price' => $unitPrice,
+                    'regular_price' => $regularPrice > 0 ? $regularPrice : $unitPrice,
+                    'discount_price' => $unitPrice < $regularPrice ? $unitPrice : 0,
+                ];
+            }
+
+            $subtotal = round($subtotal, 2);
+            if (!is_finite($subtotal) || $subtotal > (float) config('cart.max_total', 100000000)) {
+                throw \Illuminate\Validation\ValidationException::withMessages([
+                    'items' => ['Order total exceeds the maximum allowed amount.'],
+                ]);
+            }
+
             // Generate unique order number
             do {
                 $orderNumber = 'ORD-' . strtoupper(substr(md5(uniqid()), 0, 7));
             } while (Order::where('order_number', $orderNumber)->exists());
-
-            $subtotal = collect($request->items)->sum(fn($i) => $i['price'] * $i['quantity']);
 
             // Auto-calculate tax if state & country provided
             $taxRate = 0;
@@ -461,10 +877,10 @@ class OrderController extends Controller
                 if ($taxRecord) $taxRate = $taxRecord->tax_rate;
             }
 
-            $taxAmount    = round(($subtotal * $taxRate) / 100, 2);
             $shippingCost = (float) $request->get('shipping_cost', 0);
-            $discount     = (float) $request->get('discount', 0);
-            $total        = $subtotal + $taxAmount + $shippingCost - $discount;
+            $discount     = min((float) $request->get('discount', 0), $subtotal + $shippingCost);
+            $taxAmount    = round((max(0, $subtotal - min($discount, $subtotal)) * $taxRate) / 100, 2);
+            $total        = max(0, round($subtotal + $taxAmount + $shippingCost - $discount, 2));
 
             $order = Order::create([
                 'order_number'            => $orderNumber,
@@ -474,6 +890,11 @@ class OrderController extends Controller
                 'shipping_cost'           => $shippingCost,
                 'discount'                => $discount,
                 'total'                   => $total,
+                // Stock was deducted above; restock logic keys off these
+                // flags so cancel/refund restocks exactly once.
+                'stock_deducted'          => true,
+                'restocked_at'            => null,
+                'notes'                   => $request->get('notes'),
                 'status'                  => 'pending',
                 'delivery_status'         => 'pending',
                 'fulfillment_status'      => 'unfulfilled',
@@ -491,15 +912,8 @@ class OrderController extends Controller
                 'shipping_country'        => $request->shipping_country,
             ]);
 
-            foreach ($request->items as $item) {
-                $order->items()->create([
-                    'product_id'    => $item['product_id'],
-                    'variant_id'    => $item['variant_id'] ?? null,
-                    'quantity'      => $item['quantity'],
-                    'price'         => $item['price'],
-                    'regular_price' => $item['price'],
-                    'discount_price'=> 0,
-                ]);
+            foreach ($resolvedItems as $resolved) {
+                $order->items()->create($resolved);
             }
 
             LogAction::record($order->user_id, 'order_placed', "A new order #{$order->order_number} has been placed", ['order_id' => $order->id, 'total' => $order->total]);
@@ -512,6 +926,9 @@ class OrderController extends Controller
                 'isError' => false,
             ], 201);
 
+        } catch (\Illuminate\Validation\ValidationException $e) {
+            DB::rollBack();
+            throw $e;
         } catch (\Exception $e) {
             DB::rollBack();
             return response()->json([

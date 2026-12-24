@@ -167,7 +167,6 @@ class AliExpressService
         $allParams['sign'] = $this->calculateSignature($allParams, $this->appSecret, 'sha256');
 
         $response = Http::withOptions([
-                'verify' => false,
                 'curl' => [CURLOPT_IPRESOLVE => CURL_IPRESOLVE_V4],
             ])
             ->asForm()
@@ -221,7 +220,6 @@ class AliExpressService
 
         $endpoint = $this->restUrl . '/auth/token/create';
         $response = Http::withOptions([
-                'verify' => false,
                 'curl' => [CURLOPT_IPRESOLVE => CURL_IPRESOLVE_V4],
             ])
             ->asForm()
@@ -288,7 +286,6 @@ class AliExpressService
 
         $endpoint = $this->restUrl . '/auth/token/refresh';
         $response = Http::withOptions([
-                'verify' => false,
                 'curl' => [CURLOPT_IPRESOLVE => CURL_IPRESOLVE_V4],
             ])
             ->asForm()
@@ -359,8 +356,15 @@ class AliExpressService
         $skuList = (is_array($rawSku) && isset($rawSku['sku_id'])) ? [$rawSku] : (is_array($rawSku) ? $rawSku : []);
         $packageInfo = $result['package_info_dto'] ?? [];
 
-        $title = $baseInfo['subject'] ?? ('AliExpress Product ' . $productId);
-        $description = $baseInfo['detail'] ?? "<p>{$title} imported via AliExpress Dropship API.</p>";
+        // Removed/delisted AliExpress products return an envelope with empty
+        // base info / multimedia / SKUs. That is a definitive removed signal —
+        // never fabricate a placeholder title, image or price for it.
+        if (empty(trim((string) ($baseInfo['subject'] ?? '')))) {
+            throw new Exception("AliExpress product not found (removed): {$productId}", 404);
+        }
+
+        $title = trim((string) $baseInfo['subject']);
+        $description = $baseInfo['detail'] ?? '';
 
         // Images - parse semicolon-separated string or array
         $images = [];
@@ -376,7 +380,7 @@ class AliExpressService
             }
         }
 
-        $mainImage = $images[0] ?? "https://images.unsplash.com/photo-1523275335684-37898b6baf30?w=600&q=80";
+        $mainImage = $images[0] ?? '';
 
         // Variants and pricing
         $variants = [];
@@ -477,7 +481,7 @@ class AliExpressService
             }
         }
 
-        $finalCostPrice = $foundPrice ? $minCostPrice : 15.0;
+        $finalCostPrice = $foundPrice ? $minCostPrice : 0.0;
         $finalRetailPrice = round($finalCostPrice * (1 + ($this->defaultProfitMargin / 100)), 2);
 
         foreach ($variants as &$v) {
@@ -1026,7 +1030,7 @@ class AliExpressService
             'title' => $title,
             'description' => $item['description'] ?? "<p>{$title} imported directly from AliExpress dropshipping platform.</p>",
             'productUrl' => "https://www.aliexpress.com/item/{$productId}.html",
-            'mainImage' => $images[0] ?? "https://images.unsplash.com/photo-1523275335684-37898b6baf30?w=600&q=80",
+            'mainImage' => $images[0] ?? '',
             'images' => $images,
             'costPrice' => $costPrice,
             'price' => $retailPrice,
@@ -1094,15 +1098,8 @@ class AliExpressService
         if (empty($title)) {
             $title = "AliExpress Quality Product (#{$productId})";
         }
-        if (empty($mainImage)) {
-            $mainImage = "https://images.unsplash.com/photo-1523275335684-37898b6baf30?w=600&q=80";
-        }
-        if (empty($images)) {
-            $images = [
-                $mainImage,
-                "https://images.unsplash.com/photo-1505740420928-5e560c06d30e?w=600&q=80",
-                "https://images.unsplash.com/photo-1542291026-7eec264c27ff?w=600&q=80",
-            ];
+        if (empty($images) && $mainImage !== '') {
+            $images = [$mainImage];
         }
 
         $retailPrice = round($costPrice * (1 + ($this->defaultProfitMargin / 100)), 2);
@@ -1196,7 +1193,7 @@ class AliExpressService
                 'productId' => (string)$baseId,
                 'title' => "AliExpress {$names[$nameIdx]} #" . ($i + ($page - 1) * $size),
                 'productUrl' => "https://www.aliexpress.com/item/{$baseId}.html",
-                'imageUrl' => "https://images.unsplash.com/photo-1523275335684-37898b6baf30?w=600&q=80",
+                'imageUrl' => '',
                 'costPrice' => $costPrice,
                 'price' => $retailPrice,
                 'currency' => 'USD',

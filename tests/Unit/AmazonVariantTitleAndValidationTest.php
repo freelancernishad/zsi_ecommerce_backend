@@ -423,4 +423,196 @@ class AmazonVariantTitleAndValidationTest extends TestCase
         $this->assertCount(1, $flagged);
         $this->assertSame(2, $flagged[0]['variant_id']);
     }
+
+    public function test_iams_strips_amazon_pipe_subtitle_and_does_not_duplicate_equivalent_weight_suffix(): void
+    {
+        $dims = [
+            ['Beef & Rice', 'Chicken'],
+            ['5 Pound (Pack of 1)', '7 Pound (Pack of 1)', '15 Pound (Pack of 1)', '30 Pound (Pack of 1)', '38.5 Pound (Pack of 1)'],
+        ];
+
+        // 1. Raw Amazon title with pipe marketing subtitle + equivalent "5 lb" vs "5 Pound (Pack of 1)"
+        $res5lb = $this->resolver->resolve(
+            'IAMS Proactive Health Adult Minichunks Dry Dog Food, Beef & Rice, 5 lb | Real Beef #1 Ingredient, no fillers or Artificial Flavors, glucosamine & chondroitin, Supports Bones, Joints & Muscles',
+            'IAMS Proactive Health Adult Minichunks Dry Dog Food, Beef & Rice, 5 lb',
+            ['Beef & Rice', '5 Pound (Pack of 1)'],
+            $dims
+        );
+        $this->assertSame(
+            'IAMS Proactive Health Adult Minichunks Dry Dog Food, Beef & Rice, 5 lb',
+            $res5lb['title']
+        );
+
+        // 2. Previously saved dirty title with both pipe subtitle AND redundant trailing " - 30 Pound (Pack of 1)"
+        $res30lb = $this->resolver->resolve(
+            'IAMS Proactive Health Adult Minichunks Dry Dog Food, Beef & Rice, 30 lb | Real Beef #1 Ingredient, no fillers or Artificial Flavors, glucosamine & chondroitin, Supports Bones, Joints & Muscles - 30 Pound (Pack of 1)',
+            'IAMS Proactive Health Adult Minichunks Dry Dog Food, Beef & Rice, 5 lb',
+            ['Beef & Rice', '30 Pound (Pack of 1)'],
+            $dims
+        );
+        $this->assertSame(
+            'IAMS Proactive Health Adult Minichunks Dry Dog Food, Beef & Rice, 30 lb',
+            $res30lb['title']
+        );
+
+        // 3. Variant title with "7 lb. Bag" missing flavor "Chicken" keeps Chicken but drops redundant "7 Pound (Pack of 1)"
+        $res7lb = $this->resolver->resolve(
+            'IAMS Proactive Health Minichunks Premium Dry Dog Food, Adult Dog Food Dry Recipe, 7 lb. Bag - Chicken, 7 Pound (Pack of 1)',
+            'IAMS Proactive Health Adult Minichunks Dry Dog Food, Beef & Rice, 5 lb',
+            ['Chicken', '7 Pound (Pack of 1)'],
+            $dims
+        );
+        $this->assertSame(
+            'IAMS Proactive Health Minichunks Premium Dry Dog Food, Adult Dog Food Dry Recipe, 7 lb. Bag - Chicken',
+            $res7lb['title']
+        );
+
+        // 4. Short "Brand Model | Product Type" title must NOT be truncated
+        $this->assertSame(
+            'Sony WH-1000XM5 | Wireless Noise Canceling Headphones',
+            $this->resolver->sanitizeAmazonTitle('Sony WH-1000XM5 | Wireless Noise Canceling Headphones')
+        );
+
+        // 5. Multi-pack "(Pack of 2)" is NOT considered satisfied by bare "5 lb"
+        $resPack2 = $this->resolver->resolve(
+            'IAMS Proactive Health Adult Minichunks Dry Dog Food, Beef & Rice, 5 lb',
+            'IAMS Proactive Health Adult Minichunks Dry Dog Food, Beef & Rice, 5 lb',
+            ['Beef & Rice', '5 Pound (Pack of 2)'],
+            [['Beef & Rice'], ['5 Pound (Pack of 1)', '5 Pound (Pack of 2)']]
+        );
+        $this->assertStringContainsString('Pack of 2', $resPack2['title']);
+    }
+
+    public function test_fixes_everything_pet_title_corruption_oz_lb_equivalence_and_spec_sanitization(): void
+    {
+        // #317: Must NOT corrupt "(4 Packs of 12)" into "(3 Ounce (Pack of 48) of 12)"
+        $res317 = $this->resolver->resolve(
+            'Fancy Feast Medleys Florentine Wet Cat Food Variety Pack - (4 Packs of 12) 3 oz. Cans',
+            'Purina Fancy Feast Medleys Florentine Wet Cat Food, 3 oz. Cans, 2x12 Pack',
+            ['3 Ounce (Pack of 48)'],
+            [['3 Ounce (Pack of 24)', '3 Ounce (Pack of 48)']]
+        );
+        $this->assertStringNotContainsString('of 12)', $res317['title']);
+
+        // #427: Must NOT corrupt "(18 Rolls of 15)" into "1 Count (Pack of 270) of 15)"
+        $res427 = $this->resolver->resolve(
+            'Amazon Basics Dog Poop Bags, Lavender Scented, 13" x 9", 270 Count (18 Rolls of 15)',
+            'Amazon Basics Dog Poop Bags, Lavender Scented, 13" x 9", 270 Count (18 Rolls of 15)',
+            ['Lavender', '1 Count (Pack of 270)'],
+            [['Lavender', 'Unscented'], ['1 Count (Pack of 270)', '1 Count (Pack of 810)']]
+        );
+        $this->assertStringNotContainsString('of 15)', $res427['title']);
+
+        // #388: "90 Ct" satisfies "90 Count (Pack of 1) - Standard" without duplicating "- 90 Count - Standard"
+        $res388 = $this->resolver->resolve(
+            'Zesty Paws Dog Allergy Chews, Dog Itching Skin Relief, Salmon, 90 Ct',
+            'Zesty Paws Dog Allergy Chews, Dog Itching Skin Relief, Lamb, 90 Ct',
+            ['Salmon', '90 Count (Pack of 1) - Standard'],
+            [['Salmon', 'Lamb'], ['90 Count (Pack of 1) - Standard', '250 Count (Pack of 1) - Standard']]
+        );
+        $this->assertSame('Zesty Paws Dog Allergy Chews, Dog Itching Skin Relief, Salmon, 90 Ct', $res388['title']);
+
+        // #1658: "25 oz" satisfies "1.56 Pound (Pack of 1)" without appending "- 1.56 Pound"
+        $res1658 = $this->resolver->resolve(
+            "Stella & Chewy's Freeze-Dried Raw Dinner Patties - Absolutely Rabbit Recipe - 25 oz",
+            "Stella & Chewy's Freeze-Dried Raw Dinner Patties - Beef Recipe - 25 oz",
+            ['Rabbit', '1.56 Pound (Pack of 1)'],
+            [['Beef', 'Rabbit'], ['1.56 Pound (Pack of 1)', '14 Ounce (Pack of 1)']]
+        );
+        $this->assertSame("Stella & Chewy's Freeze-Dried Raw Dinner Patties - Absolutely Rabbit Recipe - 25 oz", $res1658['title']);
+
+        // #1664: Does not repeat "Standard" when appending dimensions from "Standard (53\" x 56\")"
+        $res1664 = $this->resolver->resolve(
+            'Blue Standard Dog Car Hammock Back Seat Cover, Machine Washable',
+            'Blue Standard Dog Car Hammock Back Seat Cover, Machine Washable',
+            ['Blue', 'Standard (53" x 56")'],
+            [['Blue', 'Black'], ['Standard (53" x 56")', 'X-Large (59" x 63")']]
+        );
+        $this->assertSame('Blue Standard Dog Car Hammock Back Seat Cover, Machine Washable - (53" x 56")', $res1664['title']);
+
+        // #1625: Strips contradictory "(Pack of 1)" when "4pk" is present
+        $res1625 = $this->resolver->resolve(
+            'Greenies Teenie Original Natural Dental Dog Treats, Chicken, 260 Count (Pack of 1), 4pk',
+            'Greenies Teenie Original Natural Dental Dog Treats, Chicken, 43 Count',
+            ['Original', '260 Count (Pack of 1)'],
+            [['Original'], ['43 Count (Pack of 1)', '260 Count (Pack of 1)']]
+        );
+        $this->assertStringNotContainsString('(Pack of 1)', $res1625['title']);
+
+        // Sanitizer: pack weight math, bogus weight, placeholder dims, and marketplace junk
+        $sanitizer = new \App\Services\AmazonContentSanitizer();
+        $this->assertSame('5.63 pounds', $sanitizer->sanitizeVariantWeight('3 ounces', '3 Ounce (Pack of 30)'));
+        $this->assertSame('5 pounds', $sanitizer->sanitizeVariantWeight('1.12 ounces', '5 Pound (Pack of 1)'));
+        $this->assertSame('35 pounds', $sanitizer->sanitizeVariantWeight('18.5 pounds', '35 Pound (Pack of 1)'));
+        $this->assertSame('15.8 ounces', $sanitizer->sanitizeVariantWeight('7.9 ounces', '60 Count (Pack of 1)', 'Greenies Pill Pockets Large 15.8 oz'));
+
+        // #431: Strips redundant "(120 Count (Pack of 1))" after "120 Plant Based Bags"
+        $res431 = $this->resolver->resolve(
+            'Certified Home Compostable Dog Poop Bags, 120 Plant Based Bags (120 Count (Pack of 1)) - Maize Yellow',
+            'Certified Home Compostable Dog Poop Bags, 270 Plant Based Bags (18 Rolls)',
+            ['Maize Yellow', '120 Count (Pack of 1)'],
+            [['Maize Yellow', 'Forest Green'], ['120 Count (Pack of 1)', '270 Count (Pack of 1)']]
+        );
+        $this->assertStringNotContainsString('(120 Count', $res431['title']);
+        $this->assertNull($sanitizer->sanitizeVariantWeight('0.01 ounces', 'Small', 'gonicc Dog Nail Clippers'));
+        $this->assertNull($sanitizer->sanitizeVariantWeight('2.08 ounces', '60 Count', 'Amazon Basics Pee Pads 60-Pack'));
+        $this->assertNull($sanitizer->sanitizeVariantDimensions('1 x 1 x 1 inches; 4.5 pounds', '4.5 pounds', 'Fancy Feast'));
+        $this->assertNull($sanitizer->sanitizeVariantDimensions('3 x 3 x 3 inches', '5 pounds', 'Fromm Dog Food'));
+        $this->assertSame('10 x 6 x 4 inches', $sanitizer->sanitizeVariantDimensions('10 x 6 x 4 inches; 1.12 ounces', '5 pounds', 'Blue Buffalo'));
+
+        $dirtyDesc = '<ul><li>Great food made with 60 0D oxford.</li><li>Earn points in the myPurina app!</li><li>An Amazon Brand.</li><li>From the Manufacturer</li></ul>';
+        $cleanDesc = $sanitizer->sanitizeDescription($dirtyDesc);
+        $this->assertStringContainsString('600D oxford', $cleanDesc);
+        $this->assertStringNotContainsString('myPurina', $cleanDesc);
+        $this->assertStringNotContainsString('An Amazon Brand', $cleanDesc);
+        $this->assertStringNotContainsString('From the Manufacturer', $cleanDesc);
+
+        // Multi-pack single-unit bullet alignment (#1662, #1660, #1659, #1657)
+        $packAligned = $sanitizer->alignPackCountInDescription(
+            '<li>Contains One (1) 36-oz bag of Steak dog treats</li>',
+            'Blue Buffalo Nudges Grillers Steak, 36 Ounce (Pack of 3)'
+        );
+        $this->assertStringContainsString('Contains 3 36-oz bags', $packAligned);
+        $this->assertStringContainsString(
+            'Contains: 5 16-oz bags',
+            $sanitizer->alignPackCountInDescription('<li>Contains: One (1) 16-oz bag of Steak</li>', 'Steak / 16 Ounce (Pack of 5)')
+        );
+        $this->assertStringContainsString(
+            'CONTAINS 2 (8-oz.) bags',
+            $sanitizer->alignPackCountInDescription('<li>CONTAINS 1 (8-oz.) bag of Milk-Bone</li>', '8 Ounce (Pack of 2)')
+        );
+    }
+
+    public function test_goldenmark_tight_pipe_and_brand_extraction(): void
+    {
+        // #4263: Tight "|" in "Xbox X|S" must NOT truncate title or split variant option values
+        $g920Title = 'Logitech G920 Racing Wheel and Pedals for Xbox X|S, Xbox One, PC/Mac';
+        $this->assertSame($g920Title, $this->resolver->sanitizeAmazonTitle($g920Title));
+
+        // Spaced " | " marketing tail is still stripped
+        $this->assertSame(
+            'IAMS Proactive Health Adult Dry Dog Food, 5 lb',
+            $this->resolver->sanitizeAmazonTitle('IAMS Proactive Health Adult Dry Dog Food, 5 lb | Real Beef #1 Ingredient, No Fillers')
+        );
+
+        $xboxVariant = new ProductVariant([
+            'combination_label' => 'Xbox X|S, Xbox One, PC/Mac / Wheel + Pedal',
+        ]);
+        $extracted = $this->resolver->extractVariantOptionValues($xboxVariant);
+        $this->assertSame(['Xbox X|S, Xbox One, PC/Mac', 'Wheel + Pedal'], $extracted);
+
+        // Brand extraction fallbacks & storefront wrapper cleanup
+        $this->assertSame('Sol de Janeiro', \Amazon\Services\AmazonCustomScraperService::extractBrandName(['brand' => 'Visit the Sol de Janeiro Store']));
+        $this->assertSame('La Roche-Posay', \Amazon\Services\AmazonCustomScraperService::extractBrandName(['brand' => '', 'details' => ['brand' => 'Brand: La Roche-Posay']]));
+        $this->assertSame('Neutrogena', \Amazon\Services\AmazonCustomScraperService::extractBrandName(['brand' => null, 'specifications' => [['name' => 'Brand', 'value' => 'Neutrogena']]]));
+        $this->assertSame('Melissa & Doug', \Amazon\Services\AmazonCustomScraperService::extractBrandName(['brand' => 'Generic', 'byline' => 'Visit the Melissa & Doug Store']));
+        $this->assertSame('Kitsch', \Amazon\Services\AmazonCustomScraperService::extractBrandName(['details' => ['manufacturer' => 'Kitsch']]));
+        $this->assertSame('', \Amazon\Services\AmazonCustomScraperService::extractBrandName(['details' => ['manufacturer' => 'Johnson & Johnson']], false));
+        $this->assertSame('Johnson & Johnson', \Amazon\Services\AmazonCustomScraperService::extractManufacturerName(['details' => ['manufacturer' => 'Johnson & Johnson']]));
+        $this->assertSame('', \Amazon\Services\AmazonCustomScraperService::extractBrandName(['brand' => 'Generic']));
+
+        // Parent weight sanitization with empty/null label must never throw TypeError
+        $this->assertNull($this->sanitizer->sanitizeVariantWeight('0.01 oz', null, 'Neutrogena Makeup Remover Towelettes, 20 Ct'));
+        $this->assertSame('5.6 oz', $this->sanitizer->sanitizeVariantWeight('5.6 oz', '', 'Neutrogena Makeup Remover Towelettes, 20 Ct'));
+    }
 }

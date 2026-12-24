@@ -23,10 +23,15 @@ Route::prefix('admin/products')->middleware(AuthenticateAdmin::class)->group(fun
     Route::get('/{id}', [ProductController::class, 'show']);
     Route::put('/{id}', [ProductController::class, 'update']);
     Route::delete('/{id}', [ProductController::class, 'destroy']);
+    Route::post('/{id}/restore', [ProductController::class, 'restore']);
+    Route::delete('/{id}/force', [ProductController::class, 'forceDestroy']);
 
     // Bulk actions
     Route::post('/bulk-status', [ProductController::class, 'bulkUpdateStatus']);
+    Route::post('/bulk-campaign', [ProductController::class, 'bulkUpdateCampaign']);
     Route::post('/bulk-delete', [ProductController::class, 'bulkDestroy']);
+    Route::post('/bulk-restore', [ProductController::class, 'bulkRestore']);
+    Route::post('/bulk-force-delete', [ProductController::class, 'bulkForceDestroy']);
     Route::post('/bulk-category', [ProductController::class, 'bulkAssignCategory']);
     Route::post('/bulk-fix-suggested-categories', [ProductController::class, 'bulkFixSuggestedCategories']);
     Route::post('/bulk-profit-margin', [ProductController::class, 'bulkUpdateProfitMargin']);

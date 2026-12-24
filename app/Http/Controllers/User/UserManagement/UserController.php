@@ -28,9 +28,10 @@ class UserController extends Controller
     {
         $user = $request->user();
 
-        $user->fill($request->only([
+        $user->fill(collect($request->validated())->only([
             'name',
-        ]));
+            'phone',
+        ])->all());
 
         $user->save();
 

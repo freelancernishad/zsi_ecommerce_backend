@@ -123,11 +123,14 @@ class EmailSenderController extends Controller
         // Real Mailbox Verification using AbstractAPI (Free Tier)
         // This physically connects to the SMTP server (like Gmail) and asks if the mailbox exists
         try {
-            // Free API Key for Email Validation (Abstract API)
-            $apiKey = '5a6538af3e0b4b2fb4e0bfa9da1d2f63';
-            $response = \Illuminate\Support\Facades\Http::timeout(5)->withoutVerifying()->get("https://emailvalidation.abstractapi.com/v1/?api_key={$apiKey}&email={$email}");
+            // Without a key, only the MX check below is used.
+            $apiKey = config('services.abstractapi.email_validation_key');
+            $response = $apiKey ? \Illuminate\Support\Facades\Http::timeout(5)->get('https://emailvalidation.abstractapi.com/v1/', [
+                'api_key' => $apiKey,
+                'email' => $email,
+            ]) : null;
 
-            if ($response->successful()) {
+            if ($response?->successful()) {
                 $data = $response->json();
 
                 // Abstract API returns "DELIVERABLE" if the mailbox exists
@@ -152,7 +155,7 @@ class EmailSenderController extends Controller
             }
         } catch (\Exception $e) {
             // Fallback if API is down or rate limited: Just check MX
-            \Illuminate\Support\Facades\Log::error('Abstract API Error: ' . $e->getMessage());
+            \Illuminate\Support\Facades\Log::error('Abstract API Error: ' . get_class($e)); // the message can contain the key
         }
 
         // Fallback: Check MX Records

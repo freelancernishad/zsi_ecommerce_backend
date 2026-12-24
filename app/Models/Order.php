@@ -21,7 +21,9 @@ class Order extends Model
         'payment_status', 'fulfillment_status', 'delivery_status',
         'courier_name', 'tracking_number', 'tracking_url', 'shipped_at',
         'cj_order_id', 'cj_order_status', 'cj_tracking_number',
-        'alibaba_order_id', 'alibaba_order_status', 'alibaba_tracking_number'
+        'alibaba_order_id', 'alibaba_order_status', 'alibaba_tracking_number',
+        'notes', 'stock_deducted', 'restocked_at',
+        'idempotency_key', 'idempotency_payload_hash', 'supplier_order_status', 'supplier_order_ref', 'shipped_email_sent_at'
     ];
 
     protected $casts = [
@@ -29,6 +31,9 @@ class Order extends Model
         'payment_details' => 'array',
         'tax_rate' => 'float',
         'tax' => 'float',
+        'stock_deducted' => 'boolean',
+        'restocked_at' => 'datetime',
+        'shipped_email_sent_at' => 'datetime',
     ];
 
     public function user()

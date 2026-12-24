@@ -4,11 +4,11 @@ use Illuminate\Support\Facades\Route;
 use App\Http\Middleware\AuthenticateAdmin;
 use AliExpress\Controllers\AliExpressController;
 
-Route::prefix('api/admin/aliexpress')->middleware(AuthenticateAdmin::class)->group(function () {
+Route::prefix('api/admin/aliexpress')->middleware([AuthenticateAdmin::class, 'admin.role:admin,super_admin'])->group(function () {
     Route::get('/status', [AliExpressController::class, 'status']);
-    Route::get('/oauth-url', [AliExpressController::class, 'oauthUrl']);
-    Route::post('/exchange-token', [AliExpressController::class, 'exchangeToken']);
-    Route::post('/refresh-token', [AliExpressController::class, 'refreshToken']);
+    Route::get('/oauth-url', [AliExpressController::class, 'oauthUrl'])->middleware('admin.role:super_admin');
+    Route::post('/exchange-token', [AliExpressController::class, 'exchangeToken'])->middleware('admin.role:super_admin');
+    Route::post('/refresh-token', [AliExpressController::class, 'refreshToken'])->middleware('admin.role:super_admin');
     Route::get('/categories', [AliExpressController::class, 'categories']);
     Route::get('/search', [AliExpressController::class, 'search']);
     Route::get('/parse', [AliExpressController::class, 'parse']);

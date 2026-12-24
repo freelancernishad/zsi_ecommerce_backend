@@ -31,10 +31,10 @@ class AddressController extends Controller
             'is_default' => 'nullable|boolean',
         ]);
 
+        $validated['last_name'] = $validated['last_name'] ?? '';
         if (!empty($validated['is_default'])) {
             Address::where('user_id', Auth::id())->update(['is_default' => false]);
         }
-
         $address = Address::create(array_merge($validated, [
             'user_id' => Auth::id(),
         ]));
@@ -48,7 +48,7 @@ class AddressController extends Controller
 
         $validated = $request->validate([
             'first_name' => 'sometimes|required|string|max:255',
-            'last_name' => 'sometimes|required|string|max:255',
+            'last_name' => 'sometimes|nullable|string|max:255',
             'email' => 'sometimes|required|email|max:255',
             'phone' => 'sometimes|required|string|max:50',
             'street_address' => 'sometimes|required|string|max:500',
@@ -66,6 +66,7 @@ class AddressController extends Controller
                 ->update(['is_default' => false]);
         }
 
+        if (array_key_exists('last_name', $validated)) $validated['last_name'] = $validated['last_name'] ?? '';
         $address->update($validated);
 
         return response()->json(['status' => 'success', 'data' => $address]);

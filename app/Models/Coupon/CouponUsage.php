@@ -11,7 +11,7 @@ class CouponUsage extends Model
     use HasFactory;
 
     protected $fillable = [
-        'coupon_id', 'user_id', 'used_at'
+        'coupon_id', 'user_id', 'order_id', 'used_at'
     ];
 
     /**
@@ -28,5 +28,9 @@ class CouponUsage extends Model
     public function user()
     {
         return $this->belongsTo(User::class);
+    }
+    public function order()
+    {
+        return $this->belongsTo(\App\Models\Order::class);
     }
 }

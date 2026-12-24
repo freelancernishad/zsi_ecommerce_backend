@@ -4,9 +4,9 @@ use App\Http\Middleware\AuthenticateAdmin;
 use Illuminate\Support\Facades\Route;
 use Walmart\Controllers\WalmartController;
 
-Route::prefix('api/admin/walmart')->middleware(AuthenticateAdmin::class)->group(function () {
+Route::prefix('api/admin/walmart')->middleware([AuthenticateAdmin::class, 'admin.role:admin,super_admin'])->group(function () {
     Route::get('/settings', [WalmartController::class, 'getSettings']);
-    Route::post('/settings', [WalmartController::class, 'updateSettings']);
+    Route::post('/settings', [WalmartController::class, 'updateSettings'])->middleware('admin.role:super_admin');
     Route::get('/status', [WalmartController::class, 'status']);
     Route::post('/test-connection', [WalmartController::class, 'testConnection']);
     Route::get('/stores', [WalmartController::class, 'nearbyStores']);

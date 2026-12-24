@@ -7,10 +7,92 @@ use App\Models\Product;
 use App\Services\RecommendationService;
 use App\Support\SyncClock;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
 
 class ProductController extends Controller
 {
+    /**
+     * Detail-page visibility: published products, plus supplier-removed
+     * products (auto-unpublished with a stamp) which render an
+     * "unavailable" state instead of 404. Ordinary admin drafts and
+     * archived products never match, so they stay fully hidden.
+     */
+    private function detailVisibleQuery(array $with = [])
+    {
+        $query = Product::query();
+        if (!empty($with)) {
+            $query->with($with);
+        }
+        return $query->where(function ($q) {
+            $q->where('status', 'published');
+            if (Product::hasSupplierUnavailableColumns()) {
+                $q->orWhere(function ($sq) {
+                    $sq->where('status', '!=', 'published')
+                        ->whereNotNull('supplier_unavailable_at');
+                });
+            }
+        });
+    }
+
+    private function findDetailProduct($idOrSlug, array $with = []): ?Product
+    {
+        $query = $this->detailVisibleQuery($with);
+        return is_numeric($idOrSlug)
+            ? $query->find($idOrSlug)
+            : $query->where('slug', $idOrSlug)->first();
+    }
+
+    /** Similar published products for the unavailable state (never drafts). */
+    private function similarProducts(Product $product, int $limit = 8)
+    {
+        try {
+            $items = app(RecommendationService::class)->forProduct($product, null, null, [], $limit);
+            return collect($items)
+                ->filter(fn ($p) => ($p->status ?? 'published') === 'published' && (int) $p->id !== (int) $product->id)
+                ->take($limit)
+                ->values();
+        } catch (\Throwable $e) {
+            return collect();
+        }
+    }
+
+    /**
+     * Stamp the public unavailable flags onto a detail payload. Supplier
+     * identity/reason stay hidden; stock is forced to zero so no client
+     * can render a buyable state for a removed product.
+     */
+    private function decorateUnavailable(Product $product): Product
+    {
+        $unavailable = $product->isSupplierUnavailable();
+        $product->setAttribute('is_unavailable', $unavailable);
+        $product->setAttribute('is_supplier_unavailable', $unavailable);
+        if ($unavailable) {
+            $product->setAttribute('stock_quantity', 0);
+            $product->setAttribute('continue_selling', false);
+            $product->setAttribute('similar_products', $this->similarProducts($product));
+        }
+        return $product;
+    }
+
+    private function hideSupplierFields(Product $product): Product
+    {
+        return $product->makeHidden([
+            'cost_per_item',
+            'sync_markup_type',
+            'sync_markup_value',
+            'amazon_url',
+            'amazon_asin',
+            'aliexpress_url',
+            'aliexpress_product_id',
+            'cj_product_id',
+            'walmart_item_id',
+            'walmart_url',
+            'supplier_unavailable_supplier',
+            'supplier_unavailable_reason',
+        ]);
+    }
+
     public function index(Request $request)
     {
         $query = Product::with([
@@ -26,21 +108,21 @@ class ProductController extends Controller
         // Variant-aware search by product name/description AND variant title/options/SKU
         $rawSearchQuery = $request->has('q') ? trim((string) $request->q) : '';
         if ($rawSearchQuery !== '') {
-            $searchTerm = '%' . $rawSearchQuery . '%';
+            $searchTerm = $this->likePattern($rawSearchQuery);
             $tokens = array_values(array_filter(
                 preg_split('/[\s,\/\-]+/', $rawSearchQuery) ?: [],
                 fn($t) => mb_strlen(trim((string) $t)) >= 2
             ));
             $query->where(function ($q) use ($searchTerm, $tokens) {
-                $q->where('name', 'like', $searchTerm)
-                  ->orWhere('description', 'like', $searchTerm)
-                  ->orWhere('short_description', 'like', $searchTerm)
+                $q->whereRaw("name LIKE ? ESCAPE '!'", [$searchTerm])
+                  ->orWhereRaw("description LIKE ? ESCAPE '!'", [$searchTerm])
+                  ->orWhereRaw("short_description LIKE ? ESCAPE '!'", [$searchTerm])
                   ->orWhereHas('variants', function ($vq) use ($searchTerm) {
-                      $vq->where('title', 'like', $searchTerm)
-                         ->orWhere('combination_label', 'like', $searchTerm)
-                         ->orWhere('color', 'like', $searchTerm)
-                         ->orWhere('size', 'like', $searchTerm)
-                         ->orWhere('sku', 'like', $searchTerm);
+                      $vq->whereRaw("title LIKE ? ESCAPE '!'", [$searchTerm])
+                         ->orWhereRaw("combination_label LIKE ? ESCAPE '!'", [$searchTerm])
+                         ->orWhereRaw("color LIKE ? ESCAPE '!'", [$searchTerm])
+                         ->orWhereRaw("size LIKE ? ESCAPE '!'", [$searchTerm])
+                         ->orWhereRaw("sku LIKE ? ESCAPE '!'", [$searchTerm]);
                   });
 
                 // Multi-word variant search (e.g. "Swaddlers Size 3" or "Boean Pink"):
@@ -48,16 +130,16 @@ class ProductController extends Controller
                 if (count($tokens) >= 2 && count($tokens) <= 6) {
                     $q->orWhere(function ($multi) use ($tokens) {
                         foreach ($tokens as $tok) {
-                            $like = '%' . $tok . '%';
+                            $like = $this->likePattern($tok);
                             $multi->where(function ($sub) use ($like) {
-                                $sub->where('name', 'like', $like)
-                                    ->orWhere('tags', 'like', $like)
+                                $sub->whereRaw("name LIKE ? ESCAPE '!'", [$like])
+                                    ->orWhereRaw("tags LIKE ? ESCAPE '!'", [$like])
                                     ->orWhereHas('variants', function ($vq) use ($like) {
-                                        $vq->where('title', 'like', $like)
-                                           ->orWhere('combination_label', 'like', $like)
-                                           ->orWhere('color', 'like', $like)
-                                           ->orWhere('size', 'like', $like)
-                                           ->orWhere('sku', 'like', $like);
+                                        $vq->whereRaw("title LIKE ? ESCAPE '!'", [$like])
+                                           ->orWhereRaw("combination_label LIKE ? ESCAPE '!'", [$like])
+                                           ->orWhereRaw("color LIKE ? ESCAPE '!'", [$like])
+                                           ->orWhereRaw("size LIKE ? ESCAPE '!'", [$like])
+                                           ->orWhereRaw("sku LIKE ? ESCAPE '!'", [$like]);
                                     });
                             });
                         }
@@ -88,11 +170,18 @@ class ProductController extends Controller
             }
         }
 
+        // Effective price = what checkout charges: sale_price when set, else price.
+        // CAST gives the expression numeric affinity: without it, SQLite
+        // compares the string-bound parameter lexicographically
+        // ('100' >= '90' is false) and the filter returns wrong rows.
+        // CAST works the same on MySQL and SQLite; a bare "+ 0" does not
+        // fix SQLite because the expression still has no affinity.
+        $effectivePrice = 'CAST((CASE WHEN sale_price IS NOT NULL AND sale_price > 0 THEN sale_price ELSE price END) AS DECIMAL(12,2))';
         if ($request->has('price_min') && is_numeric($request->price_min)) {
-            $query->where('price', '>=', $request->price_min);
+            $query->whereRaw("{$effectivePrice} >= ?", [(float) $request->price_min]);
         }
         if ($request->has('price_max') && is_numeric($request->price_max)) {
-            $query->where('price', '<=', $request->price_max);
+            $query->whereRaw("{$effectivePrice} <= ?", [(float) $request->price_max]);
         }
 
         if ($request->has('brand') && !empty($request->brand)) {
@@ -115,7 +204,18 @@ class ProductController extends Controller
         }
 
         if ($request->boolean('in_stock')) {
-            $query->where('stock_quantity', '>', 0);
+            $query->where(function ($q) {
+                $q->where('stock_quantity', '>', 0)
+                  ->orWhere('continue_selling', true)
+                  ->orWhereHas('variants', function ($vq) {
+                      $vq->where('available_quantity', '>', 0)
+                         ->orWhere('stock', '>', 0);
+                  });
+            });
+        }
+
+        if ($request->boolean('is_campaign') || $request->boolean('campaign')) {
+            $query->where('is_campaign', true);
         }
 
         if ($request->has('color') && !empty($request->color)) {
@@ -127,9 +227,7 @@ class ProductController extends Controller
                 })
                 // JSON variant_options check
                 ->orWhere(function($qj) use ($colors) {
-                    foreach ($colors as $c) {
-                        $qj->orWhereRaw("JSON_SEARCH(LOWER(variant_options), 'one', ?, NULL, '$[*].values') IS NOT NULL", [strtolower(trim($c))]);
-                    }
+                    $this->applyVariantOptionValues($qj, $colors);
                 });
             });
         }
@@ -143,24 +241,25 @@ class ProductController extends Controller
                 })
                 // JSON variant_options check
                 ->orWhere(function($qj) use ($sizes) {
-                    foreach ($sizes as $s) {
-                        $qj->orWhereRaw("JSON_SEARCH(LOWER(variant_options), 'one', ?, NULL, '$[*].values') IS NOT NULL", [strtolower(trim($s))]);
-                    }
+                    $this->applyVariantOptionValues($qj, $sizes);
                 });
             });
         }
 
-        // Support for other attributes like 'material'
+        // Support for other attributes like 'material' — allowlist only.
+        // Unknown params (utm_source, fbclid, gclid, ...) are ignored so
+        // ad/share links never break or empty the catalog.
         $allParams = $request->all();
-        $reserved = ['category', 'brand', 'brand_id', 'color', 'size', 'sort', 'page', 'limit', 'per_page', 'price_min', 'price_max', 'q', 'rating', 'in_stock', 'ids', 'deals', 'tenant', 'session_id', 'seed'];
+        $reserved = ['category', 'brand', 'brand_id', 'color', 'size', 'sort', 'page', 'limit', 'per_page', 'price_min', 'price_max', 'q', 'rating', 'in_stock', 'is_campaign', 'campaign', 'ids', 'deals', 'tenant', 'session_id', 'seed'];
+        $attributeKeys = $this->catalogAttributeKeys();
         foreach ($allParams as $key => $val) {
-            if (in_array($key, $reserved) || empty($val)) continue;
-            
-            $values = array_filter(explode(',', $val));
-            $query->where(function($q) use ($values) {
-                foreach ($values as $v) {
-                    $q->orWhereRaw("JSON_SEARCH(LOWER(variant_options), 'one', ?, NULL, '$[*].values') IS NOT NULL", [strtolower(trim($v))]);
-                }
+            if (in_array($key, $reserved, true) || !is_scalar($val) || trim((string) $val) === '') continue;
+            if (!isset($attributeKeys[strtolower((string) $key)])) continue;
+
+            $values = array_filter(array_map('trim', explode(',', (string) $val)));
+            if (empty($values)) continue;
+            $query->where(function ($q) use ($values) {
+                $this->applyVariantOptionValues($q, $values);
             });
         }
 
@@ -206,9 +305,11 @@ class ProductController extends Controller
                 ->latest()
                 ->limit(10)
                 ->pluck('metadata')
-                ->map(fn($meta) => $meta['keywords'] ?? null)
-                ->filter()
+                ->flatMap(fn($meta) => is_array($meta['keywords'] ?? null) ? $meta['keywords'] : [($meta['keywords'] ?? null)])
+                ->map(fn($k) => is_string($k) ? trim($k) : null)
+                ->filter(fn($k) => $k !== null && $k !== '' && mb_strlen($k) <= 80)
                 ->unique()
+                ->take(10)
                 ->toArray();
 
             // 3. Tag interest (Weight 10 per tag match) - From last 20 product views
@@ -239,8 +340,8 @@ class ProductController extends Controller
             if (!empty($recentKeywords)) {
                 $keywordCase = "";
                 foreach ($recentKeywords as $keyword) {
-                    $keywordCase .= "WHEN name LIKE ? THEN 50 ";
-                    $rawBindings[] = '%' . (string) $keyword . '%';
+                    $keywordCase .= "WHEN name LIKE ? ESCAPE '!' THEN 50 ";
+                    $rawBindings[] = $this->likePattern((string) $keyword);
                 }
                 $rawOrder[] = "(CASE {$keywordCase} ELSE 0 END)";
             }
@@ -248,8 +349,13 @@ class ProductController extends Controller
             if (!empty($recentTags)) {
                 $tagCases = [];
                 foreach ($recentTags as $tag) {
-                    $tagCases[] = "(CASE WHEN JSON_CONTAINS(LOWER(tags), ?) THEN 10 ELSE 0 END)";
-                    $rawBindings[] = json_encode(strtolower((string) $tag));
+                    if (DB::connection()->getDriverName() === 'sqlite') {
+                        $tagCases[] = "(CASE WHEN LOWER(tags) LIKE ? ESCAPE '!' THEN 10 ELSE 0 END)";
+                        $rawBindings[] = $this->likePattern(strtolower((string) $tag));
+                    } else {
+                        $tagCases[] = "(CASE WHEN JSON_CONTAINS(LOWER(tags), ?) THEN 10 ELSE 0 END)";
+                        $rawBindings[] = json_encode(strtolower((string) $tag));
+                    }
                 }
                 $rawOrder[] = "(" . implode(' + ', $tagCases) . ")";
             }
@@ -283,8 +389,8 @@ class ProductController extends Controller
                 break;
             case 'newest':         $query->orderBy('created_at', 'desc')->orderBy('id', 'desc'); break;
             case 'oldest':         $query->orderBy('created_at', 'asc')->orderBy('id', 'desc'); break;
-            case 'price_asc':      $query->orderBy('price', 'asc')->orderBy('id', 'desc'); break;
-            case 'price_desc':     $query->orderBy('price', 'desc')->orderBy('id', 'desc'); break;
+            case 'price_asc':      $query->orderByRaw('CAST((CASE WHEN sale_price IS NOT NULL AND sale_price > 0 THEN sale_price ELSE price END) AS DECIMAL(12,2)) ASC')->orderBy('id', 'desc'); break;
+            case 'price_desc':     $query->orderByRaw('CAST((CASE WHEN sale_price IS NOT NULL AND sale_price > 0 THEN sale_price ELSE price END) AS DECIMAL(12,2)) DESC')->orderBy('id', 'desc'); break;
             case 'rating_desc':    $query->orderBy('rating', 'desc')->orderBy('id', 'desc'); break;
             case 'best_selling':   $query->withCount('orderItems')->orderBy('order_items_count', 'desc')->orderBy('id', 'desc'); break;
             case 'recommended':
@@ -293,7 +399,7 @@ class ProductController extends Controller
                 // while keeping pagination (page 1 -> page 2 -> ...) duplicate-free.
                 $seed = $request->filled('seed')
                     ? abs((int) $request->input('seed'))
-                    : (int) floor(time() / 15);
+                    : (int) (crc32(now()->format('Y-m-d') . '|' . (string) config('app.key')) & 0x7fffffff);
                 $multiplier = ((($seed * 1103515245) + 12345) & 0x7fffffff) | 1;
                 $inStockExpr = "(CASE WHEN stock_quantity > 0 OR continue_selling = 1 THEN 1 ELSE 0 END)";
                 $shuffleExpr = "(((id + 17) * ?) % 2147483647)";
@@ -312,8 +418,9 @@ class ProductController extends Controller
                 break; 
         }
 
-        $limit   = max(1, min(100, (int) $request->get('limit', 24)));
-        $products = $query->paginate($limit);
+        $rawLimit = $request->get('limit', $request->get('per_page', 24));
+        $limit = is_numeric($rawLimit) ? max(1, min(100, (int) $rawLimit)) : 24;
+        $products = $this->paginateByIds($query, $limit, $sort === 'best_selling');
 
         $hiddenFields = [
             'description',
@@ -348,6 +455,30 @@ class ProductController extends Controller
         ]);
     }
 
+    /**
+     * Same result as paginate(), but filters and sorts ids once, for both the
+     * total and the page, and then loads the rows of that page. paginate() runs
+     * the filters twice and sorts full rows with long descriptions.
+     */
+    private function paginateByIds($query, int $limit, bool $sortsByComputedColumn)
+    {
+        if ($sortsByComputedColumn) {
+            return $query->paginate($limit);
+        }
+        $page = \Illuminate\Pagination\Paginator::resolveCurrentPage();
+        $allIds = $query->clone()->toBase()->select('products.id')->pluck('id');
+        $total = $allIds->count();
+        $ids = $allIds->forPage($page, $limit)->values()->all();
+        $rows = $ids
+            ? $query->clone()->whereIn('products.id', $ids)->reorder()->get()->sortBy(fn ($p) => array_search($p->id, $ids))->values()
+            : $query->getModel()->newCollection();
+
+        return new \Illuminate\Pagination\LengthAwarePaginator($rows, $total, $limit, $page, [
+            'path' => \Illuminate\Pagination\Paginator::resolveCurrentPath(),
+            'pageName' => 'page',
+        ]);
+    }
+
     public function suggestions(Request $request)
     {
         $query = Product::with([
@@ -364,35 +495,35 @@ class ProductController extends Controller
 
         $rawSearchQuery = $request->has('q') ? trim((string) $request->q) : '';
         if ($rawSearchQuery !== '') {
-            $searchTerm = '%' . $rawSearchQuery . '%';
+            $searchTerm = $this->likePattern($rawSearchQuery);
             $tokens = array_values(array_filter(
                 preg_split('/[\s,\/\-]+/', $rawSearchQuery) ?: [],
                 fn($t) => mb_strlen(trim((string) $t)) >= 2
             ));
             $query->where(function ($q) use ($searchTerm, $tokens) {
-                $q->where('name', 'like', $searchTerm)
-                  ->orWhere('tags', 'like', $searchTerm)
+                $q->whereRaw("name LIKE ? ESCAPE '!'", [$searchTerm])
+                  ->orWhereRaw("tags LIKE ? ESCAPE '!'", [$searchTerm])
                   ->orWhereHas('variants', function ($vq) use ($searchTerm) {
-                      $vq->where('title', 'like', $searchTerm)
-                         ->orWhere('combination_label', 'like', $searchTerm)
-                         ->orWhere('color', 'like', $searchTerm)
-                         ->orWhere('size', 'like', $searchTerm)
-                         ->orWhere('sku', 'like', $searchTerm);
+                      $vq->whereRaw("title LIKE ? ESCAPE '!'", [$searchTerm])
+                         ->orWhereRaw("combination_label LIKE ? ESCAPE '!'", [$searchTerm])
+                         ->orWhereRaw("color LIKE ? ESCAPE '!'", [$searchTerm])
+                         ->orWhereRaw("size LIKE ? ESCAPE '!'", [$searchTerm])
+                         ->orWhereRaw("sku LIKE ? ESCAPE '!'", [$searchTerm]);
                   });
 
                 if (count($tokens) >= 2 && count($tokens) <= 6) {
                     $q->orWhere(function ($multi) use ($tokens) {
                         foreach ($tokens as $tok) {
-                            $like = '%' . $tok . '%';
+                            $like = $this->likePattern($tok);
                             $multi->where(function ($sub) use ($like) {
-                                $sub->where('name', 'like', $like)
-                                    ->orWhere('tags', 'like', $like)
+                                $sub->whereRaw("name LIKE ? ESCAPE '!'", [$like])
+                                    ->orWhereRaw("tags LIKE ? ESCAPE '!'", [$like])
                                     ->orWhereHas('variants', function ($vq) use ($like) {
-                                        $vq->where('title', 'like', $like)
-                                           ->orWhere('combination_label', 'like', $like)
-                                           ->orWhere('color', 'like', $like)
-                                           ->orWhere('size', 'like', $like)
-                                           ->orWhere('sku', 'like', $like);
+                                        $vq->whereRaw("title LIKE ? ESCAPE '!'", [$like])
+                                           ->orWhereRaw("combination_label LIKE ? ESCAPE '!'", [$like])
+                                           ->orWhereRaw("color LIKE ? ESCAPE '!'", [$like])
+                                           ->orWhereRaw("size LIKE ? ESCAPE '!'", [$like])
+                                           ->orWhereRaw("sku LIKE ? ESCAPE '!'", [$like]);
                                     });
                             });
                         }
@@ -403,7 +534,12 @@ class ProductController extends Controller
 
         $products = $query->limit(8)->get();
         $this->alignProductCardsToVariants($products, $rawSearchQuery !== '' ? $rawSearchQuery : null);
-        $products->each(fn($p) => $p->makeHidden(['variant_options', 'continue_selling']));
+        $products->each(fn($p) => $p->makeHidden([
+            'variant_options', 'continue_selling', 'cost_per_item',
+            'sync_markup_type', 'sync_markup_value', 'amazon_url', 'amazon_asin',
+            'aliexpress_url', 'aliexpress_product_id', 'cj_product_id',
+            'walmart_item_id', 'walmart_product_url',
+        ]));
 
         return response()->json([
             'status' => 'success',
@@ -594,8 +730,9 @@ class ProductController extends Controller
             ])
             ->first();
 
-        $productStub = Product::where('slug', $lastSegment)
-            ->select('id', 'slug', 'category_id')
+        $productStub = $this->detailVisibleQuery()
+            ->where('slug', $lastSegment)
+            ->select('id', 'slug', 'category_id', 'status')
             ->with([
                 'category:id,name,slug,parent_id',
                 'category.parent:id,name,slug,parent_id',
@@ -669,57 +806,36 @@ class ProductController extends Controller
             ]);
         }
 
-        $product = Product::with(['images', 'category.parent.parent.parent', 'brand', 'variants', 'reviews.user'])
+        $product = $this->detailVisibleQuery(['images', 'category.parent.parent.parent', 'brand', 'variants', 'reviews' => fn ($q) => $q->where('status', 'active')->with('user:id,name')])
             ->findOrFail($productStub->id);
 
-        $product->makeHidden([
-            'cost_per_item',
-            'sync_markup_type',
-            'sync_markup_value',
-            'amazon_url',
-            'amazon_asin',
-            'aliexpress_url',
-            'aliexpress_product_id',
-            'cj_product_id',
-            'walmart_item_id',
-            'walmart_url',
-        ]);
+        $this->hideSupplierFields($product);
+        $this->decorateUnavailable($product);
 
         return response()->json([
             'status' => 'success',
             'type' => 'product',
             'canonical_path' => $productCanonical,
+            'is_unavailable' => (bool) $product->is_unavailable,
             'data' => $this->attachSyncTimestampsUtc($product),
-        ]);
+        ])->header('Cache-Control', 'no-store, no-cache, must-revalidate, max-age=0');
     }
 
     public function show($idOrSlug)
     {
-        $query = Product::with(['images', 'category.parent.parent.parent', 'brand', 'variants', 'reviews.user']);
-
-        if (is_numeric($idOrSlug)) {
-            $product = $query->findOrFail($idOrSlug);
-        } else {
-            $product = $query->where('slug', $idOrSlug)->firstOrFail();
+        $product = $this->findDetailProduct($idOrSlug, ['images', 'category.parent.parent.parent', 'brand', 'variants', 'reviews' => fn ($q) => $q->where('status', 'active')->with('user:id,name')]);
+        if (!$product) {
+            abort(404);
         }
 
-        $product->makeHidden([
-            'cost_per_item',
-            'sync_markup_type',
-            'sync_markup_value',
-            'amazon_url',
-            'amazon_asin',
-            'aliexpress_url',
-            'aliexpress_product_id',
-            'cj_product_id',
-            'walmart_item_id',
-            'walmart_url',
-        ]);
+        $this->hideSupplierFields($product);
+        $this->decorateUnavailable($product);
 
         return response()->json([
             'status' => 'success',
+            'is_unavailable' => (bool) $product->is_unavailable,
             'data' => $this->attachSyncTimestampsUtc($product)
-        ]);
+        ])->header('Cache-Control', 'no-store, no-cache, must-revalidate, max-age=0');
     }
 
     /**
@@ -728,12 +844,9 @@ class ProductController extends Controller
      */
     public function options(Request $request, $idOrSlug)
     {
-        $query = Product::with(['images:id,product_id,image_path', 'variants']);
-
-        if (is_numeric($idOrSlug)) {
-            $product = $query->findOrFail($idOrSlug);
-        } else {
-            $product = $query->where('slug', $idOrSlug)->firstOrFail();
+        $product = $this->findDetailProduct($idOrSlug, ['images:id,product_id,image_path', 'variants']);
+        if (!$product) {
+            abort(404);
         }
 
         $synced = false;
@@ -741,12 +854,14 @@ class ProductController extends Controller
             $syncResult = app(\App\Services\InventorySyncService::class)->syncProductOnDetailView($product, 'primary');
             if (!empty($syncResult['synced'])) {
                 $synced = true;
-                $product->refresh();
-                $product->load(['images:id,product_id,image_path', 'variants']);
             }
+            $product->refresh();
+            $product->load(['images:id,product_id,image_path', 'variants']);
         } catch (\Throwable $e) {
             // Fall back gracefully to stored variants/pricing if live sync fails
         }
+
+        $unavailable = $product->isSupplierUnavailable();
 
         return response()->json([
             'status' => 'success',
@@ -758,9 +873,12 @@ class ProductController extends Controller
                 'price' => $product->price,
                 'original_price' => $product->original_price,
                 'sale_price' => $product->sale_price,
-                'stock_quantity' => $product->stock_quantity,
-                'continue_selling' => $product->continue_selling,
+                'is_unavailable' => $unavailable,
+                'is_supplier_unavailable' => $unavailable,
+                'stock_quantity' => $unavailable ? 0 : $product->stock_quantity,
+                'continue_selling' => $unavailable ? false : $product->continue_selling,
                 'variant_options' => $product->variant_options,
+                'default_variant_id' => self::defaultVariantId($product),
                 'variants' => $product->variants,
                 'images' => $product->images->take(5)->values(),
             ],
@@ -772,9 +890,11 @@ class ProductController extends Controller
      */
     public function recommendations(Request $request, $idOrSlug, RecommendationService $recommender)
     {
-        $product = is_numeric($idOrSlug)
-            ? Product::findOrFail($idOrSlug)
-            : Product::where('slug', $idOrSlug)->firstOrFail();
+        // Supplier-unavailable products still get similar-product suggestions.
+        $product = $this->findDetailProduct($idOrSlug);
+        if (!$product) {
+            abort(404);
+        }
 
         $userId = auth('user')->id();
         $sessionId = $request->get('session_id') ?: $request->header('X-Session-Id');
@@ -808,12 +928,33 @@ class ProductController extends Controller
         ]);
     }
 
+    public static function defaultVariantId(Product $product): ?int
+    {
+        if (!$product->relationLoaded('variants') || !$product->variants) return null;
+        $variants = $product->variants;
+        $available = $variants->filter(fn ($v) => (int) ($v->available_quantity ?? $v->stock ?? 0) > 0 || !empty($v->is_available));
+        $pool = $available->isNotEmpty() ? $available : $variants;
+        if ($pool->isEmpty()) return null;
+        $target = (float) ($product->sale_price ?: $product->price ?: 0);
+        $best = $pool->sortBy(fn ($v) => abs(((float) ($v->price ?? 0)) - $target))->first();
+        return $best ? (int) $best->id : null;
+    }
+
     private function attachSyncTimestampsUtc(Product $product): Product
     {
+        $product->setAttribute('default_variant_id', self::defaultVariantId($product));
         $product->setAttribute('amazon_synced_at_utc', SyncClock::toIsoUtc($product->amazon_synced_at));
         $product->setAttribute('cj_synced_at_utc', SyncClock::toIsoUtc($product->cj_synced_at));
         $product->setAttribute('aliexpress_synced_at_utc', SyncClock::toIsoUtc($product->aliexpress_synced_at));
         $product->setAttribute('walmart_synced_at_utc', SyncClock::toIsoUtc($product->walmart_synced_at));
+
+        if ($product->relationLoaded('variants') && $product->variants) {
+            foreach ($product->variants as $variant) {
+                if (isset($variant->last_synced_at)) {
+                    $variant->setAttribute('last_synced_at_utc', SyncClock::toIsoUtc($variant->last_synced_at));
+                }
+            }
+        }
 
         return $product;
     }
@@ -832,16 +973,15 @@ class ProductController extends Controller
      */
     public function syncOnDetailView(Request $request, $idOrSlug)
     {
-        $query = Product::with(['variants', 'images']);
-
-        if (is_numeric($idOrSlug)) {
-            $product = $query->findOrFail($idOrSlug);
-        } else {
-            $product = $query->where('slug', $idOrSlug)->firstOrFail();
+        // Supplier-unavailable products are included so a later visit can
+        // re-check the supplier and restore the product if it returns.
+        $product = $this->findDetailProduct($idOrSlug, ['variants', 'images']);
+        if (!$product) {
+            abort(404);
         }
 
         $rawStage = (string) $request->input('stage', 'full');
-        $stage = in_array($rawStage, ['full', 'primary', 'remaining', 'variant'], true) ? $rawStage : 'full';
+        $stage = in_array($rawStage, ['full', 'primary', 'remaining', 'variant', 'unavailable'], true) ? $rawStage : 'full';
         $rawExclude = $request->input('exclude_asins');
         $excludeAsins = is_array($rawExclude)
             ? array_values(array_filter(array_map(fn($a) => strtoupper(trim((string) $a)), $rawExclude)))
@@ -850,18 +990,25 @@ class ProductController extends Controller
 
         try {
             $syncResult = app(\App\Services\InventorySyncService::class)->syncProductOnDetailView($product, $stage, $excludeAsins, $variantId);
-            if (!empty($syncResult['synced'])) {
-                $product->refresh();
-                $product->load(['images', 'category.parent.parent.parent', 'brand', 'variants', 'reviews.user']);
+            $product->refresh();
+            $unavailable = $product->isSupplierUnavailable() || !empty($syncResult['unavailable']);
+
+            if (!empty($syncResult['synced']) || $unavailable) {
+                $product->load(['images', 'category.parent.parent.parent', 'brand', 'variants', 'reviews' => fn ($q) => $q->where('status', 'active')->with('user:id,name')]);
+                $this->hideSupplierFields($product);
+                $this->decorateUnavailable($product);
 
                 return response()->json([
                     'status' => 'success',
-                    'synced' => true,
+                    'synced' => !empty($syncResult['synced']),
+                    'is_unavailable' => $unavailable,
                     'repaired' => !empty($syncResult['repaired']),
                     'stage' => $syncResult['stage'] ?? $stage,
-                    'has_remaining' => !empty($syncResult['has_remaining']),
+                    'has_remaining' => $unavailable ? false : !empty($syncResult['has_remaining']),
                     'synced_asins' => $syncResult['synced_asins'] ?? [],
+                    'checked_asins' => $syncResult['checked_asins'] ?? ($syncResult['synced_asins'] ?? []),
                     'synced_variant_ids' => $syncResult['synced_variant_ids'] ?? [],
+                    'reason' => $unavailable ? 'supplier_unavailable' : ($syncResult['reason'] ?? null),
                     'data' => $this->attachSyncTimestampsUtc($product),
                 ]);
             }
@@ -869,9 +1016,11 @@ class ProductController extends Controller
             return response()->json([
                 'status' => 'success',
                 'synced' => false,
+                'is_unavailable' => false,
                 'stage' => $syncResult['stage'] ?? $stage,
-                'has_remaining' => false,
+                'has_remaining' => !empty($syncResult['has_remaining']),
                 'synced_asins' => $syncResult['synced_asins'] ?? [],
+                'checked_asins' => $syncResult['checked_asins'] ?? [],
                 'synced_variant_ids' => $syncResult['synced_variant_ids'] ?? [],
                 'reason' => $syncResult['reason'] ?? null,
             ]);
@@ -889,15 +1038,23 @@ class ProductController extends Controller
 
     public function getFilters()
     {
+        $cacheKey = 'catalog:filters:' . preg_replace('/[^a-zA-Z0-9_-]/','_', (string) (\App\Services\TenantDatabaseManager::currentDatabase() ?: 'default'));
+        $cached = Cache::get($cacheKey);
+        if (is_array($cached)) {
+            return response()->json(['status' => 'success', 'data' => $cached]);
+        }
         $categories = \App\Models\Category::where('status', 'active')->whereNull('parent_id')->with('children')->get();
         $brands = \App\Models\Brand::where('status', 'active')->get();
         
         // 1. Get legacy variants from product_variants columns (fallback)
-        $legacyColors = \App\Models\ProductVariant::whereNotNull('color')->distinct()->pluck('color')->filter()->toArray();
-        $legacySizes = \App\Models\ProductVariant::whereNotNull('size')->distinct()->pluck('size')->filter()->toArray();
+        $legacyColors = \App\Models\ProductVariant::whereHas('product', fn($q) => $q->where('status', 'published'))
+            ->whereNotNull('color')->distinct()->pluck('color')->filter()->toArray();
+        $legacySizes = \App\Models\ProductVariant::whereHas('product', fn($q) => $q->where('status', 'published'))
+            ->whereNotNull('size')->distinct()->pluck('size')->filter()->toArray();
         
         // 2. Get dynamic variants from product-level JSON 'variant_options'
-        $allVariantOptions = \App\Models\Product::whereNotNull('variant_options')->pluck('variant_options');
+        $allVariantOptions = \App\Models\Product::where('status', 'published')
+            ->whereNotNull('variant_options')->pluck('variant_options');
         
         $variantFilters = [];
         
@@ -935,19 +1092,73 @@ class ProductController extends Controller
         }
 
         // 3. Get Price Bounds (Min/Max) for Slider
-        $minPrice = (float) \App\Models\Product::where('status', 'active')->min('price') ?: 0;
-        $maxPrice = (float) \App\Models\Product::where('status', 'active')->max('price') ?: 1000;
+        $minPrice = (float) \App\Models\Product::where('status', 'published')->min('price') ?: 0;
+        $maxPrice = (float) \App\Models\Product::where('status', 'published')->max('price') ?: 1000;
 
-        return response()->json([
-            'status' => 'success',
-            'data' => [
-                'categories' => $categories,
-                'brands'      => $brands,
-                'variant_filters' => $variantFilters,
-                'min_price' => floor($minPrice),
-                'max_price' => ceil($maxPrice)
-            ]
-        ]);
+        $data = [
+            'categories' => $categories,
+            'brands'      => $brands,
+            'variant_filters' => $variantFilters,
+            'min_price' => floor($minPrice),
+            'max_price' => ceil($maxPrice),
+        ];
+        Cache::put($cacheKey, $data, now()->addMinutes(5));
+        return response()->json(['status' => 'success', 'data' => $data]);
+    }
+
+    /**
+     * Real catalog attribute names, from published products' variant_options
+     * (same source getFilters() uses). Lowercase name => original name.
+     * Anything not in this list (utm_source, fbclid, ...) is ignored.
+     */
+    private function catalogAttributeKeys(): array
+    {
+        return Cache::remember('catalog:attribute-keys:' . preg_replace('/[^a-zA-Z0-9_-]/','_', (string) (\App\Services\TenantDatabaseManager::currentDatabase() ?: 'default')), now()->addMinutes(10), function () {
+            $keys = [];
+            Product::where('status', 'published')
+                ->whereNotNull('variant_options')
+                ->pluck('variant_options')
+                ->each(function ($options) use (&$keys) {
+                    if (!is_array($options)) {
+                        return;
+                    }
+                    foreach ($options as $opt) {
+                        $name = trim((string) ($opt['name'] ?? ''));
+                        if ($name !== '') {
+                            $keys[strtolower($name)] = $name;
+                        }
+                    }
+                });
+            return $keys;
+        });
+    }
+
+    /**
+     * Match any of $values inside variant_options values, on MySQL and
+     * SQLite alike (JSON_SEARCH does not exist on SQLite).
+     * Adds orWhere conditions to the given query builder.
+     */
+    private function applyVariantOptionValues($query, array $values): void
+    {
+        $isMysql = DB::connection()->getDriverName() === 'mysql';
+        foreach ($values as $v) {
+            $value = strtolower(trim((string) $v));
+            if ($value === '') {
+                continue;
+            }
+            if ($isMysql) {
+                $query->orWhereRaw("JSON_SEARCH(LOWER(variant_options), 'one', ?, NULL, '$[*].values') IS NOT NULL", [$value]);
+            } else {
+                $escaped = str_replace(['!', '%', '_'], ['!!', '!%', '!_'], $value);
+                $query->orWhereRaw("LOWER(variant_options) LIKE ? ESCAPE '!'", ['%"' . $escaped . '"%']);
+            }
+        }
+    }
+
+    /** Escape LIKE wildcards so user input matches literally (ESCAPE '!'). */
+    private function likePattern(string $value): string
+    {
+        return '%' . str_replace(['!', '%', '_'], ['!!', '!%', '!_'], $value) . '%';
     }
 
     private function getCategoryIdsRecursive($category)

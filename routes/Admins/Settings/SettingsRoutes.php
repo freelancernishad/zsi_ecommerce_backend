@@ -5,11 +5,13 @@ use App\Http\Controllers\Admin\Settings\TaxController;
 use App\Http\Middleware\AuthenticateAdmin;
 use Illuminate\Support\Facades\Route;
 
-Route::prefix('admin/settings')->middleware(AuthenticateAdmin::class)->group(function () {
+Route::prefix('admin/settings')->middleware([AuthenticateAdmin::class, 'admin.role:write,super_admin'])->group(function () {
     // Tax Routes
     Route::get('/taxes', [TaxController::class, 'index']);
     Route::post('/taxes', [TaxController::class, 'store']);
     Route::get('/taxes/{id}', [TaxController::class, 'show']);
+    Route::put('/taxes/{id}', [TaxController::class, 'update']);
+    Route::patch('/taxes/{id}', [TaxController::class, 'update']);
     Route::delete('/taxes/{id}', [TaxController::class, 'destroy']);
 
     // Stripe Tax Registrations (API Sync)
@@ -26,6 +28,8 @@ Route::prefix('admin/settings')->middleware(AuthenticateAdmin::class)->group(fun
     Route::get('/shipping-methods', [ShippingMethodController::class, 'index']);
     Route::post('/shipping-methods', [ShippingMethodController::class, 'store']);
     Route::get('/shipping-methods/{id}', [ShippingMethodController::class, 'show']);
+    Route::put('/shipping-methods/{id}', [ShippingMethodController::class, 'update']);
+    Route::patch('/shipping-methods/{id}', [ShippingMethodController::class, 'update']);
     Route::delete('/shipping-methods/{id}', [ShippingMethodController::class, 'destroy']);
 
     // Site Wide Settings Routes (Universal & Scalable)
@@ -40,6 +44,13 @@ Route::prefix('admin/settings')->middleware(AuthenticateAdmin::class)->group(fun
     Route::put('/page-meta/{id}', [\App\Http\Controllers\Admin\Settings\AdminPageSeoMetaController::class, 'upsert']);
     Route::delete('/page-meta/{id}', [\App\Http\Controllers\Admin\Settings\AdminPageSeoMetaController::class, 'destroy']);
     Route::post('/page-meta/sync', [\App\Http\Controllers\Admin\Settings\AdminPageSeoMetaController::class, 'sync']);
+
+    // Multi-Tenant Dynamic Sitemap & Robots.txt Admin Routes
+    Route::get('/sitemap', [\App\Http\Controllers\Admin\Settings\AdminSeoFilesController::class, 'getSitemap']);
+    Route::post('/sitemap', [\App\Http\Controllers\Admin\Settings\AdminSeoFilesController::class, 'saveSitemap']);
+    Route::post('/sitemap/regenerate', [\App\Http\Controllers\Admin\Settings\AdminSeoFilesController::class, 'regenerateSitemap']);
+    Route::get('/robots', [\App\Http\Controllers\Admin\Settings\AdminSeoFilesController::class, 'getRobots']);
+    Route::post('/robots', [\App\Http\Controllers\Admin\Settings\AdminSeoFilesController::class, 'saveRobots']);
 
     // Inventory Auto-Sync & Stock Monitoring Routes
     Route::prefix('inventory-sync')->group(function () {

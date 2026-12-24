@@ -25,17 +25,65 @@ class QuickPaymentController extends Controller
     }
 
     /**
+     * Verify Stripe session strictly matches this Quick Payment record (#18).
+     */
+    public static function receiptToken($payment): string
+    {
+        return hash_hmac('sha256', 'qp:' . $payment->id, (string) config('app.key'));
+    }
+    private function minimalData($payment, bool $withReceipt = false): array
+    {
+        $data = ['id' => $payment->id, 'status' => $payment->status, 'amount' => $payment->amount, 'currency' => $payment->currency];
+        if ($withReceipt && $payment->status === 'completed') {
+            // Only reached after the Stripe session or receipt token was verified.
+            $data['name'] = $payment->name;
+            $data['reason'] = $payment->reason;
+            $data['receipt_token'] = self::receiptToken($payment);
+            $data['invoice_url'] = url('/api/quick-payments/invoice/' . $payment->id . '?token=' . $data['receipt_token']);
+            $data['invoice_pdf_url'] = url('/api/quick-payments/invoice/' . $payment->id . '/pdf?download=1&token=' . $data['receipt_token']);
+        }
+        return $data;
+    }
+    /**
+     * Metadata as a plain array. Casting a real Stripe object with (array)
+     * exposes its internals instead of the keys, so use toArray() there.
+     */
+    private function sessionMetadata($session): array
+    {
+        $metadata = $session->metadata ?? null;
+        if (is_object($metadata) && method_exists($metadata, 'toArray')) {
+            return $metadata->toArray();
+        }
+
+        return (array) $metadata;
+    }
+
+    private function sessionMatchesPayment($payment, $session): bool
+    {
+        if (!$payment || !$session) {
+            return false;
+        }
+        $metadata = $this->sessionMetadata($session);
+        $expectedAmount = (int) round(((float) $payment->amount) * 100);
+
+        return ($session->payment_status ?? null) === 'paid'
+            && (string) ($metadata['payment_id'] ?? '') === (string) $payment->id
+            && (int) ($session->amount_total ?? 0) === $expectedAmount
+            && strtoupper((string) ($session->currency ?? '')) === strtoupper((string) $payment->currency);
+    }
+
+    /**
      * Store a new quick payment request and initiate Stripe Checkout.
      */
     public function store(Request $request)
     {
         $validated = $request->validate([
             'name' => 'required|string|max:255',
-            'email' => 'nullable|string|max:255',
+            'email' => 'nullable|email|max:255',
             'reason' => 'required|string|max:2000',
             'amount' => 'required|numeric|min:1|max:1000000',
             'payment_method' => 'nullable|string|max:50',
-            'currency' => 'nullable|string|max:10',
+            'currency' => 'nullable|string|in:USD,usd',
         ]);
 
         $currency = strtoupper($validated['currency'] ?? 'USD');
@@ -50,12 +98,10 @@ class QuickPaymentController extends Controller
             }
         }
 
+        $candidate = $request->input('frontend_url') ?: $request->header('Origin') ?: $refererOrigin;
         $frontendUrl = rtrim(
-            $request->input('frontend_url')
-            ?: $request->header('Origin')
-            ?: $refererOrigin
-            ?: config('app.frontend_url')
-            ?: 'http://localhost:3001',
+            ($candidate && \App\Support\SafeUrl::isAllowed($candidate, $request)) ? $candidate
+            : (config('app.frontend_url') ?: url('/')),
             '/'
         );
         
@@ -117,7 +163,7 @@ class QuickPaymentController extends Controller
                     'message' => 'Stripe checkout session created.',
                     'checkout_url' => $session->url,
                     'session_id' => $session->id,
-                    'data' => $payment,
+                    'data' => $this->minimalData($payment),
                 ], 201);
             } catch (\Exception $e) {
                 Log::error('Stripe Checkout Creation Error: ' . $e->getMessage());
@@ -142,53 +188,45 @@ class QuickPaymentController extends Controller
     {
         $sessionId = $request->input('session_id');
         $paymentId = $request->input('payment_id');
-
-        if (!$sessionId && !$paymentId) {
+        $token = (string) $request->input('token', '');
+        if (!$sessionId && !$token) {
             return response()->json(['success' => false, 'message' => 'Missing session parameters.'], 400);
         }
-
         $payment = null;
-        if ($paymentId) {
-            $payment = QuickPayment::find($paymentId);
-        }
-        if (!$payment && $sessionId) {
-            $payment = QuickPayment::where('transaction_id', $sessionId)->first();
-        }
+        if ($sessionId) $payment = QuickPayment::where('transaction_id', $sessionId)->first();
+        if (!$payment && $paymentId) $payment = QuickPayment::find($paymentId);
+        if (!$payment) return response()->json(['success' => false, 'message' => 'Payment record not found.'], 404);
 
-        if (!$payment) {
-            return response()->json(['success' => false, 'message' => 'Payment record not found.'], 404);
-        }
-
-        // If already completed, return immediately
-        if ($payment->status === 'completed') {
-            return response()->json([
-                'success' => true,
-                'message' => 'Payment is already verified as completed.',
-                'data' => $payment,
-            ]);
-        }
-
+        $tokenOk = $token !== '' && $payment->status === 'completed'
+            && hash_equals(self::receiptToken($payment), $token);
+        $sessionOk = false;
+        // A merely-known session id proves nothing: success requires a
+        // Stripe-verified paid session (below) or an already-completed
+        // payment whose stored transaction matches.
+        if ($sessionId && $payment->status === 'completed' && ($payment->transaction_id === $sessionId)) $sessionOk = true;
+        // After completion transaction_id becomes the payment_intent; verify via Stripe metadata.
         $secretKey = $this->getStripeSecretKey();
-        if ($secretKey && $sessionId) {
+        if ($sessionId && $secretKey && !$tokenOk) {
             try {
                 Stripe::setApiKey($secretKey);
                 $session = StripeSession::retrieve($sessionId);
-
-                if ($session && ($session->payment_status === 'paid' || $session->status === 'complete')) {
-                    $payment->update([
-                        'status' => 'completed',
-                        'transaction_id' => $session->payment_intent ?? $session->id,
-                    ]);
+                if ($this->sessionMatchesPayment($payment, $session)) {
+                    $sessionOk = true;
+                    if ($payment->status !== 'completed') {
+                        $payment->update(['status' => 'completed', 'transaction_id' => $session->payment_intent ?? $session->id]);
+                    }
                 }
             } catch (\Exception $e) {
                 Log::error('Stripe Session Verification Error: ' . $e->getMessage());
             }
         }
-
+        if (!$tokenOk && !$sessionOk) {
+            return response()->json(['success' => false, 'message' => 'Payment verification failed.'], 403);
+        }
         return response()->json([
             'success' => true,
             'message' => 'Payment verification status updated.',
-            'data' => $payment,
+            'data' => $this->minimalData($payment->fresh(), true),
         ]);
     }
 
@@ -235,9 +273,9 @@ class QuickPaymentController extends Controller
         }
 
         if ($event && isset($event->type)) {
-            if ($event->type === 'checkout.session.completed') {
+            if (in_array($event->type, ['checkout.session.completed', 'checkout.session.async_payment_succeeded'], true)) {
                 $session = is_array($event->data) ? (object) ($event->data['object'] ?? []) : $event->data->object;
-                $metadata = isset($session->metadata) ? (array) $session->metadata : [];
+                $metadata = $this->sessionMetadata($session);
                 $paymentId = $metadata['payment_id'] ?? null;
                 $sessionId = $session->id ?? null;
 
@@ -249,13 +287,28 @@ class QuickPaymentController extends Controller
                     $payment = QuickPayment::find($paymentId);
                 }
 
-                if ($payment) {
-                    $payment->update([
-                        'status' => 'completed',
-                        'transaction_id' => $session->payment_intent ?? $session->id,
-                    ]);
-                    Log::info("Quick Payment #{$payment->id} marked completed via webhook.");
+                if ($payment && $payment->status !== 'completed') {
+                    if ($this->sessionMatchesPayment($payment, $session)) {
+                        $payment->update([
+                            'status' => 'completed',
+                            'transaction_id' => $session->payment_intent ?? $session->id,
+                        ]);
+                        Log::info("Quick Payment #{$payment->id} marked completed via webhook.");
+                    } else {
+                        Log::warning('Quick Payment webhook mismatch — not completed', [
+                            'payment_id' => $payment->id,
+                            'session_id' => $sessionId,
+                            'event_type' => $event->type,
+                            'payment_status' => $session->payment_status ?? null,
+                            'amount_total' => $session->amount_total ?? null,
+                        ]);
+                    }
                 }
+            } elseif ($event->type === 'checkout.session.async_payment_failed') {
+                $session = is_array($event->data) ? (object) ($event->data['object'] ?? []) : $event->data->object;
+                Log::warning('Quick Payment async payment failed', [
+                    'session_id' => $session->id ?? null,
+                ]);
             }
         }
 
@@ -271,7 +324,7 @@ class QuickPaymentController extends Controller
 
         // Search filter
         if ($request->filled('search')) {
-            $search = $request->input('search');
+            $search = addcslashes((string) $request->input('search'), '\\%_');
             $query->where(function ($q) use ($search) {
                 $q->where('name', 'like', "%{$search}%")
                   ->orWhere('email', 'like', "%{$search}%")
@@ -280,8 +333,8 @@ class QuickPaymentController extends Controller
             });
         }
 
-        // Status filter: Default to 'completed' payments only unless 'all' or specific status requested
-        $status = $request->input('status', 'completed');
+        // Status filter: Default to 'all' unless a specific status is requested (#52)
+        $status = $request->input('status', 'all');
         if ($status !== 'all') {
             $query->where('status', $status);
         }
@@ -304,7 +357,7 @@ class QuickPaymentController extends Controller
         $totalAmount = $completedQuery->sum('amount');
         $averageAmount = $completedCount > 0 ? round($totalAmount / $completedCount, 2) : 0;
 
-        $perPage = $request->input('per_page', 15);
+        $perPage = max(1, min(200, (int) $request->input('per_page', 15)));
         $payments = $query->orderBy('created_at', 'desc')->paginate($perPage);
 
         return response()->json([
@@ -329,7 +382,7 @@ class QuickPaymentController extends Controller
         $query = QuickPayment::query();
 
         if ($request->filled('search')) {
-            $search = $request->input('search');
+            $search = addcslashes((string) $request->input('search'), '\\%_');
             $query->where(function ($q) use ($search) {
                 $q->where('name', 'like', "%{$search}%")
                   ->orWhere('email', 'like', "%{$search}%")
@@ -338,7 +391,7 @@ class QuickPaymentController extends Controller
             });
         }
 
-        $status = $request->input('status', 'completed');
+        $status = $request->input('status', 'all');
         if ($status !== 'all') {
             $query->where('status', $status);
         }
@@ -352,7 +405,7 @@ class QuickPaymentController extends Controller
             fputcsv($file, $csvHeader);
 
             foreach ($payments as $payment) {
-                fputcsv($file, [
+                fputcsv($file, array_map([\App\Services\HtmlSanitizer::class, 'csvCell'], [
                     $payment->id,
                     $payment->transaction_id ?? 'N/A',
                     $payment->name,
@@ -362,7 +415,7 @@ class QuickPaymentController extends Controller
                     strtoupper($payment->payment_method),
                     ucfirst($payment->status),
                     $payment->created_at ? $payment->created_at->format('Y-m-d H:i:s') : '',
-                ]);
+                ]));
             }
             fclose($file);
         };

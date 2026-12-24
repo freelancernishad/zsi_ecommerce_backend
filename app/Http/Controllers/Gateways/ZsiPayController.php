@@ -6,11 +6,151 @@ use App\Http\Controllers\Controller;
 use App\Models\SiteSetting;
 use App\Services\TenantDatabaseManager;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Auth;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Log;
 
 class ZsiPayController extends Controller
 {
+    /**
+     * Resolve the payable order from server-side data only. Both order_id and
+     * order_number must match the same row (order_number is the guest's proof
+     * of ownership; this route is public for guest checkout). A logged-in user
+     * may only pay their own order. Returns [Order|null, JsonResponse|null].
+     */
+    private function resolvePayableOrder(Request $request): array
+    {
+        $orderId = $request->input('order_id');
+        $orderNumber = $request->input('order_number');
+        if (!$orderId || !$orderNumber) {
+            return [null, response()->json(['success' => false, 'message' => 'order_id and order_number are required.'], 422)];
+        }
+
+        $order = \App\Models\Order::where('id', $orderId)
+            ->where('order_number', $orderNumber)
+            ->first();
+        $user = auth('api')->user() ?? Auth::user();
+        if (!$order || ($user && $order->user_id && (int) $order->user_id !== (int) $user->id)) {
+            return [null, response()->json(['success' => false, 'message' => 'Order not found.'], 404)];
+        }
+        if (!in_array($order->payment_status, ['pending', 'unpaid'], true)) {
+            return [null, response()->json(['success' => false, 'message' => 'Order is not awaiting payment.'], 409)];
+        }
+        $orderState = strtolower((string) ($order->delivery_status ?: $order->status));
+        if (in_array($orderState, ['cancelled', 'canceled', 'returned', 'refunded'], true)
+            || in_array(strtolower((string) $order->payment_method), ['cod', 'cash_on_delivery', 'cash'], true)) {
+            return [null, response()->json(['success' => false, 'message' => 'Order is not awaiting payment.'], 409)];
+        }
+
+        return [$order, null];
+    }
+
+    /**
+     * Extract the amount actually paid (whole USD) from a ZSI webhook payload
+     * or verify response. metadata.* is deliberately NOT read: it is our own
+     * echo, not proof of payment. Returns null when no amount field is present
+     * (caller must fail closed). NOTE: confirm the real field name/unit from a
+     * sandbox payload before deploy; if ZSI sends cents, divide by 100 here.
+     */
+    private function extractZsiPaidAmount(array $data, array $payload): ?float
+    {
+        foreach (['amount', 'total', 'total_amount', 'paid_amount'] as $key) {
+            if (isset($data[$key]) && is_numeric($data[$key])) {
+                return (float) $data[$key];
+            }
+            if (isset($payload[$key]) && is_numeric($payload[$key])) {
+                return (float) $payload[$key];
+            }
+        }
+        if (isset($data['payment']['amount']) && is_numeric($data['payment']['amount'])) {
+            return (float) $data['payment']['amount'];
+        }
+        $items = $data['items'] ?? $payload['items'] ?? null;
+        if (is_array($items) && !empty($items)) {
+            $sum = 0.0;
+            foreach ($items as $item) {
+                if (!isset($item['price']) || !is_numeric($item['price'])) {
+                    return null;
+                }
+                $sum += (float) $item['price'] * max(1, (int) ($item['quantity'] ?? 1));
+            }
+            return $sum;
+        }
+        return null;
+    }
+
+    /**
+     * H3/M12: mark a ZSI order paid exactly once, deducting stock in the
+     * same locked transition. Amount must ALREADY be verified by caller.
+     *
+     * @return string 'transitioned'|'already_paid'|'blocked_cancelled'
+     */
+    private function markZsiOrderPaid(\App\Models\Order $order, ?string $transactionId, array $detailPatch): string
+    {
+        $result = 'already_paid';
+        \Illuminate\Support\Facades\DB::transaction(function () use ($order, $transactionId, $detailPatch, &$result) {
+            $locked = \App\Models\Order::whereKey($order->id)->lockForUpdate()->first();
+            if (!$locked) {
+                return;
+            }
+
+            // M12: never resurrect a cancelled/refunded order on payment.
+            $orderState = strtolower((string) ($locked->delivery_status ?: $locked->status));
+            if (in_array($orderState, ['cancelled', 'refunded'], true)
+                || in_array(strtolower((string) $locked->payment_status), ['refunded', 'partially_refunded'], true)) {
+                $details = is_array($locked->payment_details) ? $locked->payment_details : [];
+                if (empty($details['refund_needed']) && !\App\Services\OrderRefundService::isSettled($details, $transactionId)) {
+                    $details['refund_needed'] = [
+                        'amount' => (float) $locked->total,
+                        'currency' => 'USD',
+                        'transaction_id' => $transactionId,
+                        'reason' => 'payment_received_for_cancelled_order',
+                        'source' => 'zsi_pay',
+                        'flagged_at' => now()->toIso8601String(),
+                    ];
+                    $locked->update(['payment_details' => $details]);
+                }
+                \Illuminate\Support\Facades\Log::error('ZSI payment received for cancelled/refunded order: refund needed, order NOT resurrected', [
+                    'order_id' => $locked->id,
+                    'order_number' => $locked->order_number,
+                    'transaction_id' => $transactionId,
+                ]);
+                $result = 'blocked_cancelled';
+                return;
+            }
+
+            if ($locked->payment_status === 'paid') {
+                // Self-heal legacy ZSI orders paid before stock deduction existed.
+                if (!$locked->stock_deducted && !$locked->restocked_at) {
+                    app(\App\Services\OrderStockService::class)->deductOnce($locked);
+                    \Illuminate\Support\Facades\Log::warning('ZSI duplicate webhook: deducted stock for legacy paid order', [
+                        'order_id' => $locked->id,
+                        'order_number' => $locked->order_number,
+                    ]);
+                }
+                $result = 'already_paid';
+                return;
+            }
+
+            $locked->update([
+                'payment_status' => 'paid',
+                'status' => 'processing',
+                'delivery_status' => 'processing',
+                'transaction_id' => $transactionId ?: $locked->transaction_id,
+                'payment_details' => array_merge(
+                    is_array($locked->payment_details) ? $locked->payment_details : [],
+                    $detailPatch
+                ),
+            ]);
+
+            // H3: deduct stock exactly once, inside the paid transition.
+            app(\App\Services\OrderStockService::class)->deductOnce($locked);
+            $order->refresh();
+            $result = 'transitioned';
+        });
+        return $result;
+    }
+
     /**
      * Resolve the clean payments endpoint (guarantees ending in /v1/payments)
      */
@@ -73,76 +213,58 @@ class ZsiPayController extends Controller
                 ], 400);
             }
 
-            $customerEmail = $request->input('customer_email', 'guest@goldenmark.com');
-            $items = $request->input('items', []);
-            $orderId = $request->input('order_id');
-            $orderNumber = $request->input('order_number') ?: ($request->input('merchant_transaction_id') ?: ('ORD-' . ($orderId ?: time())));
-            $totalAmount = (float) $request->input('total', 0);
-            $subtotalAmount = (float) $request->input('subtotal', 0);
-            $shippingCost = (float) $request->input('shipping_cost', 0);
-            $taxAmount = (float) $request->input('tax', 0);
-            $discountAmount = (float) $request->input('discount', 0);
-
-            // Format items strictly conforming to zsi-pay-server /v1/payments schema:
-            // price must be an integer, quantity must be positive integer.
-            $v1Items = [];
-            $itemsSum = 0;
-            if (!empty($items) && is_array($items)) {
-                foreach ($items as $idx => $item) {
-                    $itemPrice = (int) max(1, round((float)($item['price'] ?? 1)));
-                    $itemQty = max(1, (int) ($item['quantity'] ?? 1));
-                    $itemsSum += ($itemPrice * $itemQty);
-
-                    $v1Items[] = [
-                        'id' => (string) ($item['id'] ?? $item['product_id'] ?? $idx + 1),
-                        'name' => substr((string) ($item['name'] ?? $item['product_name'] ?? 'Product Item'), 0, 200),
-                        'quantity' => $itemQty,
-                        'price' => $itemPrice,
-                    ];
-                }
-            } else {
-                $fallbackPrice = (int) max(1, round($totalAmount > 0 ? $totalAmount : 1));
-                $v1Items[] = [
-                    'id' => '1',
-                    'name' => 'Order ' . ($orderNumber ?: 'Payment'),
-                    'quantity' => 1,
-                    'price' => $fallbackPrice,
-                ];
-                $itemsSum = $fallbackPrice;
+            [$order, $error] = $this->resolvePayableOrder($request);
+            if ($error) {
+                return $error;
             }
 
-            // Adjust target total so items sum matches total amount exactly
-            $targetIntTotal = (int) max(1, round($totalAmount > 0 ? $totalAmount : $itemsSum));
-            if ($targetIntTotal > $itemsSum) {
-                $diff = $targetIntTotal - $itemsSum;
-                if ($diff > 0) {
-                    $v1Items[] = [
-                        'id' => 'shipping_and_tax',
-                        'name' => 'Shipping & Taxes',
-                        'quantity' => 1,
-                        'price' => $diff,
-                    ];
-                }
+            $orderId = $order->id;
+            $orderNumber = $order->order_number;
+            $customerEmail = $order->shipping_email ?: $request->input('customer_email', 'guest@goldenmark.com');
+
+            // Amount comes only from the server-computed order total
+            // (subtotal - coupon discount + shipping + tax, set in placeOrder).
+            // Client-sent total/subtotal/shipping/tax/discount/items are ignored.
+            // ZSI /v1/payments schema: item price is an integer (whole USD). A
+            // total with cents cannot be charged exactly, and rounding would take
+            // a different amount than the shopper was shown, so refuse it.
+            $totalCents = (int) round((float) $order->total * 100);
+            if ($totalCents < 100 || $totalCents % 100 !== 0) {
+                return response()->json([
+                    'success' => false,
+                    'message' => 'ZSI Pay can only charge whole-dollar totals. Please choose another payment method for this order.',
+                ], 422);
             }
+            $targetIntTotal = intdiv($totalCents, 100);
+            $v1Items = [[
+                'id' => (string) $order->id,
+                'name' => 'Order ' . $orderNumber,
+                'quantity' => 1,
+                'price' => $targetIntTotal,
+            ]];
 
-            $clientOrigin = $request->header('origin') ?: config('app.frontend_url', 'http://localhost:3000');
-            $successUrl = $request->input('success_url') ?: (rtrim($clientOrigin, '/') . '/checkout/success?merchant_transaction_id=' . urlencode((string)$orderNumber) . '&provider=zsipay');
-            $cancelUrl = $request->input('cancel_url') ?: (rtrim($clientOrigin, '/') . '/checkout?cancelled=1');
+            $clientOrigin = \App\Support\SafeUrl::orFallback($request->header('origin'), config('app.frontend_url', 'http://localhost:3000'), $request);
+            $successUrl = \App\Support\SafeUrl::orFallback($request->input('success_url'),
+                rtrim($clientOrigin, '/') . '/checkout/success?merchant_transaction_id=' . urlencode((string)$orderNumber) . '&provider=zsipay', $request);
+            $cancelUrl = \App\Support\SafeUrl::orFallback($request->input('cancel_url'),
+                rtrim($clientOrigin, '/') . '/checkout?cancelled=1', $request);
 
+            // Metadata is built server-side; client metadata is never trusted
+            // (it could otherwise point the webhook at a different order).
             $tenantMeta = TenantDatabaseManager::metadataForCurrentTenant($request);
             $metadata = array_merge([
                 'order_id' => (string) $orderId,
                 'order_number' => (string) $orderNumber,
                 'merchant_transaction_id' => (string) $orderNumber,
-                'subtotal' => $subtotalAmount,
-                'shipping' => $shippingCost,
-                'tax' => $taxAmount,
-                'discount' => $discountAmount,
-                'total' => $totalAmount,
+                'subtotal' => (float) $order->subtotal,
+                'shipping' => (float) $order->shipping_cost,
+                'tax' => (float) $order->tax,
+                'discount' => (float) $order->discount,
+                'total' => (float) $order->total,
                 'currency' => 'USD',
                 'success_url' => $successUrl,
                 'cancel_url' => $cancelUrl,
-            ], (array) $request->input('metadata', []), $tenantMeta);
+            ], $tenantMeta);
 
             $headers = [
                 'x-zsi-api-key' => $apiKey,
@@ -349,25 +471,52 @@ class ZsiPayController extends Controller
                               in_array($paymentStatus, ['succeeded', 'paid', 'completed']);
 
             if ($isSuccessEvent) {
-                if ($order->payment_status === 'paid') {
+                // Paid amount must cover the server order total. ZSI charges whole
+                // USD (see checkout), so the expected amount is the rounded total.
+                // Fail closed when the payload carries no amount field at all.
+                $paidAmount = $this->extractZsiPaidAmount($data, $payload);
+                $expectedAmount = (int) round((float) $order->total);
+                $paidCurrency = strtoupper((string) ($data['currency'] ?? $payload['currency'] ?? 'USD'));
+                if ($paidAmount === null || $paidAmount < $expectedAmount || $paidCurrency !== 'USD') {
+                    Log::error('ZSI Pay Webhook amount mismatch: order NOT marked paid', [
+                        'order_id' => $order->id,
+                        'order_number' => $order->order_number,
+                        'expected_amount' => $expectedAmount,
+                        'paid_amount' => $paidAmount,
+                        'currency' => $paidCurrency,
+                    ]);
+                    // 200 ack: retrying the same payload cannot change the amount.
                     return response()->json([
-                        'success' => true,
-                        'message' => 'Order already marked as paid',
+                        'success' => false,
+                        'message' => 'Paid amount does not match order total',
                     ]);
                 }
 
-                $order->update([
-                    'payment_status' => 'paid',
-                    'status' => 'processing',
-                    'transaction_id' => $transactionId ?: ($order->transaction_id ?: $orderNumber),
-                    'payment_details' => array_merge(is_array($order->payment_details) ? $order->payment_details : [], [
+                $transition = $this->markZsiOrderPaid(
+                    $order,
+                    $transactionId ?: ($order->transaction_id ?: $orderNumber),
+                    [
                         'zsi_pay_webhook_event' => $eventType,
                         'zsi_pay_session_id' => $data['session_id'] ?? null,
                         'zsi_pay_tracking_id' => $data['tracking_id'] ?? null,
                         'zsi_pay_merchant_tx_id' => $orderNumber,
                         'paid_at' => $data['paid_at'] ?? now()->toIso8601String(),
-                    ])
-                ]);
+                    ]
+                );
+
+                if ($transition === 'blocked_cancelled') {
+                    // 200 ack: retrying cannot un-cancel the order.
+                    return response()->json([
+                        'success' => true,
+                        'message' => 'Order is cancelled; payment flagged for refund',
+                    ]);
+                }
+                if ($transition === 'already_paid') {
+                    return response()->json([
+                        'success' => true,
+                        'message' => 'Order already marked as paid',
+                    ]);
+                }
 
                 // Create status history record if OrderStatusHistory exists
                 if (class_exists(\App\Models\OrderStatusHistory::class)) {
@@ -496,10 +645,10 @@ class ZsiPayController extends Controller
             }
 
             $metadata = $sessionData['metadata'] ?? [];
-            $orderId = $metadata['order_id'] ?? $request->input('order_id') ?? null;
-            $orderNumber = $metadata['order_number'] ?? $sessionData['merchant_transaction_id'] ?? $request->input('order_number') ?? null;
+            $orderId = $metadata['order_id'] ?? null; // Only trust ZSI session metadata
+            $orderNumber = $metadata['order_number'] ?? $sessionData['merchant_transaction_id'] ?? null;
 
-            // Find matching Order by order_id, order_number, or numeric trackId
+            // Find matching Order strictly from ZSI session metadata / transaction_id (no numeric id enumeration)
             $order = \App\Models\Order::where(function ($query) use ($orderId, $orderNumber, $trackId) {
                 if ($orderId) {
                     $query->where('id', $orderId);
@@ -507,20 +656,11 @@ class ZsiPayController extends Controller
                 if ($orderNumber) {
                     $query->orWhere('order_number', $orderNumber);
                 }
-                if ($trackId) {
-                    $query->orWhere('order_number', $trackId)
-                          ->orWhere('transaction_id', $trackId);
-                }
-                if (is_numeric($trackId)) {
-                    $query->orWhere('id', $trackId);
+                $query->orWhere('transaction_id', $trackId);
+                if (!is_numeric($trackId)) {
+                    $query->orWhere('order_number', $trackId);
                 }
             })->with(['items.product.images', 'items.variant'])->first();
-
-            if (!$order) {
-                $order = \App\Models\Order::where('transaction_id', $trackId)
-                    ->with(['items.product.images', 'items.variant'])
-                    ->first();
-            }
 
             if (!$order) {
                 return response()->json([
@@ -530,23 +670,60 @@ class ZsiPayController extends Controller
                 ], 404);
             }
 
+            $orderSummary = [
+                'order_number' => $order->order_number,
+                'status' => $order->status,
+                'payment_status' => $order->payment_status,
+                'total' => $order->total,
+            ];
+
             $isSuccessful = in_array($rawStatus, ['completed', 'succeeded', 'paid', 'success', 'approved']);
             $isFailed = in_array($rawStatus, ['failed', 'cancelled', 'canceled', 'declined', 'expired']);
 
             if ($isSuccessful) {
                 if ($order->payment_status !== 'paid') {
-                    $order->update([
-                        'payment_status' => 'paid',
-                        'status' => 'processing',
-                        'transaction_id' => $sessionData['tracking_id'] ?? $trackId,
-                        'payment_details' => array_merge(is_array($order->payment_details) ? $order->payment_details : [], [
-                            'zsi_pay_track_id' => $trackId,
-                            'verified_at' => now()->toIso8601String(),
-                            'zsi_pay_status' => $rawStatus,
-                            'provider' => $sessionData['payment']['provider'] ?? null,
-                            'method' => $sessionData['payment']['method'] ?? null,
-                        ])
+                    $paidAmount = $this->extractZsiPaidAmount($sessionData, []);
+                    $expectedAmount = (int) round((float) $order->total);
+                    $paidCurrency = strtoupper((string) ($sessionData['currency'] ?? 'USD'));
+                    if ($paidAmount === null || $paidAmount < $expectedAmount || $paidCurrency !== 'USD') {
+                        Log::error('ZSI Pay verify amount mismatch: order NOT marked paid', [
+                            'order_id' => $order->id,
+                            'order_number' => $order->order_number,
+                            'expected_amount' => $expectedAmount,
+                            'paid_amount' => $paidAmount,
+                            'currency' => $paidCurrency,
+                            'status' => $rawStatus,
+                        ]);
+                        return response()->json([
+                            'success' => true,
+                            'is_paid' => false,
+                            'status' => $order->payment_status ?: 'pending',
+                            'message' => 'Paid amount does not match order total.',
+                            'order' => $orderSummary,
+                        ]);
+                    }
+                }
+                $transition = $this->markZsiOrderPaid(
+                    $order,
+                    $sessionData['tracking_id'] ?? $trackId,
+                    [
+                        'zsi_pay_track_id' => $trackId,
+                        'verified_at' => now()->toIso8601String(),
+                        'zsi_pay_status' => $rawStatus,
+                        'provider' => $sessionData['payment']['provider'] ?? null,
+                        'method' => $sessionData['payment']['method'] ?? null,
+                    ]
+                );
+                if ($transition === 'blocked_cancelled') {
+                    return response()->json([
+                        'success' => true,
+                        'is_paid' => false,
+                        'status' => 'cancelled',
+                        'message' => 'Order is cancelled; payment flagged for refund.',
+                        'order' => $orderSummary,
                     ]);
+                }
+                if ($transition === 'transitioned') {
 
                     if (class_exists(\App\Models\OrderStatusHistory::class)) {
                         try {
@@ -572,11 +749,12 @@ class ZsiPayController extends Controller
                     'is_paid' => true,
                     'status' => 'paid',
                     'message' => 'Payment completed successfully.',
-                    'order' => $order,
-                    'track_data' => $sessionData
+                    'order' => $orderSummary,
                 ]);
             } elseif ($isFailed) {
-                if ($order->payment_status !== 'failed' && $order->payment_status !== 'paid') {
+                $belongsToSession = $order->transaction_id === $trackId
+                    || ($orderNumber && $order->order_number === $orderNumber);
+                if ($belongsToSession && $order->payment_status === 'pending') {
                     $order->update([
                         'payment_status' => 'failed',
                         'status' => 'cancelled',
@@ -593,8 +771,7 @@ class ZsiPayController extends Controller
                     'is_paid' => false,
                     'status' => 'failed',
                     'message' => 'Payment was failed or cancelled by user.',
-                    'order' => $order,
-                    'track_data' => $sessionData
+                    'order' => $orderSummary,
                 ]);
             } else {
                 // If API didn't return an explicit failed status, check order's current payment_status
@@ -604,8 +781,7 @@ class ZsiPayController extends Controller
                     'is_paid' => $isPaid,
                     'status' => $order->payment_status ?: 'pending',
                     'message' => $isPaid ? 'Payment completed.' : 'Payment status: ' . ($rawStatus ?: $order->payment_status),
-                    'order' => $order,
-                    'track_data' => $sessionData
+                    'order' => $orderSummary,
                 ]);
             }
 

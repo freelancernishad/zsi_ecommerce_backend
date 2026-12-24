@@ -61,6 +61,30 @@ class ReviewController extends Controller
             ], 422);
         }
 
+        // Prevent duplicate reviews for the same product (#41)
+        $alreadyReviewed = Review::where('user_id', Auth::id())
+            ->where('product_id', $request->product_id)
+            ->exists();
+        if ($alreadyReviewed) {
+            return response()->json([
+                'status' => 'error',
+                'message' => 'You have already reviewed this product.',
+            ], 422);
+        }
+
+        // Verified purchase check: only delivered orders (#41)
+        $hasPurchased = \App\Models\OrderItem::where('product_id', $request->product_id)
+            ->whereHas('order', function ($query) {
+                $query->where('user_id', Auth::id())->whereIn('status', ['delivered', 'completed']);
+            })
+            ->exists();
+        if (!$hasPurchased) {
+            return response()->json([
+                'status' => 'error',
+                'message' => 'You can only review products from your delivered orders.',
+            ], 422);
+        }
+
         try {
             $imageUrls = [];
             if ($request->hasFile('images')) {
@@ -73,21 +97,23 @@ class ReviewController extends Controller
                 'user_id' => Auth::id(),
                 'product_id' => $request->product_id,
                 'rating' => $request->rating,
-                'comment' => $request->comment,
+                'comment' => $request->comment ? trim(strip_tags($request->comment)) : null,
                 'images' => $imageUrls,
-                'status' => 'active', // Automatically active for now, can add moderation later
+                'status' => 'pending', // Moderation first: admin approves before it shows publicly
             ]);
 
             return response()->json([
                 'status' => 'success',
-                'message' => 'Review submitted successfully',
+                'message' => 'Review submitted successfully and is awaiting approval.',
                 'data' => $review->load('user')
             ], 201);
 
+        } catch (\Illuminate\Database\QueryException $e) {
+            return response()->json(['status' => 'error', 'message' => 'You have already reviewed this product.'], 422);
         } catch (\Exception $e) {
             return response()->json([
                 'status' => 'error',
-                'message' => 'Failed to submit review: ' . $e->getMessage()
+                'message' => 'Failed to submit review. Please try again.'
             ], 500);
         }
     }
@@ -104,7 +130,7 @@ class ReviewController extends Controller
         // Find all OrderItems in DELIVERED orders for this user that haven't been reviewed
         $pendingOrderItems = \App\Models\OrderItem::whereHas('order', function ($query) use ($userId) {
             $query->where('user_id', $userId)
-                  ->where('status', 'delivered');
+                  ->whereIn('status', ['delivered', 'completed']);
         })
         ->whereNotIn('product_id', $reviewedProductIds)
         ->with(['product.images', 'variant'])

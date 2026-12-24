@@ -26,6 +26,11 @@ class EmailSettingsConfigTest extends TestCase
 
         Cache::flush();
 
+        // Clear phpunit.xml's MAIL_MAILER=array kill-switch so these tests
+        // exercise DB and fallback SMTP configuration (L7).
+        Config::set('mail.env_mailer', null);
+        Config::set('mail.env_host', null);
+
         Config::set('tenants.domains', [
             'goldenmarkstore.com' => 'mustgyyu_zsi_ecommerce_db',
             'localhost' => 'goldenmarkstore_db',

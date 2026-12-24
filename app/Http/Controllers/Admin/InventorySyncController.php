@@ -61,7 +61,7 @@ class InventorySyncController extends Controller
             'auto_restock_enabled' => 'nullable|string|in:0,1',
             'price_increase_action' => 'nullable|string|in:auto_update_markup,keep_current_price',
             'price_decrease_action' => 'nullable|string|in:keep_higher_margin,update_lower_price',
-            'default_markup_percent' => 'nullable|numeric|min:-99|max:500',
+            'default_markup_percent' => 'nullable|numeric|gt:0|max:500',
         ]);
 
         try {
@@ -152,6 +152,27 @@ class InventorySyncController extends Controller
         ->with('variants')
         ->latest('updated_at')
         ->paginate($perPage);
+
+        $products->getCollection()->each(function ($p) {
+            $p->makeVisible([
+                'cost_per_item', 'sync_markup_type', 'sync_markup_value',
+                'amazon_asin', 'amazon_url', 'aliexpress_product_id', 'aliexpress_url',
+                'aliexpress_store_name', 'cj_product_id', 'cj_spu',
+                'walmart_item_id', 'walmart_product_url', 'walmart_upc',
+                'alibaba_product_id', 'alibaba_url', 'alibaba_supplier_name',
+                'alibaba_moq', 'supplier_shipping_cost',
+            ]);
+            if ($p->relationLoaded('variants')) {
+                $p->variants->each(fn ($v) => $v->makeVisible([
+                    'cj_vid', 'cj_variant_sku', 'cj_weight',
+                    'amazon_asin', 'amazon_variant_sku',
+                    'aliexpress_sku_id', 'aliexpress_variant_sku',
+                    'walmart_variant_id', 'walmart_variant_sku',
+                    'alibaba_sku_id', 'alibaba_variant_sku',
+                    'supplier_shipping_cost',
+                ]));
+            }
+        });
 
         return response()->json([
             'success' => true,

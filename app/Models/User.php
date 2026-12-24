@@ -22,6 +22,7 @@ class User extends Authenticatable implements JWTSubject, MustVerifyEmail
     protected $fillable = [
         'name',
         'email',
+        'phone',
         'password',
         'otp',
         'otp_expires_at',
@@ -33,6 +34,8 @@ class User extends Authenticatable implements JWTSubject, MustVerifyEmail
         'notes',
         'last_login_at',
         'email_verified_at',
+        'email_verification_hash',
+        'email_verification_sent_at',
     ];
 
     /**
@@ -40,11 +43,19 @@ class User extends Authenticatable implements JWTSubject, MustVerifyEmail
      *
      * @var list<string>
      */
+    /** Emails are case-insensitive identifiers: store one canonical form
+     *  so case-variant duplicates/logins cannot split an account. */
+    public function setEmailAttribute($value): void
+    {
+        $this->attributes['email'] = $value === null ? null : strtolower(trim((string) $value));
+    }
+
     protected $hidden = [
         'password',
         'remember_token',
         'otp',
         'otp_expires_at',
+        'email_verification_hash',
     ];
 
     /**
@@ -56,6 +67,8 @@ class User extends Authenticatable implements JWTSubject, MustVerifyEmail
     {
         return [
             'email_verified_at' => 'datetime',
+            'email_verification_sent_at' => 'datetime',
+            'password_changed_at' => 'datetime',
             'password' => 'hashed',
             'is_active' => 'boolean',
             'is_blocked' => 'boolean',

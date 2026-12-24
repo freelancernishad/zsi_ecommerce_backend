@@ -88,7 +88,8 @@ class SyncInventoryCommand extends Command
                 if (!$isForced && !empty($config['last_sync_at'])) {
                     $freqHours = max(1, (int)$config['sync_frequency_hours']);
                     $lastSync = \Carbon\Carbon::parse($config['last_sync_at']);
-                    $hoursPassed = now()->diffInHours($lastSync);
+                    // Carbon 3 returns a signed value: always measure from the past to now.
+                    $hoursPassed = (int) floor($lastSync->diffInHours(now()));
                     if ($hoursPassed < $freqHours) {
                         $this->info("[{$dbName}] Skipping sync: Frequency is set to every {$freqHours}h, but only {$hoursPassed}h passed since last sync ({$config['last_sync_at']}). Use --force to override.");
                         continue;

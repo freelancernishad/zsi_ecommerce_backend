@@ -149,7 +149,7 @@ class AmazonScraperApiController extends Controller
     public function enrichVariants(Request $request)
     {
         $request->validate([
-            'asins' => 'required|array|min:1|max:10',
+            'asins' => 'required|array|min:1|max:30',
             'asins.*' => 'required|string|max:32',
             'country' => 'nullable|string|max:5',
             'postal_code' => 'nullable|string|max:20',
@@ -202,7 +202,7 @@ class AmazonScraperApiController extends Controller
             'profit_margin_percent' => 'nullable|numeric|min:-99',
             'markup_type' => 'nullable|string|in:percentage,fixed',
             'fixed_markup_amount' => 'nullable|numeric',
-            'category_id' => 'nullable|exists:categories,id',
+            'category_id' => 'required|exists:categories,id',
             'default_stock' => 'nullable|integer|min:1',
             'status' => 'nullable|string|in:published,draft',
             'mark_no_buybox_unavailable' => 'nullable|boolean',
@@ -235,8 +235,10 @@ class AmazonScraperApiController extends Controller
             'include_variation_prices' => $request->boolean('include_variation_prices', true),
             'max_variations' => (int) $request->input('max_variations', 10),
             'profit_margin_percent' => (float) $request->input('profit_margin_percent', 0),
-            'markup_type' => $request->input('markup_type', 'percentage'),
-            'fixed_markup_amount' => (float) $request->input('fixed_markup_amount', 0),
+            'markup_type' => $request->input('markup_type', 'fixed'),
+            'fixed_markup_amount' => $request->has('fixed_markup_amount')
+                ? (float) $request->input('fixed_markup_amount')
+                : 20.0,
             'category_id' => $request->input('category_id'),
             'default_stock' => (int) $request->input('default_stock', 20),
             'status' => $request->input('status', 'published'),
@@ -245,10 +247,30 @@ class AmazonScraperApiController extends Controller
 
         $imported = [];
         $failed = [];
+        $importService = app(\Amazon\Services\AmazonImportService::class);
 
         if (!empty($prefetched)) {
             foreach ($prefetched as $item) {
                 $asin = (string) ($item['asin'] ?? $item['url'] ?? '');
+                $variantAsins = [];
+                if (!empty($item['variants']) && is_array($item['variants'])) {
+                    foreach ($item['variants'] as $vItem) {
+                        if (!empty($vItem['asin'])) {
+                            $variantAsins[] = (string) $vItem['asin'];
+                        }
+                    }
+                }
+                $existing = $importService->findExistingProductByAsin($asin, $variantAsins);
+                if ($existing) {
+                    $failed[] = [
+                        'asin' => $asin,
+                        'title' => (string) ($item['title'] ?? $asin),
+                        'already_exists' => true,
+                        'existing_product' => $importService->formatExistingProductNotice($existing),
+                        'error' => "Product already exists in store (#{$existing->id}: {$existing->name}).",
+                    ];
+                    continue;
+                }
                 try {
                     $product = $this->scraperApi->importProduct($asin, $options, $item);
                     $imported[] = [
@@ -271,6 +293,17 @@ class AmazonScraperApiController extends Controller
             }
         } else {
             foreach ($productInputs as $idx => $input) {
+                $existing = $importService->findExistingProductByAsin($input);
+                if ($existing) {
+                    $failed[] = [
+                        'asin' => $input,
+                        'title' => $input,
+                        'already_exists' => true,
+                        'existing_product' => $importService->formatExistingProductNotice($existing),
+                        'error' => "Product already exists in store (#{$existing->id}: {$existing->name}).",
+                    ];
+                    continue;
+                }
                 if ($idx > 0) {
                     sleep(2);
                 }

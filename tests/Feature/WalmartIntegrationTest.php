@@ -39,7 +39,7 @@ class WalmartIntegrationTest extends TestCase
         parent::setUp();
 
         Cache::flush();
-        $this->withoutMiddleware(AuthenticateAdmin::class);
+        $this->withoutMiddleware([AuthenticateAdmin::class, \App\Http\Middleware\RequireAdminRole::class]);
 
         Config::set('tenants.domains', [
             'tenant-a.test' => 'tenant_a_db',
@@ -526,6 +526,7 @@ class WalmartIntegrationTest extends TestCase
             'product_ids_or_urls' => ['900001', '900002'],
             'markup_type' => 'percentage',
             'markup_value' => 10,
+            'category_id' => Category::where('slug', 'electronics')->value('id'),
             'sync' => true,
         ]);
 

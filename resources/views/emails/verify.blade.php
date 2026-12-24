@@ -10,7 +10,7 @@
     @php
         $baseVerifyUrl = !empty($verify_url) ? $verify_url : (rtrim($storeUrl ?? config('app.url'), '/') . '/verify-otp');
         $separator = str_contains($baseVerifyUrl, '?') ? '&' : '?';
-        $fullVerifyUrl = $baseVerifyUrl . $separator . 'token=' . ($user->email_verification_hash ?? '');
+        $fullVerifyUrl = $baseVerifyUrl . $separator . 'token=' . urlencode($plainToken ?? '');
     @endphp
     <div class="btn-container">
         <a href="{{ $fullVerifyUrl }}" class="btn-primary">Verify Email Address</a>

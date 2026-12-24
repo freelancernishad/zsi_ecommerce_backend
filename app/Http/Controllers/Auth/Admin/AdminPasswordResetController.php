@@ -26,37 +26,25 @@ class AdminPasswordResetController extends Controller
      */
     public function sendResetLinkEmail(AdminSendResetLinkRequest $request)
     {
-        $email = $request->input('email');
-        $resetUrlBase = $request->input('redirect_url');
-        if (!is_string($resetUrlBase) || trim($resetUrlBase) === '') {
-            $resetUrlBase = rtrim(\App\Providers\AppServiceProvider::resolveEmailBranding()['adminUrl'], '/') . '/reset-password';
+        // Reset URL only from the admin panel's own URL — never trust redirect_url.
+        $resetUrlBase = rtrim(\App\Providers\AppServiceProvider::resolveEmailBranding()['adminUrl'], '/') . '/reset-password';
+
+        try {
+            Password::broker('admins')->sendResetLink(
+                $request->only('email'),
+                function ($admin, $token) use ($resetUrlBase) {
+                    $resetUrl = "{$resetUrlBase}?token={$token}&email=" . urlencode($admin->email);
+                    Mail::to($admin->email)->send(new PasswordResetMail($admin, $resetUrl));
+                }
+            );
+        } catch (\Throwable $e) {
+            Log::error('Failed to send admin password reset link email: ' . $e->getMessage());
         }
-        $resetUrlBase = rtrim($resetUrlBase, '/');
 
-        // Find the admin by email
-        $admin = Admin::where('email', $email)->first();
-
-        // Send the password reset link
-        $response = Password::broker('admins')->sendResetLink(
-            $request->only('email'),
-            function ($admin, $token) use ($resetUrlBase) {
-                $resetUrl = "{$resetUrlBase}?token={$token}&email={$admin->email}";
-
-                Mail::to($admin->email)->send(new PasswordResetMail($admin, $resetUrl));
-            }
-        );
-
-        if ($response == Password::RESET_LINK_SENT) {
-            return response()->json([
-                'status' => __($response),
-                'admin' => [
-                    'name' => $admin->name,
-                    'email' => $admin->email
-                ]
-            ], 200);
-        } else {
-            return response()->json(['error' => __($response)], 400);
-        }
+        // Generic response — do not reveal whether the email exists or mail failed.
+        return response()->json([
+            'message' => 'If an account exists with that email, a reset link has been sent.',
+        ], 200);
     }
 
     /**
@@ -72,6 +60,10 @@ class AdminPasswordResetController extends Controller
             $request->only('email', 'password', 'password_confirmation', 'token'),
             function ($admin, $password) {
                 $admin->password = Hash::make($password);
+                $admin->password_changed_at = now();
+                $admin->otp = null;
+                $admin->otp_expires_at = null;
+                $admin->otp_purpose = null;
                 $admin->save();
 
                 event(new PasswordReset($admin));
@@ -80,6 +72,6 @@ class AdminPasswordResetController extends Controller
 
         return $response == Password::PASSWORD_RESET
             ? response()->json(['message' => 'Password has been reset successfully.'])
-            : response()->json(['error' => 'Unable to reset password.'], 500);
+            : response()->json(['error' => 'Invalid or expired reset token.'], 400);
     }
 }

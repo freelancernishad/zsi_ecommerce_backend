@@ -21,13 +21,17 @@ class LogAction
      */
     public static function record($userId, $action, $description, $metadata = null, $category = null, $isSuccess = true)
     {
-        $causer = auth()->user();
+        // Default guard is web/user: admin actions resolved to null ("System").
+        $causer = auth('admin')->user() ?? auth()->user();
+        $causerName = $causer
+            ? $causer->name . ($causer instanceof \App\Models\Admin ? ' (admin)' : '')
+            : 'System';
         $agent = new Agent();
         
         return UserLog::create([
             'user_id' => $userId,
             'causer_id' => $causer ? $causer->id : null,
-            'causer_name' => $causer ? $causer->name : 'System',
+            'causer_name' => $causerName,
             'category' => $category,
             'action' => $action,
             'description' => $description,

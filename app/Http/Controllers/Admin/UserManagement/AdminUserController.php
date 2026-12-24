@@ -9,8 +9,8 @@ use App\Exports\UsersExport;
 use App\Imports\UsersImport;
 use Illuminate\Http\Request;
 use App\Http\Controllers\Controller;
+use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Hash;
-use Tymon\JWTAuth\Facades\JWTAuth;
 use Maatwebsite\Excel\Facades\Excel;
 use Illuminate\Support\Facades\Validator;
 use App\Http\Resources\Admin\AdminUserResource;
@@ -25,6 +25,17 @@ use App\Models\UserLog;
 class AdminUserController extends Controller
 {
     // List users with filters & pagination
+public function exportCsv(Request $request)
+{
+    $users = User::query()->latest()->get();
+    return response()->stream(function () use ($users) {
+        $f = fopen('php://output','w');
+        fputcsv($f, ['ID','Name','Email','Phone','Active','Created At']);
+        foreach ($users as $u) fputcsv($f, array_map([\App\Services\HtmlSanitizer::class,'csvCell'],
+            [$u->id,$u->name,$u->email,$u->phone ?? '',$u->is_active ? 'yes' : 'no',optional($u->created_at)->format('Y-m-d H:i:s')]));
+        fclose($f);
+    }, 200, ['Content-Type'=>'text/csv','Content-Disposition'=>'attachment; filename="customers_export_'.date('Y-m-d_H-i').'.csv"']);
+}
 public function index(Request $request)
 {
     $query = User::with(['addresses', 'primaryPhoto'])
@@ -231,20 +242,36 @@ public function index(Request $request)
         return response()->json(['message' => 'Users imported successfully']);
     }
 
-    public function impersonate($id)
+    public function impersonate(Request $request, $id)
     {
+        if (!config('auth_cookie.impersonation_enabled', true)) {
+            return response()->json(['message' => 'Impersonation is disabled.'], 403);
+        }
+
         $user = User::findOrFail($id);
-        
-        // Generate a JWT token for the user targeting the 'user' guard
-        // We use fromUser to get a token for a specific user model
-        $token = JWTAuth::fromUser($user);
-        
-        LogAction::record($id, 'impersonation_started', "Admin started impersonating this user");
-        
+        if (!$user->is_active || $user->is_blocked) {
+            return response()->json(['message' => 'Cannot impersonate an inactive or blocked user.'], 422);
+        }
+
+        $code = Str::random(64);
+        $ttl = max(30, min(300, (int) config('auth_cookie.impersonation_code_seconds', 120)));
+        $adminId = auth('admin')->id();
+        $tenantDb = \App\Services\TenantDatabaseManager::currentDatabase();
+
+        Cache::put('impersonate:' . hash('sha256', $code), [
+            'user_id' => $user->id,
+            'admin_id' => $adminId,
+            'tenant_db' => $tenantDb,
+        ], now()->addSeconds($ttl));
+
+        LogAction::record($id, 'impersonation_started', "Admin #{$adminId} created a one-time impersonation code");
+
         return response()->json([
-            'message' => 'Impersonation token generated',
-            'token' => $token,
-            'user' => $user
+            'message' => 'Impersonation code generated',
+            'data' => [
+                'code' => $code,
+                'expires_in' => $ttl,
+            ],
         ]);
     }
 

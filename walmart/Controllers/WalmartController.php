@@ -73,7 +73,7 @@ class WalmartController extends Controller
             'walmart_max_requests_per_minute' => 'nullable|integer|min:1|max:300',
             'walmart_retry_attempts' => 'nullable|integer|min:0|max:5',
             'walmart_default_markup_type' => 'nullable|string|in:percentage,fixed',
-            'walmart_default_profit_margin' => 'nullable|numeric|min:-99|max:1000',
+            'walmart_default_profit_margin' => 'nullable|numeric|gt:0|max:1000',
             'walmart_default_category_id' => 'nullable|integer|exists:categories,id',
             'walmart_default_stock' => 'nullable|integer|min:0|max:100000',
             'walmart_default_status' => 'nullable|string|in:published,draft',
@@ -313,7 +313,7 @@ class WalmartController extends Controller
             'markup_value' => 'nullable|numeric|min:-99|max:10000',
             'profit_margin_percent' => 'nullable|numeric|min:-99|max:1000',
             'fixed_markup_amount' => 'nullable|numeric|min:0|max:10000',
-            'category_id' => 'nullable|integer|exists:categories,id',
+            'category_id' => 'required|integer|exists:categories,id',
             'default_stock' => 'nullable|integer|min:0|max:100000',
             'status' => 'nullable|string|in:published,draft',
             'allow_reimport' => 'nullable|boolean',
@@ -344,7 +344,7 @@ class WalmartController extends Controller
             'markup_type' => 'nullable|string|in:percentage,fixed',
             'markup_value' => 'nullable|numeric|min:-99|max:10000',
             'profit_margin_percent' => 'nullable|numeric|min:-99|max:1000',
-            'category_id' => 'nullable|integer|exists:categories,id',
+            'category_id' => 'required|integer|exists:categories,id',
             'default_stock' => 'nullable|integer|min:0|max:100000',
             'status' => 'nullable|string|in:published,draft',
             'sync' => 'nullable|boolean',
@@ -367,7 +367,8 @@ class WalmartController extends Controller
         $markupValue = $validated['markup_value']
             ?? $validated['profit_margin_percent']
             ?? (float) ($settings['default_profit_margin'] ?? 20.0);
-        $categoryId = $validated['category_id'] ?? $settings['default_category_id'];
+        // category_id is required by validation above (R5)
+        $categoryId = $validated['category_id'];
         $defaultStock = $validated['default_stock'] ?? (int) ($settings['default_stock'] ?? 20);
         $productStatus = $validated['status'] ?? ($settings['default_status'] ?? 'draft');
         $isSync = (bool) ($validated['sync'] ?? false);

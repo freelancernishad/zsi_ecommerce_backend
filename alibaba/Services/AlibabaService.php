@@ -293,11 +293,14 @@ class AlibabaService
             'price' => (float) ($detail['price'] ?? 0),
             'shipping_fee' => (float) ($detail['shipping_fee'] ?? 0),
             'stock' => max(0, (int) $totalStock),
+            'images' => (array) ($detail['images'] ?? []),
             'variants' => array_map(fn ($v) => [
                 'sku_id' => (string) ($v['sku_id'] ?? ''),
                 'price' => (float) ($v['price'] ?? 0),
                 'shipping_fee' => (float) ($v['shipping_fee'] ?? 0),
                 'stock' => max(0, (int) ($v['stock'] ?? 0)),
+                'image' => (string) ($v['image'] ?? ''),
+                'has_sku_image' => !empty($v['has_sku_image']),
             ], (array) ($detail['variants'] ?? [])),
         ];
     }
@@ -506,7 +509,7 @@ class AlibabaService
         $variants = [];
         $rawSkus = $item['skus'] ?? $item['sku']['base'] ?? [];
         foreach ((array) $rawSkus as $sku) {
-            $skuImg = $this->normalizeImageUrl((string) ($sku['image'] ?? ''));
+            $skuImg = $this->extractSkuImage((array) $sku);
             if ($skuImg !== '' && !in_array($skuImg, $images, true)) {
                 $images[] = $skuImg;
             }
@@ -535,6 +538,7 @@ class AlibabaService
                 'shipping_fee' => $shippingFee,
                 'stock' => (int) ($sku['quantity'] ?? $sku['stock'] ?? 50),
                 'image' => $skuImg !== '' ? $skuImg : ($images[0] ?? ''),
+                'has_sku_image' => $skuImg !== '',
             ];
         }
 
@@ -589,6 +593,46 @@ class AlibabaService
         return 0.0;
     }
 
+    protected function extractSkuImage(array $sku): string
+    {
+        $directKeys = ['image', 'sku_image', 'image_url', 'sku_pic', 'pic_url', 'main_image', 'thumb'];
+        foreach ($directKeys as $key) {
+            $val = $sku[$key] ?? null;
+            if (is_string($val)) {
+                $norm = $this->normalizeImageUrl($val);
+                if ($norm !== '') {
+                    return $norm;
+                }
+            } elseif (is_array($val)) {
+                $first = $val['url'] ?? $val['image'] ?? ($val[0] ?? null);
+                if (is_string($first)) {
+                    $norm = $this->normalizeImageUrl($first);
+                    if ($norm !== '') {
+                        return $norm;
+                    }
+                }
+            }
+        }
+
+        $attrKeys = ['attr_value_image', 'sku_image', 'image', 'image_url', 'pic_url', 'attr_image', 'value_image'];
+        foreach ((array) ($sku['sku_attr_list'] ?? []) as $attr) {
+            if (!is_array($attr)) {
+                continue;
+            }
+            foreach ($attrKeys as $key) {
+                $val = $attr[$key] ?? null;
+                if (is_string($val)) {
+                    $norm = $this->normalizeImageUrl($val);
+                    if ($norm !== '') {
+                        return $norm;
+                    }
+                }
+            }
+        }
+
+        return '';
+    }
+
     protected function normalizeImageUrl(string $url): string
     {
         $trimmed = trim($url);
@@ -596,7 +640,15 @@ class AlibabaService
             return '';
         }
         if (str_starts_with($trimmed, '//')) {
-            return 'https:' . $trimmed;
+            $trimmed = 'https:' . $trimmed;
+        }
+        // Strip Alibaba/AliCDN resized thumbnail suffixes (e.g. .jpg_50x50.jpg, .png_100x100q90.png, .jpg_sum.jpg)
+        if (str_contains($trimmed, 'alicdn.com')) {
+            $trimmed = preg_replace(
+                '/\.(jpe?g|png|webp|gif)_(?:\d+x\d+[^\/]*|q\d+[^\/]*|sum[^\/]*)\.(jpe?g|png|webp|gif)$/i',
+                '.$1',
+                $trimmed
+            ) ?? $trimmed;
         }
         return $trimmed;
     }

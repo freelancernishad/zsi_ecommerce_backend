@@ -12,58 +12,103 @@ use Illuminate\Support\Facades\DB;
 
 class AdminEcommerceDashboardController extends Controller
 {
+    /**
+     * Month bucket expression that works on both MySQL and SQLite (M21).
+     * Returns a 'YYYY-MM' string; the short month label is derived in PHP.
+     */
+    private function monthKeyExpr(string $column): string
+    {
+        return DB::connection()->getDriverName() === 'sqlite'
+            ? "strftime('%Y-%m', {$column})"
+            : "DATE_FORMAT({$column}, '%Y-%m')";
+    }
+
+    /** Orders that count as revenue: actually paid (incl. partially
+     *  refunded, net of refunds) and not cancelled/returned/refunded.
+     *  A cancelled-but-paid order must never inflate revenue (#34). */
+    private function revenueOrders()
+    {
+        return Order::whereIn('payment_status', ['paid', 'partially_refunded'])
+            ->whereNotIn('status', ['cancelled', 'canceled', 'returned', 'refunded'])
+            ->where(function ($q) {
+                $q->whereNull('delivery_status')
+                    ->orWhereNotIn('delivery_status', ['cancelled', 'canceled', 'returned', 'refunded']);
+            });
+    }
+
+    private function netTotalExpr(string $prefix = ''): string
+    {
+        $col = $prefix . 'payment_details';
+        $refund = DB::connection()->getDriverName() === 'sqlite'
+            ? "COALESCE(json_extract({$col}, '$.refund_amount'), 0)"
+            : "COALESCE(CAST(JSON_UNQUOTE(JSON_EXTRACT({$col}, '$.refund_amount')) AS DECIMAL(12,2)), 0)";
+        return "({$prefix}total - {$refund})";
+    }
+
     public function index(Request $request)
     {
-        $period = $request->get('period', 30); // days
+        $period = max(1, min(365, (int) $request->get('period', 30)));
 
         // ── Stats Cards ──────────────────────────────────────────────────────
-        $currentRevenue  = Order::where('payment_status', 'paid')
-            ->where('created_at', '>=', now()->subDays($period))->sum('total');
-        $previousRevenue = Order::where('payment_status', 'paid')
-            ->whereBetween('created_at', [now()->subDays($period * 2), now()->subDays($period)])->sum('total');
+        $currentRevenue  = (float) $this->revenueOrders()
+            ->where('created_at', '>=', now()->subDays($period))->sum(DB::raw($this->netTotalExpr()));
+        $previousRevenue = (float) $this->revenueOrders()
+            ->whereBetween('created_at', [now()->subDays($period * 2), now()->subDays($period)])->sum(DB::raw($this->netTotalExpr()));
         $revenueTrend    = $previousRevenue > 0
             ? round((($currentRevenue - $previousRevenue) / $previousRevenue) * 100, 1) : 0;
 
-        $currentOrders  = Order::where('created_at', '>=', now()->subDays($period))->count();
-        $previousOrders = Order::whereBetween('created_at', [now()->subDays($period * 2), now()->subDays($period)])->count();
+        $currentOrders  = $this->revenueOrders()
+            ->where('created_at', '>=', now()->subDays($period))->count();
+        $previousOrders = $this->revenueOrders()
+            ->whereBetween('created_at', [now()->subDays($period * 2), now()->subDays($period)])->count();
         $orderTrend     = $previousOrders > 0
             ? round((($currentOrders - $previousOrders) / $previousOrders) * 100, 1) : 0;
 
-        $totalUsers  = User::where('role', 'user')->count();
-        $newUsers    = User::where('role', 'user')->where('created_at', '>=', now()->subDays($period))->count();
-        $prevUsers   = User::where('role', 'user')->whereBetween('created_at', [now()->subDays($period * 2), now()->subDays($period)])->count();
+        // Same rule as the Customers page: every row in users (staff live in admins).
+        $totalUsers  = User::count();
+        $newUsers    = User::where('created_at', '>=', now()->subDays($period))->count();
+        $prevUsers   = User::whereBetween('created_at', [now()->subDays($period * 2), now()->subDays($period)])->count();
         $userTrend   = $prevUsers > 0 ? round((($newUsers - $prevUsers) / $prevUsers) * 100, 1) : 0;
 
-        $netProfit = round($currentRevenue * 0.72, 2); // approx 72% margin
+        // COGS = paid order item quantity * current product cost_per_item (#34)
+        $currentCogs = (float) DB::table('order_items')
+            ->join('orders', 'order_items.order_id', '=', 'orders.id')
+            ->join('products', 'order_items.product_id', '=', 'products.id')
+            ->whereIn('orders.payment_status', ['paid', 'partially_refunded'])
+            ->whereNotIn('orders.status', ['cancelled', 'canceled', 'returned', 'refunded'])
+            ->where('orders.created_at', '>=', now()->subDays($period))
+            ->sum(DB::raw('order_items.quantity * COALESCE(products.cost_per_item, 0)'));
+        $currentTax = (float) $this->revenueOrders()
+            ->where('created_at', '>=', now()->subDays($period))->sum('tax');
+        $netProfit = round($currentRevenue - $currentTax - $currentCogs, 2);
 
         // ── Monthly Statistics Chart ──────────────────────────────────────────
-        $monthlyStats = Order::select(
-                DB::raw("DATE_FORMAT(created_at, '%b') as month"),
-                DB::raw("DATE_FORMAT(created_at, '%Y-%m') as month_key"),
-                DB::raw("SUM(total) as income"),
+        $monthKey = $this->monthKeyExpr('created_at');
+        $monthlyStats = $this->revenueOrders()->select(
+                DB::raw("{$monthKey} as month_key"),
+                DB::raw("SUM(" . $this->netTotalExpr() . ") as income"),
                 DB::raw("COUNT(*) as sales")
             )
-            ->where('payment_status', 'paid')
             ->where('created_at', '>=', now()->subMonths(12))
-            ->groupBy('month_key', 'month')
+            ->groupBy('month_key')
             ->orderBy('month_key')
             ->get()
             ->map(fn($r) => [
-                'month'  => $r->month,
+                'month'  => \Carbon\Carbon::createFromFormat('Y-m', $r->month_key)->format('M'),
                 'income' => (float) $r->income,
                 'sales'  => (int) $r->sales,
             ]);
 
         // ── Balance Breakdown ─────────────────────────────────────────────────
-        $totalRevenue = Order::where('payment_status', 'paid')->sum('total');
-        $totalTax     = Order::where('payment_status', 'paid')->sum('tax');
-        $expenses     = $totalRevenue * 0.18;
-        $profit       = $totalRevenue - $totalTax - $expenses;
+        $totalRevenue = $currentRevenue;
+        $totalTax     = $currentTax;
+        $expenses     = $currentCogs;
+        $profit       = $netProfit;
 
         $balanceBreakdown = [
-            ['name' => 'Net Profit', 'value' => round($profit, 2),   'color' => '#2563EB'],
-            ['name' => 'Expenses',   'value' => round($expenses, 2), 'color' => '#FBBF24'],
-            ['name' => 'Tax',        'value' => round($totalTax, 2), 'color' => '#F97316'],
+            ['name' => 'Net Profit',   'value' => round(max(0, $profit), 2), 'color' => '#2563EB'],
+            ['name' => 'Product Cost', 'value' => round($expenses, 2),       'color' => '#FBBF24'],
+            ['name' => 'Tax',          'value' => round($totalTax, 2),       'color' => '#F97316'],
         ];
 
         // ── Recent Orders ─────────────────────────────────────────────────────
@@ -89,7 +134,9 @@ class AdminEcommerceDashboardController extends Controller
         $bestSellingProducts = DB::table('order_items')
             ->join('products', 'order_items.product_id', '=', 'products.id')
             ->join('orders', 'order_items.order_id', '=', 'orders.id')
-            ->where('orders.payment_status', 'paid')
+            ->whereNull('products.deleted_at')
+            ->whereIn('orders.payment_status', ['paid', 'partially_refunded'])
+            ->whereNotIn('orders.status', ['cancelled', 'canceled', 'returned', 'refunded'])
             ->select(
                 'products.id',
                 'products.name',
@@ -140,9 +187,9 @@ class AdminEcommerceDashboardController extends Controller
             });
 
         // ── Best Rated Products ───────────────────────────────────────────────
-        $bestRatedProducts = Product::withCount(['reviews as reviews_count'])
-            ->withAvg('reviews as rating', 'rating')
-            ->having('reviews_count', '>', 0)
+        $bestRatedProducts = Product::withCount(['reviews as reviews_count' => fn ($q) => $q->where('status', 'active')])
+            ->withAvg(['reviews as rating' => fn ($q) => $q->where('status', 'active')], 'rating')
+            ->whereHas('reviews', fn ($q) => $q->where('status', 'active'))
             ->orderByDesc('rating')
             ->orderByDesc('reviews_count')
             ->take(5)
@@ -178,30 +225,42 @@ class AdminEcommerceDashboardController extends Controller
             });
 
         // ── Top Customers ─────────────────────────────────────────────────────
-        $topCustomers = Order::where('payment_status', 'paid')
-            ->select('user_id',
+        $customerKey = DB::connection()->getDriverName() === 'sqlite'
+            ? "COALESCE('user:' || user_id, LOWER(NULLIF(shipping_email, '')))"
+            : "COALESCE(CONCAT('user:', user_id), LOWER(NULLIF(shipping_email, '')))";
+        $topCustomers = $this->revenueOrders()
+            ->where('created_at', '>=', now()->subDays($period))
+            ->select(
+                DB::raw("{$customerKey} as customer_key"),
+                DB::raw('MAX(user_id) as user_id'),
+                DB::raw('MAX(shipping_email) as shipping_email'),
+                DB::raw('MAX(shipping_first_name) as shipping_first_name'),
+                DB::raw('MAX(shipping_last_name) as shipping_last_name'),
                 DB::raw('COUNT(*) as purchases'),
-                DB::raw('SUM(total) as total_spent')
+                DB::raw('SUM(' . $this->netTotalExpr() . ') as total_spent')
             )
             ->with('user:id,name')
-            ->groupBy('user_id')
+            ->groupBy('customer_key')
             ->orderByDesc('total_spent')
             ->take(5)
             ->get()
             ->map(fn($o) => [
                 'id'        => $o->user_id,
-                'name'      => $o->user->name ?? 'Unknown',
+                'name'      => $o->user->name
+                    ?? (trim(($o->shipping_first_name ?? '') . ' ' . ($o->shipping_last_name ?? ''))
+                        ?: ($o->shipping_email ?: 'Unknown')),
                 'purchases' => (int) $o->purchases,
                 'total'     => (float) $o->total_spent,
             ]);
 
         // ── Satisfaction Rate ─────────────────────────────────────────────────
-        $avgRating = Review::avg('rating') ?? 0;
+        $avgRating = Review::where('status', 'active')->avg('rating') ?? 0;
         $satisfactionRate = round(($avgRating / 5) * 100, 2);
 
         // ── Top Locations ─────────────────────────────────────────────────────
-        $totalPaidOrders = Order::where('payment_status', 'paid')->count() ?: 1;
-        $topLocations = Order::where('payment_status', 'paid')
+        $totalPaidOrders = $this->revenueOrders()->where('created_at', '>=', now()->subDays($period))->count() ?: 1;
+        $topLocations = $this->revenueOrders()
+            ->where('created_at', '>=', now()->subDays($period))
             ->select('shipping_state as name', DB::raw('COUNT(*) as count'))
             ->whereNotNull('shipping_state')
             ->where('shipping_state', '!=', '')
@@ -219,7 +278,8 @@ class AdminEcommerceDashboardController extends Controller
             ->join('orders', 'order_items.order_id', '=', 'orders.id')
             ->join('products', 'order_items.product_id', '=', 'products.id')
             ->join('categories', 'products.category_id', '=', 'categories.id')
-            ->where('orders.payment_status', 'paid')
+            ->whereIn('orders.payment_status', ['paid', 'partially_refunded'])
+            ->whereNotIn('orders.status', ['cancelled', 'canceled', 'returned', 'refunded'])
             ->where('orders.created_at', '>=', now()->subDays($period))
             ->select('categories.id', DB::raw('SUM(order_items.quantity * order_items.price) as revenue'))
             ->groupBy('categories.id')
@@ -230,7 +290,8 @@ class AdminEcommerceDashboardController extends Controller
             ->join('orders', 'order_items.order_id', '=', 'orders.id')
             ->join('products', 'order_items.product_id', '=', 'products.id')
             ->join('categories', 'products.category_id', '=', 'categories.id')
-            ->where('orders.payment_status', 'paid')
+            ->whereIn('orders.payment_status', ['paid', 'partially_refunded'])
+            ->whereNotIn('orders.status', ['cancelled', 'canceled', 'returned', 'refunded'])
             ->whereBetween('orders.created_at', [now()->subDays($period * 2), now()->subDays($period)])
             ->select('categories.id', DB::raw('SUM(order_items.quantity * order_items.price) as revenue'))
             ->groupBy('categories.id')
@@ -241,7 +302,8 @@ class AdminEcommerceDashboardController extends Controller
             ->join('orders', 'order_items.order_id', '=', 'orders.id')
             ->join('products', 'order_items.product_id', '=', 'products.id')
             ->join('categories', 'products.category_id', '=', 'categories.id')
-            ->where('orders.payment_status', 'paid')
+            ->whereIn('orders.payment_status', ['paid', 'partially_refunded'])
+            ->whereNotIn('orders.status', ['cancelled', 'canceled', 'returned', 'refunded'])
             ->select(
                 'categories.id',
                 'categories.name',
@@ -287,13 +349,14 @@ class AdminEcommerceDashboardController extends Controller
                 'top_locations'       => $topLocations,
                 'top_categories'      => $topCategories,
                 'satisfaction_rate'   => $satisfactionRate,
+                'cogs_note' => 'Product cost uses current cost_per_item; historical cost at sale time is not stored.',
             ],
         ]);
     }
 
     public function categoryAnalytics(Request $request)
     {
-        $period = $request->get('period', 30);
+        $period = max(1, min(365, (int) $request->get('period', 30)));
 
         // ── Category Performance List ─────────────────────────────────────────
         $currentStart  = now()->subDays($period);
@@ -308,9 +371,9 @@ class AdminEcommerceDashboardController extends Controller
                 'categories.name',
                 'categories.image',
                 DB::raw('COUNT(DISTINCT products.id) as products_count'),
-                DB::raw('SUM(CASE WHEN orders.payment_status = "paid" THEN order_items.quantity ELSE 0 END) as total_sold'),
-                DB::raw('SUM(CASE WHEN orders.payment_status = "paid" THEN order_items.quantity * order_items.price ELSE 0 END) as total_revenue'),
-                DB::raw('COUNT(DISTINCT CASE WHEN orders.payment_status = "paid" THEN orders.id ELSE NULL END) as orders_count')
+                DB::raw("SUM(CASE WHEN orders.payment_status = 'paid' THEN order_items.quantity ELSE 0 END) as total_sold"),
+                DB::raw("SUM(CASE WHEN orders.payment_status = 'paid' THEN order_items.quantity * order_items.price ELSE 0 END) as total_revenue"),
+                DB::raw("COUNT(DISTINCT CASE WHEN orders.payment_status = 'paid' THEN orders.id ELSE NULL END) as orders_count")
             )
             ->groupBy('categories.id', 'categories.name', 'categories.image')
             ->orderByDesc('total_revenue')
@@ -320,7 +383,8 @@ class AdminEcommerceDashboardController extends Controller
         $currentRevenue = DB::table('order_items')
             ->join('orders', 'order_items.order_id', '=', 'orders.id')
             ->join('products', 'order_items.product_id', '=', 'products.id')
-            ->where('orders.payment_status', 'paid')
+            ->whereIn('orders.payment_status', ['paid', 'partially_refunded'])
+            ->whereNotIn('orders.status', ['cancelled', 'canceled', 'returned', 'refunded'])
             ->where('orders.created_at', '>=', $currentStart)
             ->select('products.category_id', DB::raw('SUM(order_items.quantity * order_items.price) as revenue'))
             ->groupBy('products.category_id')
@@ -330,7 +394,8 @@ class AdminEcommerceDashboardController extends Controller
         $previousRevenue = DB::table('order_items')
             ->join('orders', 'order_items.order_id', '=', 'orders.id')
             ->join('products', 'order_items.product_id', '=', 'products.id')
-            ->where('orders.payment_status', 'paid')
+            ->whereIn('orders.payment_status', ['paid', 'partially_refunded'])
+            ->whereNotIn('orders.status', ['cancelled', 'canceled', 'returned', 'refunded'])
             ->whereBetween('orders.created_at', [$previousStart, $currentStart])
             ->select('products.category_id', DB::raw('SUM(order_items.quantity * order_items.price) as revenue'))
             ->groupBy('products.category_id')
@@ -374,18 +439,22 @@ class AdminEcommerceDashboardController extends Controller
             ->join('orders', 'order_items.order_id', '=', 'orders.id')
             ->join('products', 'order_items.product_id', '=', 'products.id')
             ->join('categories', 'products.category_id', '=', 'categories.id')
-            ->where('orders.payment_status', 'paid')
+            ->whereIn('orders.payment_status', ['paid', 'partially_refunded'])
+            ->whereNotIn('orders.status', ['cancelled', 'canceled', 'returned', 'refunded'])
             ->where('orders.created_at', '>=', now()->subMonths(6))
             ->whereIn('categories.id', $top5Ids)
             ->select(
-                DB::raw("DATE_FORMAT(orders.created_at, '%b') as month"),
-                DB::raw("DATE_FORMAT(orders.created_at, '%Y-%m') as month_key"),
+                DB::raw($this->monthKeyExpr('orders.created_at') . ' as month_key'),
                 'categories.name',
                 DB::raw('SUM(order_items.quantity * order_items.price) as revenue')
             )
-            ->groupBy('month_key', 'month', 'categories.name')
+            ->groupBy('month_key', 'categories.name')
             ->orderBy('month_key')
-            ->get();
+            ->get()
+            ->map(function ($r) {
+                $r->month = \Carbon\Carbon::createFromFormat('Y-m', $r->month_key)->format('M');
+                return $r;
+            });
 
         $performanceOverTime = [];
         $months = $timeData->pluck('month')->unique()->values();
@@ -413,7 +482,8 @@ class AdminEcommerceDashboardController extends Controller
         $bestSellingProducts = DB::table('order_items')
             ->join('products', 'order_items.product_id', '=', 'products.id')
             ->join('orders', 'order_items.order_id', '=', 'orders.id')
-            ->where('orders.payment_status', 'paid')
+            ->whereIn('orders.payment_status', ['paid', 'partially_refunded'])
+            ->whereNotIn('orders.status', ['cancelled', 'canceled', 'returned', 'refunded'])
             ->select(
                 'products.id',
                 'products.name',
@@ -465,7 +535,7 @@ class AdminEcommerceDashboardController extends Controller
 
         $bestRatedProducts = Product::withCount(['reviews as reviews_count'])
             ->withAvg('reviews as avg_rating', 'rating')
-            ->having('reviews_count', '>', 0)
+            ->whereHas('reviews')
             ->orderByDesc('avg_rating')
             ->orderByDesc('reviews_count')
             ->paginate($limit);

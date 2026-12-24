@@ -3,6 +3,7 @@
 namespace App\Http\Middleware;
 
 // use App\Models\TokenBlacklist; // Import your TokenBlacklist model
+use App\Support\AuthCookie;
 use Closure;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Auth;
@@ -29,7 +30,12 @@ class AuthenticateAdmin
         // Check if the user is authenticated
         if (!Auth::guard('admin')->check()) {
             if ($request->expectsJson()) {
-                return response()->json(['message' => 'Unauthorized'], 401);
+                $response = response()->json(['message' => 'Unauthorized'], 401);
+                // Stale/expired/blacklisted cookie: expire it server-side so
+                // the browser stops replaying it into a login loop.
+                return $request->cookie('admin_token')
+                    ? AuthCookie::detachAll($response, 'admin_token')
+                    : $response;
             }
             return redirect()->route('admin.login.view');
         }
@@ -40,11 +46,47 @@ class AuthenticateAdmin
                 $tokenTenant = \Tymon\JWTAuth\Facades\JWTAuth::parseToken()->getPayload()->get('tenant_db');
                 $currentDb = \App\Services\TenantDatabaseManager::currentDatabase();
                 if (!$tokenTenant || ($currentDb && $tokenTenant !== $currentDb)) {
-                    return response()->json(['message' => 'Unauthorized (tenant mismatch)'], 401);
+                    return AuthCookie::detachAll(
+                        response()->json(['message' => 'Unauthorized (tenant mismatch)'], 401),
+                        'admin_token'
+                    );
                 }
             } catch (\Throwable $e) {
-                return response()->json(['message' => 'Unauthorized'], 401);
+                return AuthCookie::detachAll(
+                    response()->json(['message' => 'Unauthorized'], 401),
+                    'admin_token'
+                );
             }
+        }
+
+        $admin = Auth::guard('admin')->user();
+        if ($admin && !empty($admin->password_changed_at)) {
+            try {
+                $raw = $request->bearerToken() ?? $request->cookie('admin_token');
+                $iat = $raw ? \Tymon\JWTAuth\Facades\JWTAuth::setToken($raw)->getPayload()->get('iat') : null;
+                if ($iat && (int) $iat < \Illuminate\Support\Carbon::parse($admin->password_changed_at)->timestamp) {
+                    return AuthCookie::detachAll(response()->json(['message' => 'Session expired. Please log in again.'], 401), 'admin_token');
+                }
+            } catch (\Throwable $e) {}
+        }
+
+        // M22: cashiers may only use the POS terminal and their own profile.
+        $cashierAllowed = $request->is(
+                'api/admin/pos/*',
+                'api/v1/admin/pos/*',
+                'api/auth/admin/me',
+                'api/auth/admin/logout',
+                'api/auth/admin/check-token',
+                'api/auth/admin/session-cookie',
+                'api/auth/admin/profile/update',
+                'api/auth/admin/change-password',
+                'api/admin/profile/*'
+            )
+            // POS category filter needs a read-only categories list.
+            || ($request->isMethod('GET')
+                && $request->is('api/admin/categories', 'api/admin/categories/tree'));
+        if (($admin->role ?? 'super_admin') === 'cashier' && !$cashierAllowed) {
+            return response()->json(['message' => 'Forbidden. Cashier accounts can only use the POS terminal.'], 403);
         }
 
         return $next($request);

@@ -12,6 +12,17 @@ use App\Http\Requests\Common\SupportAndConnect\Admin\SupportTicketStatusRequest;
 
 class AdminSupportTicketApiController extends Controller
 {
+    public function exportCsv()
+    {
+        $tickets = SupportTicket::with('user')->latest()->get();
+        return response()->stream(function () use ($tickets) {
+            $f = fopen('php://output','w');
+            fputcsv($f, ['ID','Subject','Customer','Email','Status','Created At']);
+            foreach ($tickets as $t) fputcsv($f, array_map([\App\Services\HtmlSanitizer::class,'csvCell'],
+                [$t->id,$t->subject ?? '',$t->user->name ?? '',$t->user->email ?? '',$t->status,optional($t->created_at)->format('Y-m-d H:i:s')]));
+            fclose($f);
+        }, 200, ['Content-Type'=>'text/csv','Content-Disposition'=>'attachment; filename="support_export_'.date('Y-m-d_H-i').'.csv"']);
+    }
     // Get all support tickets for admin with pagination
     public function index()
     {

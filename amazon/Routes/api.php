@@ -4,7 +4,7 @@ use Illuminate\Support\Facades\Route;
 use App\Http\Middleware\AuthenticateAdmin;
 use Amazon\Controllers\AmazonController;
 
-Route::prefix('api/admin/amazon')->middleware(AuthenticateAdmin::class)->group(function () {
+Route::prefix('api/admin/amazon')->middleware([AuthenticateAdmin::class, 'admin.role:admin,super_admin'])->group(function () {
     Route::get('/search', [AmazonController::class, 'search']);
     Route::get('/parse', [AmazonController::class, 'parse']);
     Route::get('/product/{asin}', [AmazonController::class, 'detail']);

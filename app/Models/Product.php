@@ -13,6 +13,8 @@ class Product extends Model
     protected $casts = [
         'tags' => 'json',
         'variant_options' => 'json',
+        'is_campaign' => 'boolean',
+        'supplier_unavailable_at' => 'datetime',
     ];
 
     protected $fillable = [
@@ -34,6 +36,7 @@ class Product extends Model
         'sub_sub_category_id',
         'brand_id',
         'status',
+        'is_campaign',
         'weight',
         'weight_unit',
         'height',
@@ -84,6 +87,35 @@ class Product extends Model
         'alibaba_supplier_name',
         'alibaba_moq',
         'supplier_shipping_cost',
+        'supplier_unavailable_at',
+        'supplier_unavailable_supplier',
+        'supplier_unavailable_reason',
+    ];
+
+    protected $hidden = [
+        'supplier_sync_attempted_at',
+        'cost_per_item',
+        'sync_markup_type',
+        'sync_markup_value',
+        'amazon_asin',
+        'amazon_url',
+        'aliexpress_product_id',
+        'aliexpress_url',
+        'aliexpress_store_name',
+        'cj_product_id',
+        'cj_spu',
+        'walmart_item_id',
+        'walmart_product_url',
+        'walmart_upc',
+        'alibaba_product_id',
+        'alibaba_url',
+        'alibaba_supplier_name',
+        'alibaba_moq',
+        'supplier_shipping_cost',
+        // Supplier identity/reason are admin-only; the storefront only ever
+        // receives a generic is_unavailable flag on the detail payload.
+        'supplier_unavailable_supplier',
+        'supplier_unavailable_reason',
     ];
 
     public function brand()
@@ -129,7 +161,7 @@ class Product extends Model
         $importedCount = max(0, (int) ($this->imported_review_count ?? 0));
         $importedRating = min(5.0, max(0.0, (float) ($this->imported_rating ?? 0.0)));
 
-        $localStats = $this->reviews()
+        $localStats = $this->reviews()->where('status', 'active')
             ->selectRaw('COUNT(*) as cnt, COALESCE(SUM(rating), 0) as total_rating')
             ->first();
 
@@ -191,32 +223,43 @@ class Product extends Model
 
         $targetPrice = round($targetPrice, 2);
         $oldPrice = (float) ($this->price ?? 0);
-        if (abs($oldPrice - $targetPrice) <= 0.001) {
-            return;
-        }
-
-        $update = ['price' => $targetPrice];
-
         $oldCost = (float) ($this->cost_per_item ?? 0);
+        $oldOriginal = (float) ($this->original_price ?? 0);
         $markupType = $this->sync_markup_type;
         $markupValue = $this->sync_markup_value !== null ? (float) $this->sync_markup_value : null;
 
-        if ($oldCost > 0) {
+        $update = [];
+        if (abs($oldPrice - $targetPrice) > 0.001) {
+            $update['price'] = $targetPrice;
+        }
+
+        $resolvedCost = $oldCost;
+        if ($oldCost > 0 || ($markupType !== null && $markupValue !== null)) {
             if ($markupType === 'fixed' && $markupValue !== null && ($targetPrice - $markupValue) > 0) {
-                $update['cost_per_item'] = round($targetPrice - $markupValue, 2);
+                $resolvedCost = round($targetPrice - $markupValue, 2);
             } elseif ($markupType === 'percentage' && $markupValue !== null && (1 + ($markupValue / 100)) > 0) {
-                $update['cost_per_item'] = round($targetPrice / (1 + ($markupValue / 100)), 2);
-            } elseif ($oldPrice > 0) {
-                $update['cost_per_item'] = round($targetPrice * ($oldCost / $oldPrice), 2);
+                $resolvedCost = round($targetPrice / (1 + ($markupValue / 100)), 2);
+            } elseif ($oldPrice > 0 && $oldCost > 0) {
+                $resolvedCost = round($targetPrice * ($oldCost / $oldPrice), 2);
+            }
+            if ($resolvedCost > 0 && abs($resolvedCost - $oldCost) > 0.001) {
+                $update['cost_per_item'] = $resolvedCost;
             }
         }
 
-        $oldOriginal = (float) ($this->original_price ?? 0);
-        if ($oldOriginal > 0 && $oldOriginal < $targetPrice) {
-            $update['original_price'] = $targetPrice;
+        // Ensure Regular/Compare-at price (original_price) is consistent with the lowest variant:
+        // 1. Never below Store Price or Amazon Cost (e.g. fixed -$1.00: price=$13.96, cost=$14.96 -> original_price=$14.96).
+        // 2. When parent price was lowered from a heavier/pricier base variant (e.g. 30lb $66.97 / list $74.49 -> 5lb $13.96),
+        //    do not keep the base variant's list price ($74.49) on the cheapest variant ($13.96).
+        $minOriginal = round(max($targetPrice, $resolvedCost), 2);
+        $priceDroppedToCheaperVariant = $oldPrice > $targetPrice + 0.01;
+        if ($oldOriginal <= 0 || $oldOriginal < $minOriginal - 0.001 || ($priceDroppedToCheaperVariant && $oldOriginal > $minOriginal + 0.01)) {
+            $update['original_price'] = $minOriginal;
         }
 
-        $this->update($update);
+        if (!empty($update)) {
+            $this->update($update);
+        }
     }
 
     public function orderItems()
@@ -229,13 +272,152 @@ class Product extends Model
         return $this->belongsToMany(Category::class, 'category_product');
     }
 
+    /** Whether the supplier-unavailable columns exist (pre-migration safety). */
+    public static function hasSupplierUnavailableColumns(): bool
+    {
+        try {
+            return \Illuminate\Support\Facades\Schema::hasColumn('products', 'supplier_unavailable_at');
+        } catch (\Throwable $e) {
+            return false;
+        }
+    }
+
+    /** Whether the sync-attempt column exists (pre-migration safety). */
+    public static function hasSupplierSyncAttemptColumn(): bool
+    {
+        try {
+            return \Illuminate\Support\Facades\Schema::hasColumn('products', 'supplier_sync_attempted_at');
+        } catch (\Throwable $e) {
+            return false;
+        }
+    }
+
+    /**
+     * Fair background-sync order: never-attempted first, then the longest
+     * waiting. Failed products move to the back, so removed supplier items
+     * can never block the rest of the queue.
+     */
+    public function scopeSupplierSyncOrder($query, string $syncedColumn)
+    {
+        if (static::hasSupplierSyncAttemptColumn()) {
+            $query->orderBy('supplier_sync_attempted_at', 'asc');
+        }
+
+        return $query->orderBy($syncedColumn, 'asc')->orderBy('id', 'asc');
+    }
+
+    /** Stamp a sync attempt without touching updated_at or model events. */
+    public function markSupplierSyncAttempt(): void
+    {
+        if (static::hasSupplierSyncAttemptColumn()) {
+            static::query()->whereKey($this->getKey())->toBase()
+                ->update(['supplier_sync_attempted_at' => now()]);
+        }
+    }
+
+    public function isSupplierUnavailable(): bool
+    {
+        return $this->status !== 'published'
+            && !empty($this->supplier_unavailable_at);
+    }
+
+    public function scopeSupplierUnavailable($query)
+    {
+        return $query->where('status', '!=', 'published')
+            ->whereNotNull('supplier_unavailable_at');
+    }
+
+    /**
+     * Supplier definitively removed this imported product: unpublish it
+     * (draft, never delete — it stays visible in admin) and stamp why.
+     * Ordinary admin drafts are never stamped, so they stay fully hidden
+     * from the storefront instead of leaking as "unavailable" pages.
+     * Returns true when this call transitioned the product.
+     */
+    public function markSupplierUnavailable(string $supplier, ?string $reason = null): bool
+    {
+        return \Illuminate\Support\Facades\DB::transaction(function () use ($supplier, $reason) {
+            $fresh = static::query()->lockForUpdate()->find($this->id);
+            if (!$fresh || $fresh->status !== 'published') {
+                return false;
+            }
+            $update = [
+                'status' => 'draft',
+                'stock_quantity' => 0,
+            ];
+            if (static::hasSupplierUnavailableColumns()) {
+                $update['supplier_unavailable_at'] = now();
+                $update['supplier_unavailable_supplier'] = mb_substr($supplier, 0, 32);
+                $update['supplier_unavailable_reason'] = $reason !== null
+                    ? mb_substr(trim($reason), 0, 255)
+                    : null;
+            }
+            $fresh->update($update);
+            $fresh->variants()->update(['available_quantity' => 0, 'stock' => 0]);
+            $this->forceFill($fresh->getAttributes());
+            return true;
+        });
+    }
+
+    /**
+     * Supplier has the product again (or an admin republishes manually):
+     * clear the unavailable stamp. Status is left to the caller/sync
+     * restock logic unless $republish is requested.
+     */
+    public function clearSupplierUnavailable(bool $republish = false): void
+    {
+        if (!static::hasSupplierUnavailableColumns() && !$republish) {
+            return;
+        }
+        $update = [];
+        if (static::hasSupplierUnavailableColumns()) {
+            $update['supplier_unavailable_at'] = null;
+            $update['supplier_unavailable_supplier'] = null;
+            $update['supplier_unavailable_reason'] = null;
+        }
+        if ($republish) {
+            $update['status'] = 'published';
+        }
+        if (!empty($update)) {
+            $this->update($update);
+        }
+    }
+
     protected static function booted()
     {
-        static::deleted(function ($product) {
-            $product->variants()->delete();
+        // A published product can never carry a supplier-unavailable stamp:
+        // any path that (re)publishes — admin, sync restore, re-import —
+        // clears it, so a later stock-out draft cannot resurrect a stale
+        // unavailable page.
+        static::saving(function ($product) {
+            if ($product->status === 'published'
+                && !empty($product->supplier_unavailable_at)
+                && self::hasSupplierUnavailableColumns()) {
+                $product->supplier_unavailable_at = null;
+                $product->supplier_unavailable_supplier = null;
+                $product->supplier_unavailable_reason = null;
+            }
         });
+
+        static::deleting(function ($product) {
+            $variantIds = $product->variants()->withTrashed()->pluck('id')->all();
+            Cart::where('product_id', $product->id)
+                ->when(!empty($variantIds), function ($q) use ($variantIds) {
+                    $q->orWhereIn('variant_id', $variantIds);
+                })
+                ->delete();
+        });
+
+        static::deleted(function ($product) {
+            if ($product->isForceDeleting()) {
+                $product->variants()->withTrashed()->forceDelete();
+            } else {
+                $product->variants()->delete();
+            }
+        });
+
         static::restored(function ($product) {
-            $product->variants()->restore();
+            $product->variants()->withTrashed()->restore();
         });
     }
 }

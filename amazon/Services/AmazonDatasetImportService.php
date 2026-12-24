@@ -1676,9 +1676,24 @@ class AmazonDatasetImportService
             throw new Exception("Unable to determine a valid price for ASIN {$asin} (status: " . ($item['delivery_status'] ?? 'unknown') . ').');
         }
 
+        // Without a chosen margin, importing again keeps the markup saved on the product, also 0 or below.
+        $saved = Product::where('amazon_asin', $asin)->first();
+        $given = $markupType === 'fixed' ? $fixedMarkupAmount : $profitMarginPercent;
+        if ($given == 0 && $saved && $saved->sync_markup_value !== null) {
+            $markupType = $saved->sync_markup_type === 'fixed' ? 'fixed' : 'percentage';
+            $fixedMarkupAmount = $markupType === 'fixed' ? (float) $saved->sync_markup_value : 0.0;
+            $profitMarginPercent = $markupType === 'fixed' ? 0.0 : (float) $saved->sync_markup_value;
+        }
+        // A new product without a margin gets the default one, as in AmazonImportService.
+        if ($given == 0 && !$saved) {
+            $markupType = 'percentage';
+            $default = \App\Models\SiteSetting::getValue('default_markup_percent', 20);
+            $profitMarginPercent = is_numeric($default) && (float) $default > 0 ? (float) $default : 20.0;
+        }
+
         $salePrice = ($markupType === 'fixed')
-            ? round(max(0, $costPrice + $fixedMarkupAmount), 2)
-            : round(max(0, $costPrice * (1 + ($profitMarginPercent / 100))), 2);
+            ? round(max(0.01, $costPrice + $fixedMarkupAmount), 2)
+            : round(max(0.01, $costPrice * (1 + ($profitMarginPercent / 100))), 2);
 
         $listCost = (float) ($item['list_price'] ?? 0.0);
         if ($listCost > $costPrice) {
@@ -1703,6 +1718,12 @@ class AmazonDatasetImportService
             $status,
             $creds
         ) {
+            $sanitizedMainTitle = app(\App\Services\AmazonVariantTitleResolver::class)
+                ->sanitizeAmazonTitle((string) ($item['title'] ?? ''));
+            if ($sanitizedMainTitle !== '') {
+                $item['title'] = $sanitizedMainTitle;
+            }
+
             $existingAmazonProduct = Product::where('amazon_asin', $asin)->first();
 
             if ($existingAmazonProduct && !empty($existingAmazonProduct->slug)) {
@@ -1910,8 +1931,8 @@ class AmazonDatasetImportService
                     }
 
                     $vPrice = ($markupType === 'fixed')
-                        ? round(max(0, $vCost + $fixedMarkupAmount), 2)
-                        : round(max(0, $vCost * (1 + ($profitMarginPercent / 100))), 2);
+                        ? round(max(0.01, $vCost + $fixedMarkupAmount), 2)
+                        : round(max(0.01, $vCost * (1 + ($profitMarginPercent / 100))), 2);
 
                     // Match AmazonImportService: never copy parent price onto out-of-stock variants without a source price
                     if ($vPrice <= 0 && $vStock > 0) {
@@ -1979,6 +2000,20 @@ class AmazonDatasetImportService
                         }
                     }
 
+                    $vImages = [];
+                    if (!empty($v['images']) && is_array($v['images'])) {
+                        foreach ($v['images'] as $gImg) {
+                            $gUrl = is_string($gImg) ? trim($gImg) : '';
+                            if ($gUrl !== '' && str_starts_with($gUrl, 'http')) {
+                                $vImages[] = $gUrl;
+                            }
+                        }
+                    }
+                    if (!empty($vImage) && str_starts_with((string) $vImage, 'http') && !in_array($vImage, $vImages, true)) {
+                        array_unshift($vImages, (string) $vImage);
+                    }
+                    $vImages = array_slice(array_values(array_unique($vImages)), 0, 8);
+
                     $payload = [
                         'combination_label' => $vLabel,
                         'title' => $vProductTitle,
@@ -1990,6 +2025,7 @@ class AmazonDatasetImportService
                         'color' => $vColor,
                         'size' => $vSize,
                         'image' => $vImage,
+                        'images' => count($vImages) > 1 ? $vImages : null,
                         'amazon_asin' => $vAsin,
                         'amazon_variant_sku' => $vSku,
                     ];
@@ -2023,6 +2059,9 @@ class AmazonDatasetImportService
                         }
                         if (empty($payload['image']) && !empty($matched->image)) {
                             $payload['image'] = $matched->image;
+                        }
+                        if (empty($payload['images']) && !empty($matched->images)) {
+                            $payload['images'] = $matched->images;
                         }
                         $matched->update($payload);
                         $keptIds[] = $matched->id;

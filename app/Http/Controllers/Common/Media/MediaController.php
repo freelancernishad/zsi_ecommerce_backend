@@ -51,11 +51,6 @@ public function index(Request $request)
         }
         // else: view_all=true, show everything
 
-    } elseif (Auth::guard('hotel')->check()) {
-        // Hotels see only their own uploads
-        $query->where('uploader_type', 'App\Models\HotelManagement\Hotel')
-              ->where('uploader_id', Auth::guard('hotel')->id());
-
     } else {
         // Unauthenticated or unknown
         $query->whereNull('uploaded_by_user_id')
@@ -124,7 +119,17 @@ public function index(Request $request)
 
 public function show($id)
 {
-    $media = MediaFile::with('versions')->find($id);
+    $query = MediaFile::with('versions');
+
+    // Same owner rule as index(): the answer names the uploader and their email.
+    if (Auth::guard('api')->check()) {
+        $query->where('uploaded_by_user_id', Auth::guard('api')->id());
+    } elseif (!Auth::guard('admin')->check()) {
+        $query->whereNull('uploaded_by_user_id')
+              ->whereNull('uploaded_by_admin_id')
+              ->whereNull('uploader_id');
+    }
+    $media = $query->find($id);
 
     if (!$media) {
         return response()->json([
@@ -161,10 +166,16 @@ public function show($id)
             return response()->json(['message' => 'Invalid URL scheme or host'], 422);
         }
 
-        $resolvedIps = @gethostbynamel($host) ?: [];
+        // Resolve IPv4 + IPv6 and reject any private/reserved addresses (#42)
+        $resolvedIps = [];
+        foreach ((dns_get_record($host, DNS_A + DNS_AAAA) ?: []) as $record) {
+            if (!empty($record['ip']))   $resolvedIps[] = $record['ip'];
+            if (!empty($record['ipv6'])) $resolvedIps[] = $record['ipv6'];
+        }
         if (filter_var($host, FILTER_VALIDATE_IP)) {
             $resolvedIps[] = $host;
         }
+        $resolvedIps = array_values(array_unique($resolvedIps));
         if (empty($resolvedIps)) {
             return response()->json(['message' => 'Could not resolve remote host'], 422);
         }
@@ -174,7 +185,15 @@ public function show($id)
             }
         }
 
-        $response = Http::timeout(10)->withOptions(['allow_redirects' => false])->get($request->file_url);
+        // Pin resolved IP to prevent DNS rebinding (TOCTOU) (#42)
+        $port = $parsedUrl['port'] ?? ($scheme === 'https' ? 443 : 80);
+        $pinnedIp = $resolvedIps[0];
+        $response = Http::timeout(10)->withOptions([
+            'allow_redirects' => false,
+            'curl' => [
+                CURLOPT_RESOLVE => [strtolower($host) . ':' . $port . ':' . $pinnedIp],
+            ],
+        ])->get($request->file_url);
 
         if (!$response->successful()) {
             return response()->json(['message' => 'Failed to fetch image from URL'], 400);

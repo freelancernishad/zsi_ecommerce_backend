@@ -15,27 +15,40 @@ class UserCouponController extends Controller
     public function validateCoupon(Request $request)
     {
         $validator = Validator::make($request->all(), [
-            'coupon_code' => 'required|string|exists:coupons,code',
-            'product_amount' => 'required|numeric|min:0',
-            'product_ids' => 'nullable|array',
+            'coupon_code' => 'required|string|max:64',
+            'product_amount' => 'required|numeric|min:0|max:100000000',
+            'product_ids' => 'nullable|array|max:100',
             'product_ids.*' => 'integer',
+            'items' => 'nullable|array|max:100',
+            'items.*.product_id' => 'required_with:items|integer',
+            'items.*.variant_id' => 'nullable|integer',
+            'items.*.quantity' => 'required_with:items|integer|min:1|max:1000',
         ]);
 
         if ($validator->fails()) {
             return response()->json([
                 'isError' => true,
-                'Message' => 'Invalid coupon code or request data.',
+                'Message' => 'Please enter a valid promo code.',
                 'errors' => $validator->errors()
             ], 422);
         }
 
-        $coupon = Coupon::where('code', $request->coupon_code)->first();
+        $coupon = Coupon::findByCode($request->coupon_code);
 
-        // Check if the coupon is valid (active and within dates)
-        if (!$coupon || !$coupon->is_active || !$coupon->isValid()) {
+        if (!$coupon) {
             return response()->json([
                 'isError' => true,
-                'Message' => 'Coupon is inactive or expired.'
+                'Message' => 'This promo code is not valid.'
+            ], 400);
+        }
+
+        // Same gate as checkout: inactive, blocked legacy codes
+        // (SIHABTEST/TEST94/MAX95), >90% and out-of-window coupons must
+        // never preview as applied only to fail at place-order.
+        if (!$coupon->isValid()) {
+            return response()->json([
+                'isError' => true,
+                'Message' => 'This promo code is not valid.'
             ], 400);
         }
 
@@ -43,8 +56,29 @@ class UserCouponController extends Controller
         if ($coupon->hasUsageLimit()) {
             return response()->json([
                 'isError' => true,
-                'Message' => 'Coupon usage limit has been reached.'
+                'Message' => 'This promo code has reached its redemption limit.'
             ], 400);
+        }
+
+        // Per-user limit (null = unlimited, previous behaviour)
+        if ($coupon->per_user_limit) {
+            try {
+                $limitUserId = auth('api')->id() ?? auth()->id();
+            } catch (\Throwable $e) {
+                $limitUserId = null;
+            }
+            if (!$limitUserId) {
+                return response()->json([
+                    'isError' => true,
+                    'Message' => 'Please sign in to use this promo code.'
+                ], 403);
+            }
+            if ($coupon->hasPerUserLimitReached((int) $limitUserId)) {
+                return response()->json([
+                    'isError' => true,
+                    'Message' => 'You have already used this promo code the maximum number of times.'
+                ], 400);
+            }
         }
 
         $productAmount = (float) $request->product_amount;
@@ -53,7 +87,7 @@ class UserCouponController extends Controller
         if ($coupon->min_amount && $productAmount < $coupon->min_amount) {
             return response()->json([
                 'isError' => true,
-                'Message' => 'Minimum order amount for this coupon is $' . number_format($coupon->min_amount, 2)
+                'Message' => 'Minimum order of $' . number_format($coupon->min_amount, 2) . ' is required to use this promo code.'
             ], 400);
         }
 
@@ -69,14 +103,14 @@ class UserCouponController extends Controller
             if (!$userId) {
                 return response()->json([
                     'isError' => true,
-                    'Message' => 'Please log in to use this coupon.'
+                    'Message' => 'Please sign in to use this promo code.'
                 ], 403);
             }
 
             if (!$userAssociations->contains('item_id', $userId)) {
                 return response()->json([
                     'isError' => true,
-                    'Message' => 'This coupon is not valid for your account.'
+                    'Message' => 'This promo code is not valid for your account.'
                 ], 403);
             }
         }
@@ -90,18 +124,58 @@ class UserCouponController extends Controller
             if ($matchingProducts->count() === 0) {
                 return response()->json([
                     'isError' => true,
-                    'Message' => 'This coupon is only valid for specific products not currently in your selection.'
+                    'Message' => 'This promo code cannot be applied to the items in your cart.'
                 ], 400);
             }
         }
 
+        // H2: for product-restricted coupons the discount base is the
+        // eligible items' subtotal, computed from server prices.
+        $discountBase = $productAmount;
+        if ($request->filled('items')) {
+            $eligibleIds = $productAssociations->count() > 0
+                ? $productAssociations->pluck('item_id')->map(fn ($v) => (int) $v)->all()
+                : null; // unrestricted: every line is eligible, priced server-side
+            $discountBase = 0.0;
+            foreach ((array) $request->input('items') as $line) {
+                $pid = (int) ($line['product_id'] ?? 0);
+                if ($eligibleIds !== null && !in_array($pid, $eligibleIds, true)) {
+                    continue;
+                }
+                $qty = max(1, (int) ($line['quantity'] ?? 1));
+                $unit = 0.0;
+                if (!empty($line['variant_id'])) {
+                    $variant = \App\Models\ProductVariant::where('id', (int) $line['variant_id'])
+                        ->where('product_id', $pid)->first();
+                    if ($variant) {
+                        $unit = (float) (($variant->discount_price ?? 0) > 0 ? $variant->discount_price : $variant->price);
+                    }
+                }
+                if ($unit <= 0) {
+                    $product = \App\Models\Product::find($pid);
+                    if ($product) {
+                        $unit = (float) (($product->sale_price ?? 0) > 0 ? $product->sale_price : $product->price);
+                    }
+                }
+                $discountBase += $unit * $qty;
+            }
+            $discountBase = round($discountBase, 2);
+        }
+
+        if ($coupon->min_amount && $discountBase < (float) $coupon->min_amount) {
+            return response()->json([
+                'isError' => true,
+                'Message' => 'Minimum order of $' . number_format($coupon->min_amount, 2) . ' is required to use this promo code.'
+            ], 400);
+        }
+
         // Calculate discount
-        $discountAmount = $coupon->getDiscountAmount($productAmount);
-        $finalAmount = max(0, $productAmount - $discountAmount);
+        $discountAmount = $coupon->getDiscountAmount($discountBase);
+        $finalAmount = max(0, $discountBase - $discountAmount);
 
         return response()->json([
             'isError' => false,
-            'Message' => 'Coupon applied successfully.',
+            'Message' => 'Promo code applied.',
             'data' => [
                 'id' => $coupon->id,
                 'code' => $coupon->code,
@@ -109,7 +183,7 @@ class UserCouponController extends Controller
                 'value' => $coupon->value,
                 'discount_amount' => round($discountAmount, 2),
                 'final_amount' => round($finalAmount, 2),
-                'original_amount' => $productAmount,
+                'original_amount' => round($discountBase, 2),
             ]
         ], 200);
     }

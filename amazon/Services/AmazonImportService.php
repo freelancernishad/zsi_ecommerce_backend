@@ -159,6 +159,64 @@ class AmazonImportService
     }
 
     /**
+     * Find an existing non-deleted Amazon product in the store that already owns $asinOrUrl
+     * either as its primary amazon_asin or as one of its variant amazon_asins.
+     */
+    public function findExistingProductByAsin(string $asinOrUrl, array $extraVariantAsins = []): ?Product
+    {
+        $asin = strtoupper(trim($this->scraperService->extractAsin($asinOrUrl)));
+        if ($asin === '' && preg_match('/^[A-Z0-9]{10}$/', strtoupper(trim($asinOrUrl)))) {
+            $asin = strtoupper(trim($asinOrUrl));
+        }
+
+        $candidateAsins = array_values(array_unique(array_filter(array_map(
+            static fn ($a) => strtoupper(trim((string) $a)),
+            array_merge($asin !== '' ? [$asin] : [], $extraVariantAsins)
+        ))));
+
+        if (empty($candidateAsins)) {
+            return null;
+        }
+
+        // 1. Direct primary product match
+        if ($asin !== '') {
+            $direct = Product::where('amazon_asin', $asin)->first();
+            if ($direct) {
+                return $direct;
+            }
+        }
+
+        // 2. Existing product that already owns this ASIN (or a sibling ASIN) as a variant
+        $owner = Product::where('is_amazon_product', true)
+            ->whereHas('variants', fn ($q) => $q->whereIn('amazon_asin', $candidateAsins))
+            ->orderBy('id')
+            ->first();
+
+        if ($owner) {
+            return $owner;
+        }
+
+        // 3. Fallback: any candidate ASIN is already a primary product ASIN
+        return Product::whereIn('amazon_asin', $candidateAsins)->orderBy('id')->first();
+    }
+
+    /**
+     * Build a structured duplicate-product info payload with admin & storefront links.
+     */
+    public function formatExistingProductNotice(Product $existing): array
+    {
+        return [
+            'id' => $existing->id,
+            'name' => $existing->name,
+            'slug' => $existing->slug,
+            'sku' => $existing->sku,
+            'amazon_asin' => $existing->amazon_asin,
+            'admin_url' => "/products/view/{$existing->id}",
+            'edit_url' => "/products/edit/{$existing->id}",
+        ];
+    }
+
+    /**
      * Persist an already-normalized Amazon product payload into the local database.
      */
     public function persistNormalizedProduct(
@@ -184,6 +242,12 @@ class AmazonImportService
             throw new Exception("Product details not found or title empty for Amazon item: {$asinOrUrl}");
         }
 
+        $sanitizedMainTitle = app(\App\Services\AmazonVariantTitleResolver::class)
+            ->sanitizeAmazonTitle((string) $amazonData['title']);
+        if ($sanitizedMainTitle !== '') {
+            $amazonData['title'] = $sanitizedMainTitle;
+        }
+
         return DB::transaction(function () use ($asinOrUrl, $amazonData, $profitMarginPercent, $categoryId, $defaultStock, $status, $affiliateTag, $markupType, $fixedMarkupAmount) {
             $asin = $amazonData['asin'] ?? $this->scraperService->extractAsin($asinOrUrl);
             $costPrice = (float) ($amazonData['price'] ?? 0.0);
@@ -202,10 +266,23 @@ class AmazonImportService
                 throw new Exception("Unable to extract a valid price from Amazon for ASIN {$asin}. The product may be out of stock or currently unavailable.");
             }
 
+            $existingAmazonProduct = Product::where('amazon_asin', $asin)->first();
+            // No margin chosen: keep the one saved on the product.
+            $given = $markupType === 'fixed' ? $fixedMarkupAmount : $profitMarginPercent;
+            if ($given == 0 && $existingAmazonProduct && $existingAmazonProduct->sync_markup_value !== null) {
+                $markupType = $existingAmazonProduct->sync_markup_type === 'fixed' ? 'fixed' : 'percentage';
+                $fixedMarkupAmount = $markupType === 'fixed' ? (float) $existingAmazonProduct->sync_markup_value : 0.0;
+                $profitMarginPercent = $markupType === 'fixed' ? 0.0 : (float) $existingAmazonProduct->sync_markup_value;
+            }
+            // The default margin is only for new products. A re-sync keeps the markup saved on the product, also 0 or below.
+            if (!$existingAmazonProduct && (($markupType === 'fixed' && $fixedMarkupAmount <= 0) || ($markupType !== 'fixed' && $profitMarginPercent <= 0))) {
+                $markupType = 'percentage'; $db = \App\Models\SiteSetting::getValue('default_markup_percent', 20);
+                $profitMarginPercent = is_numeric($db) && (float) $db > 0 ? (float) $db : 20.0;
+            }
             if ($markupType === 'fixed') {
-                $salePrice = round($costPrice + $fixedMarkupAmount, 2);
+                $salePrice = round(max(0.01, $costPrice + $fixedMarkupAmount), 2);
             } else {
-                $salePrice = round($costPrice * (1 + ($profitMarginPercent / 100)), 2);
+                $salePrice = round(max(0.01, $costPrice * (1 + ($profitMarginPercent / 100))), 2);
             }
 
             $listCost = (float) ($amazonData['list_price'] ?? 0.0);
@@ -216,8 +293,12 @@ class AmazonImportService
             } else {
                 $originalPrice = $salePrice;
             }
+            // Ensure Regular/Compare-at price is never below Cost (e.g. when store uses negative fixed discount like -$1.00)
+            if ($originalPrice < $costPrice) {
+                $originalPrice = round($costPrice, 2);
+            }
 
-            $existingAmazonProduct = Product::where('amazon_asin', $asin)->first();
+            if (!$existingAmazonProduct) \App\Services\ProductDuplicateGuard::assertNotDuplicate((string) ($amazonData['title'] ?? ''), 'amazon_asin', $asin);
 
             // Preserve existing slug when updating, or generate safe & unique slug
             if ($existingAmazonProduct && !empty($existingAmazonProduct->slug)) {
@@ -237,20 +318,8 @@ class AmazonImportService
                 ?: ($existingAmazonProduct?->category_id)
                 ?: (Category::query()->value('id') ?: 1);
 
-            // Resolve Brand entity if brand name is valid
-            $brandId = $existingAmazonProduct?->brand_id ?: null;
-            $rawBrand = trim((string) ($amazonData['brand'] ?? ''));
-            if ($rawBrand !== '' && !in_array(strtolower($rawBrand), ['generic', 'unknown', 'n/a', 'unbranded'], true)) {
-                $brandName = Str::limit($rawBrand, 180, '');
-                $brandSlug = Str::slug($brandName);
-                if ($brandSlug !== '') {
-                    $brand = Brand::firstOrCreate(
-                        ['slug' => $brandSlug],
-                        ['name' => $brandName, 'status' => 'active']
-                    );
-                    $brandId = $brand->id;
-                }
-            }
+            // Resolve Brand entity from payload (brand/specs/byline/manufacturer) or known-brand title prefix
+            $brandId = $this->resolveBrandId($amazonData, $existingAmazonProduct);
 
             // Build JSON variant options array
             $variantOptions = $this->buildVariantOptions($amazonData);
@@ -280,26 +349,82 @@ class AmazonImportService
                 $realProductStock = max(0, (int)$amazonData['stock']);
             }
 
-            $rating = min(5.0, max(0.0, round((float) ($amazonData['rating'] ?? 0.0), 2)));
-            $reviewCount = max(0, (int) ($amazonData['review_count'] ?? 0));
+            $scrapedRating = min(5.0, max(0.0, round((float) ($amazonData['rating'] ?? 0.0), 2)));
+            $scrapedReviewCount = max(0, (int) ($amazonData['review_count'] ?? 0));
+            // Update rating & review_count from live payload whenever present; preserve existing if scrape omitted them
+            $rating = $scrapedRating > 0 ? $scrapedRating : (float) ($existingAmazonProduct?->imported_rating ?? $existingAmazonProduct?->rating ?? 0.0);
+            $reviewCount = $scrapedReviewCount > 0 ? $scrapedReviewCount : (int) ($existingAmazonProduct?->imported_review_count ?? $existingAmazonProduct?->review_count ?? 0);
 
             $sanitizer = app(\App\Services\AmazonContentSanitizer::class);
             $cleanDescription = $sanitizer->sanitizeDescriptionForProduct(
                 $amazonData['description'] ?? '',
                 (string) ($amazonData['title'] ?? '')
             );
+            // Strip Amazon A+ storefront nav blocks ("From the brand ... Visit the Store ...")
+            $cleanDescription = trim((string) preg_replace(
+                '/<div\b[^>]*>\s*From\s+the\s+brand\b[\s\S]*?Visit\s+the\s+Store[\s\S]*?<\/div>/i',
+                '',
+                $cleanDescription
+            ));
+            $cleanDescription = \App\Services\ProductDescriptionFallback::ensure((string) ($amazonData['title'] ?? ''), $cleanDescription);
+
+            // Build properly spaced short/SEO description (bullet-separated, decoded entities, sentence/word boundary)
+            $plainForShort = (string) preg_replace('/<h[1-6]\b[^>]*>\s*About\s+this\s+item\s*<\/h[1-6]>/i', '', $cleanDescription);
+            $plainForShort = (string) preg_replace('/<\/li>\s*<li\b[^>]*>/i', ' · ', $plainForShort);
+            $plainForShort = (string) preg_replace('/<\/(?:li|p|div|h[1-6]|tr)>/i', ' ', $plainForShort);
+            $plainForShort = (string) preg_replace('/<br\s*\/?>/i', ' ', $plainForShort);
+            $plainForShort = html_entity_decode(html_entity_decode(strip_tags($plainForShort), ENT_QUOTES | ENT_HTML5, 'UTF-8'), ENT_QUOTES | ENT_HTML5, 'UTF-8');
+            $plainForShort = trim((string) preg_replace('/^\s*About\s+this\s+item\s*:?\s*/i', '', $plainForShort));
+            $plainForShort = trim((string) preg_replace('/\s+/', ' ', $plainForShort));
+
+            $truncateAtBoundary = static function (string $text, int $maxLen): string {
+                $clean = trim($text);
+                if (mb_strlen($clean) <= $maxLen) {
+                    return $clean;
+                }
+                $slice = mb_substr($clean, 0, $maxLen);
+                // Prefer ending at a clean sentence boundary if >= 65% of budget
+                if (preg_match('/^(.+[\.\!\?])(?:\s|$)/u', $slice, $sm) && mb_strlen($sm[1]) >= (int) ($maxLen * 0.65)) {
+                    return trim($sm[1]);
+                }
+                // Otherwise end at the last word boundary (never cut mid-word)
+                $lastSpace = mb_strrpos($slice, ' ');
+                if ($lastSpace !== false && $lastSpace >= (int) ($maxLen * 0.5)) {
+                    $slice = mb_substr($slice, 0, $lastSpace);
+                }
+                return rtrim($slice, " \t\n\r\0\x0B,;:-·");
+            };
+
+            $shortDescAuto = $plainForShort !== '' ? $truncateAtBoundary($plainForShort, 160) : null;
+
+            // Sanitize parent product weight so bogus tiny placeholders (e.g. "0.01 oz" on #4611)
+            // are explicitly cleared instead of persisted or carried over from stale DB values.
+            $sanitizedParentWeight = $amazonData['weight'] ?? null;
+            $sanitizedParentWeightUnit = $amazonData['weight_unit'] ?? 'kg';
+            if ($sanitizedParentWeight !== null && is_numeric($sanitizedParentWeight)) {
+                $parentWeightStr = trim((string) $sanitizedParentWeight) . ' ' . $sanitizedParentWeightUnit;
+                $checkedParentWeight = $sanitizer->sanitizeVariantWeight(
+                    $parentWeightStr,
+                    '',
+                    (string) ($amazonData['title'] ?? '')
+                );
+                if ($checkedParentWeight === null) {
+                    $sanitizedParentWeight = null;
+                }
+            }
 
             $productPayload = [
                 'name' => $amazonData['title'],
                 'slug' => $slug,
                 'description' => $cleanDescription,
-                'short_description' => Str::limit(strip_tags($cleanDescription), 160),
+                'short_description' => $shortDescAuto ?? Str::limit($plainForShort, 160),
                 'price' => $salePrice,
                 'original_price' => $originalPrice,
                 'cost_per_item' => $costPrice,
                 'sync_markup_type' => $resolvedMarkupType,
                 'sync_markup_value' => $resolvedMarkupValue,
                 'sku' => $amazonData['sku'] ?? ("AMZ-" . $asin),
+                'barcode' => $amazonData['barcode'] ?? ($existingAmazonProduct?->barcode ?: null),
                 'stock_quantity' => $realProductStock,
                 'category_id' => $targetCategoryId,
                 'brand_id' => $brandId,
@@ -308,8 +433,8 @@ class AmazonImportService
                 'review_count' => $reviewCount,
                 'imported_rating' => $rating,
                 'imported_review_count' => $reviewCount,
-                'weight' => $amazonData['weight'] ?? null,
-                'weight_unit' => $amazonData['weight_unit'] ?? 'kg',
+                'weight' => $sanitizedParentWeight,
+                'weight_unit' => $sanitizedParentWeightUnit,
                 'width' => $amazonData['width'] ?? null,
                 'width_unit' => $amazonData['width_unit'] ?? 'in',
                 'height' => $amazonData['height'] ?? null,
@@ -347,7 +472,7 @@ class AmazonImportService
                         'review_count' => $reviewCount,
                         'imported_rating' => $rating,
                         'imported_review_count' => $reviewCount,
-                        'weight' => $productPayload['weight'] ?? $existingProduct->weight,
+                        'weight' => $productPayload['weight'],
                         'weight_unit' => $productPayload['weight_unit'],
                         'width' => $productPayload['width'] ?? $existingProduct->width,
                         'width_unit' => $productPayload['width_unit'],
@@ -415,6 +540,30 @@ class AmazonImportService
                 }
                 $fallbackProductImage = !empty($amazonData['images'][0]) ? trim((string) $amazonData['images'][0]) : null;
 
+                $hasVariantCol = static function (string $col): bool {
+                    static $cache = [];
+                    $db = (string) config('database.connections.mysql.database', 'default');
+                    $key = $db . ':' . $col;
+                    if (!array_key_exists($key, $cache)) {
+                        try {
+                            $cache[$key] = \Illuminate\Support\Facades\Schema::hasColumn('product_variants', $col);
+                        } catch (\Throwable) {
+                            $cache[$key] = false;
+                        }
+                    }
+                    return $cache[$key];
+                };
+                $hasVariantImagesCol = $hasVariantCol('images');
+                $hasVariantDescriptionCol = $hasVariantCol('description');
+                $hasVariantAplusCol = $hasVariantCol('aplus_description');
+                $hasVariantRatingCol = $hasVariantCol('rating');
+                $hasVariantReviewCountCol = $hasVariantCol('review_count');
+                $hasVariantRatingScopeCol = $hasVariantCol('rating_scope');
+                $hasVariantAvailTextCol = $hasVariantCol('availability_text');
+                $hasVariantWeightCol = $hasVariantCol('weight');
+                $hasVariantDimsCol = $hasVariantCol('dimensions');
+                $hasVariantLastSyncedCol = $hasVariantCol('last_synced_at');
+
                 $keptIds = [];
                 $addedVariants = [];
                 $softDisabledVariants = [];
@@ -423,9 +572,9 @@ class AmazonImportService
                 foreach ($amazonData['variants'] as $v) {
                     $vCost = (float) ($v['price'] ?? $costPrice);
                     if ($markupType === 'fixed') {
-                        $vPrice = round($vCost + $fixedMarkupAmount, 2);
+                        $vPrice = round(max(0.01, $vCost + $fixedMarkupAmount), 2);
                     } else {
-                        $vPrice = round($vCost * (1 + ($profitMarginPercent / 100)), 2);
+                        $vPrice = round(max(0.01, $vCost * (1 + ($profitMarginPercent / 100))), 2);
                     }
                     $vLabel = $v['title'] ?? 'Default Title';
                     $vSku = $v['sku'] ?? ($product->sku . '-' . ($v['id'] ?? Str::random(4)));
@@ -433,11 +582,11 @@ class AmazonImportService
                         ? 0
                         : (isset($v['stock']) && is_numeric($v['stock']) ? max(0, (int)$v['stock']) : $defaultStock);
 
-                    // Never copy a different pack/parent variant's price onto an out-of-stock variant
-                    // when Amazon provides no price (keep 0 so storefront hides price like Amazon).
+                    // Never create a brand-new $0.00 ghost variant when Amazon has no active offer ($vCost <= 0 && $vStock <= 0)
+                    $isNoOfferZeroPrice = ($vCost <= 0 && $vStock <= 0);
                     if ($vPrice <= 0 && $vStock > 0) {
                         $vPrice = $salePrice;
-                    } elseif ($vCost <= 0 && $vStock <= 0) {
+                    } elseif ($isNoOfferZeroPrice) {
                         $vPrice = 0.0;
                     }
 
@@ -459,7 +608,7 @@ class AmazonImportService
 
                     $vOptionVals = !empty($v['attributes']) && is_array($v['attributes'])
                         ? array_values(array_filter(array_map('strval', $v['attributes'])))
-                        : ($isDefaultPlaceholder ? [] : array_map('trim', preg_split('/\s+\/\s+|\s*\|\s*/', (string) $vLabel)));
+                        : ($isDefaultPlaceholder ? [] : array_map('trim', preg_split('/\s+\/\s+|\s+\|\s+/', (string) $vLabel)));
 
                     $rawProductTitle = !empty($v['product_title']) ? trim((string) $v['product_title']) : null;
                     $resolvedTitle = $titleResolver->resolve(
@@ -472,7 +621,33 @@ class AmazonImportService
                         ? Str::limit($resolvedTitle['title'], 500, '')
                         : null;
 
+                    $vImages = [];
+                    if (!empty($v['images']) && is_array($v['images'])) {
+                        foreach ($v['images'] as $gImg) {
+                            $gUrl = is_string($gImg) ? trim($gImg) : '';
+                            if ($gUrl !== '' && str_starts_with($gUrl, 'http')) {
+                                $vImages[] = $gUrl;
+                            }
+                        }
+                    }
+
                     $vImage = !empty($v['image']) ? trim((string) $v['image']) : null;
+                    $isLowResThumb = static fn (?string $u): bool => $u !== null && (bool) preg_match('/_S[XY]\d{2,3}_|_AC_US\d+_/i', $u);
+                    $canonImg = static fn (?string $u): string => $u
+                        ? (string) preg_replace('/\._[^\/.]+_\.(jpg|jpeg|png|webp)$/i', '.$1', strtolower(explode('?', $u)[0]))
+                        : '';
+
+                    // Prefer child-ASIN gallery[0] over stale/parent-inherited or low-res twister swatch thumbnails
+                    if (!empty($vImages) && empty($v['asin_mismatch'])) {
+                        $vImageIsStaleOrThumb = $vImage === null
+                            || $vImage === ''
+                            || $isLowResThumb($vImage)
+                            || ($fallbackProductImage !== null && $vAsin !== $asin && $canonImg($vImage) === $canonImg($fallbackProductImage));
+                        if ($vImageIsStaleOrThumb) {
+                            $vImage = $vImages[0];
+                        }
+                    }
+
                     $sourceImageWasBlank = ($vImage === null || $vImage === '');
                     if ($sourceImageWasBlank) {
                         $vImage = $fallbackProductImage;
@@ -508,6 +683,26 @@ class AmazonImportService
                         }
                     }
 
+                    if (
+                        !empty($vImage)
+                        && str_starts_with((string) $vImage, 'http')
+                        && !$isLowResThumb($vImage)
+                        && !in_array($vImage, $vImages, true)
+                    ) {
+                        $alreadyCanon = false;
+                        $vImageCanon = $canonImg($vImage);
+                        foreach ($vImages as $existingG) {
+                            if ($canonImg($existingG) === $vImageCanon) {
+                                $alreadyCanon = true;
+                                break;
+                            }
+                        }
+                        if (!$alreadyCanon) {
+                            array_unshift($vImages, (string) $vImage);
+                        }
+                    }
+                    $vImages = array_slice(array_values(array_unique($vImages)), 0, 8);
+
                     $payload = [
                         'combination_label' => $vLabel,
                         'title' => $vProductTitle,
@@ -522,6 +717,60 @@ class AmazonImportService
                         'amazon_asin' => $vAsin,
                         'amazon_variant_sku' => $vSku,
                     ];
+                    if ($hasVariantImagesCol) {
+                        $payload['images'] = !empty($vImages) ? $vImages : null;
+                    }
+                    if ($hasVariantDescriptionCol) {
+                        if (!empty($v['asin_mismatch'])) {
+                            // Never retain or copy parent/sibling description on an ASIN-mismatched redirect
+                            $payload['description'] = null;
+                        } elseif (!empty($v['description']) && is_string($v['description'])) {
+                            $vCleanDesc = $sanitizer->sanitizeDescriptionForProduct(
+                                (string) $v['description'],
+                                (string) ($vProductTitle ?: $amazonData['title'] ?? '')
+                            );
+                            if ($vCleanDesc !== '') {
+                                $payload['description'] = $vCleanDesc;
+                            }
+                        }
+                    }
+                    if ($hasVariantAplusCol && !empty($v['aplus_description']) && is_string($v['aplus_description'])) {
+                        $payload['aplus_description'] = trim((string) $v['aplus_description']);
+                    }
+                    if ($hasVariantRatingCol && isset($v['rating']) && is_numeric($v['rating']) && (float) $v['rating'] > 0) {
+                        $payload['rating'] = round((float) $v['rating'], 2);
+                    }
+                    if ($hasVariantReviewCountCol && isset($v['review_count']) && is_numeric($v['review_count'])) {
+                        $payload['review_count'] = max(0, (int) $v['review_count']);
+                    }
+                    if ($hasVariantRatingScopeCol && isset($v['rating_scope']) && in_array($v['rating_scope'], ['variant', 'parent'], true)) {
+                        $payload['rating_scope'] = $v['rating_scope'];
+                    }
+                    if ($hasVariantAvailTextCol && !empty($v['availability_text']) && is_string($v['availability_text'])) {
+                        $payload['availability_text'] = Str::limit(trim((string) $v['availability_text']), 255, '');
+                    }
+                    $sanitizedWeight = null;
+                    if ($hasVariantWeightCol) {
+                        $rawWt = (!empty($v['weight']) && is_string($v['weight'])) ? trim((string) $v['weight']) : null;
+                        $sanitizedWeight = $sanitizer->sanitizeVariantWeight(
+                            $rawWt,
+                            (string) ($vSize ?: $vLabel),
+                            (string) ($vProductTitle ?: $amazonData['title'] ?? '')
+                        );
+                        // Explicitly clear bogus weights (e.g. 0.01 oz clippers #412, 1.12 oz 30-pack pads #391) on resync
+                        $payload['weight'] = $sanitizedWeight !== null ? Str::limit($sanitizedWeight, 64, '') : null;
+                    }
+                    if ($hasVariantDimsCol && !empty($v['dimensions']) && is_string($v['dimensions'])) {
+                        $sanitizedDims = $sanitizer->sanitizeVariantDimensions(
+                            trim((string) $v['dimensions']),
+                            $sanitizedWeight,
+                            (string) ($vProductTitle ?: $amazonData['title'] ?? '')
+                        );
+                        $payload['dimensions'] = $sanitizedDims !== null ? Str::limit($sanitizedDims, 128, '') : null;
+                    }
+                    if ($hasVariantLastSyncedCol && empty($v['preserve_stock_on_error'])) {
+                        $payload['last_synced_at'] = \App\Support\SyncClock::nowForDb();
+                    }
 
                     $matched = null;
                     if (!empty($byAsin[$vAsinKey])) {
@@ -541,6 +790,37 @@ class AmazonImportService
                     }
 
                     if ($matched) {
+                        // Transient scrape failure (503 dogs page / captcha / timeout):
+                        // preserve existing price, stock, and availability instead of falsely marking Out of Stock.
+                        if (!empty($v['preserve_stock_on_error'])) {
+                            $payload['price'] = (float) ($matched->price ?? $payload['price']);
+                            $payload['stock'] = (int) ($matched->stock ?? $matched->available_quantity ?? 0);
+                            $payload['available_quantity'] = $payload['stock'];
+                            if ($hasVariantAvailTextCol && !empty($matched->availability_text)) {
+                                $payload['availability_text'] = $matched->availability_text;
+                            }
+                        } elseif ($isNoOfferZeroPrice) {
+                            // Guard against $0.00 sellable/ghost variants when Amazon has no current offer:
+                            // - If the variant previously had a valid positive price, keep it at stock=0 with its last known price.
+                            // - If it had NO valid price (already $0.00) and still has no Amazon offer, soft-delete it so no $0.00 variant remains.
+                            $existingPrice = (float) ($matched->price ?? 0);
+                            if ($existingPrice > 0) {
+                                $payload['price'] = $existingPrice;
+                                $payload['stock'] = 0;
+                                $payload['available_quantity'] = 0;
+                            } else {
+                                $matched->update(['stock' => 0, 'available_quantity' => 0]);
+                                $matched->delete();
+                                $softDisabledVariants[] = [
+                                    'variant_id' => $matched->id,
+                                    'asin' => $vAsin,
+                                    'sku' => $vSku,
+                                    'label' => $vLabel,
+                                    'reason' => 'no_offer_zero_price_removed',
+                                ];
+                                continue;
+                            }
+                        }
                         if ($rawProductTitle === null && !empty($matched->title) && strcasecmp((string) $matched->title, (string) $product->name) !== 0) {
                             $existingResolved = $titleResolver->resolve(
                                 (string) $matched->title,
@@ -553,19 +833,40 @@ class AmazonImportService
                         if (empty($payload['image']) && !empty($matched->image)) {
                             $payload['image'] = $matched->image;
                         }
+                        if ($hasVariantImagesCol && empty($payload['images']) && !empty($matched->images)) {
+                            $payload['images'] = $matched->images;
+                        }
                         $matched->update($payload);
                         $keptIds[] = $matched->id;
                         $savedVariantId = $matched->id;
                     } else {
-                        $created = ProductVariant::create(array_merge(['product_id' => $product->id], $payload));
-                        $keptIds[] = $created->id;
-                        $savedVariantId = $created->id;
-                        $addedVariants[] = [
-                            'variant_id' => $created->id,
-                            'asin' => $vAsin,
-                            'sku' => $vSku,
-                            'label' => $vLabel,
-                        ];
+                        if ($isNoOfferZeroPrice) {
+                            // Never create a new $0.00 variant when Amazon has no current offer
+                            continue;
+                        }
+                        // If a previously soft-deleted variant comes back in stock with a real price, restore it cleanly
+                        $trashed = ProductVariant::onlyTrashed()
+                            ->where('product_id', $product->id)
+                            ->where(function ($q) use ($vAsinKey, $vSku) {
+                                $q->where('amazon_asin', $vAsinKey)->orWhere('sku', $vSku);
+                            })
+                            ->first();
+                        if ($trashed) {
+                            $trashed->restore();
+                            $trashed->update($payload);
+                            $keptIds[] = $trashed->id;
+                            $savedVariantId = $trashed->id;
+                        } else {
+                            $created = ProductVariant::create(array_merge(['product_id' => $product->id], $payload));
+                            $keptIds[] = $created->id;
+                            $savedVariantId = $created->id;
+                            $addedVariants[] = [
+                                'variant_id' => $created->id,
+                                'asin' => $vAsin,
+                                'sku' => $vSku,
+                                'label' => $vLabel,
+                            ];
+                        }
                     }
                     if (($v['title_sync_status'] ?? null) === 'deferred_budget') {
                         $deferredVariants[] = [
@@ -608,6 +909,17 @@ class AmazonImportService
                     'blank_image_variants' => $blankImageVariants,
                     'deferred_variants' => $deferredVariants,
                 ];
+
+                // Prune orphan option values from variant_options so removed/$0 variants never leave dead buttons
+                $this->pruneOrphanVariantOptions($product);
+
+                // Recompute parent stock_quantity from the actual saved variant stocks
+                // (so preserved stocks from transient 503/captcha errors are reflected on the parent too).
+                $actualVariantStockSum = (int) ProductVariant::where('product_id', $product->id)->sum('stock');
+                if ((int) ($product->stock_quantity ?? 0) !== $actualVariantStockSum) {
+                    $product->stock_quantity = $actualVariantStockSum;
+                    $product->save();
+                }
             }
 
             $product->syncLowestVariantPrice();
@@ -635,7 +947,20 @@ class AmazonImportService
                 $cleanOpt = trim((string) $optName);
                 $cleanVal = trim((string) $val);
                 if (!empty($cleanOpt) && !empty($cleanVal)) {
-                    $optionsCollector[ucfirst($cleanOpt)][$cleanVal] = true;
+                    $optKey = ucfirst($cleanOpt);
+                    $lowerKey = strtolower($cleanVal);
+                    // Deduplicate case-insensitively (e.g. "5 pound (Pack of 1)" vs "5 Pound (Pack of 1)")
+                    // Prefer the version with more uppercase letters (Title Case).
+                    if (!isset($optionsCollector[$optKey][$lowerKey])) {
+                        $optionsCollector[$optKey][$lowerKey] = $cleanVal;
+                    } else {
+                        $existing = $optionsCollector[$optKey][$lowerKey];
+                        $existingUpper = preg_match_all('/[A-Z]/', $existing);
+                        $newUpper = preg_match_all('/[A-Z]/', $cleanVal);
+                        if ($newUpper > $existingUpper) {
+                            $optionsCollector[$optKey][$lowerKey] = $cleanVal;
+                        }
+                    }
                 }
             }
         }
@@ -646,7 +971,7 @@ class AmazonImportService
 
         $formatted = [];
         foreach ($optionsCollector as $optName => $valsMap) {
-            $vals = array_values(array_keys($valsMap));
+            $vals = array_values($valsMap);
             // Sort numeric counts (e.g. 32, 96, 164, 198) or "Size N" labels naturally
             $allNumeric = count($vals) > 1 && collect($vals)->every(fn($v) => is_numeric(trim((string) $v)));
             if ($allNumeric) {
@@ -664,5 +989,154 @@ class AmazonImportService
         }
 
         return $formatted;
+    }
+
+    /**
+     * Prune orphan option values from $product->variant_options so removed/$0 soft-deleted
+     * variants never leave unclickable/dead option buttons on the storefront.
+     */
+    protected function pruneOrphanVariantOptions(Product $product): void
+    {
+        $rawOptions = $product->variant_options;
+        if (!is_array($rawOptions) || empty($rawOptions)) {
+            return;
+        }
+
+        $activeVariants = $product->variants()->get(['combination_label', 'color', 'size']);
+        if ($activeVariants->isEmpty()) {
+            return;
+        }
+
+        $activeTokens = [];
+        foreach ($activeVariants as $av) {
+            foreach ([$av->color, $av->size] as $directVal) {
+                $clean = strtolower(trim((string) $directVal));
+                if ($clean !== '') {
+                    $activeTokens[$clean] = true;
+                }
+            }
+            $label = trim((string) ($av->combination_label ?? ''));
+            if ($label !== '') {
+                $activeTokens[strtolower($label)] = true;
+                foreach (preg_split('/\s+\/\s+|\s+\|\s+/', $label) ?: [] as $seg) {
+                    $segClean = strtolower(trim((string) $seg));
+                    if ($segClean !== '') {
+                        $activeTokens[$segClean] = true;
+                    }
+                }
+            }
+        }
+
+        $pruned = [];
+        foreach ($rawOptions as $group) {
+            if (!is_array($group) || empty($group['name']) || !is_array($group['values'] ?? null)) {
+                continue;
+            }
+            $keptValues = [];
+            foreach ($group['values'] as $val) {
+                $valStr = trim((string) $val);
+                if ($valStr !== '' && isset($activeTokens[strtolower($valStr)])) {
+                    $keptValues[] = $valStr;
+                }
+            }
+            if (!empty($keptValues)) {
+                $pruned[] = [
+                    'name' => $group['name'],
+                    'values' => array_values($keptValues),
+                ];
+            }
+        }
+
+        if ($pruned !== $rawOptions) {
+            $product->update(['variant_options' => !empty($pruned) ? $pruned : null]);
+        }
+    }
+
+    /**
+     * Resolve Brand ID from Amazon payload fields (brand, details, specifications, byline, manufacturer),
+     * falling back to existing product brand_id or longest word-boundary match against existing active brands
+     * at the start of the product title.
+     */
+    public function resolveBrandId(array $amazonData, ?Product $existingProduct = null): ?int
+    {
+        // 1. Explicit Amazon brand (brand / details.brand / specifications['Brand'] / byline)
+        $rawBrand = AmazonCustomScraperService::cleanBrandString((string) ($amazonData['brand'] ?? ''));
+        if ($rawBrand === '') {
+            $rawBrand = AmazonCustomScraperService::extractBrandName($amazonData, false);
+        }
+
+        if ($rawBrand !== '') {
+            $brandName = Str::limit($rawBrand, 180, '');
+            $brandSlug = Str::slug($brandName);
+            if ($brandSlug !== '') {
+                $brand = Brand::firstOrCreate(
+                    ['slug' => $brandSlug],
+                    ['name' => $brandName, 'status' => 'active']
+                );
+                return $brand->id;
+            }
+        }
+
+        // 2. Known active brand matching product title prefix (e.g. "Neutrogena ..." beats
+        //    corporate parent company manufacturer like "Johnson & Johnson")
+        $title = trim((string) ($amazonData['title'] ?? ''));
+        if ($title !== '') {
+            $matchedId = $this->matchExistingBrandFromTitlePrefix($title);
+            if ($matchedId !== null) {
+                return $matchedId;
+            }
+        }
+
+        // 3. Manufacturer fallback when neither explicit brand nor title-prefix brand matched
+        $rawMfg = AmazonCustomScraperService::extractManufacturerName($amazonData);
+        if ($rawMfg !== '') {
+            $mfgName = Str::limit($rawMfg, 180, '');
+            $mfgSlug = Str::slug($mfgName);
+            if ($mfgSlug !== '') {
+                $brand = Brand::firstOrCreate(
+                    ['slug' => $mfgSlug],
+                    ['name' => $mfgName, 'status' => 'active']
+                );
+                return $brand->id;
+            }
+        }
+
+        // 4. Preserve existing product brand_id if present
+        if ($existingProduct && !empty($existingProduct->brand_id)) {
+            return (int) $existingProduct->brand_id;
+        }
+
+        return null;
+    }
+
+    protected function matchExistingBrandFromTitlePrefix(string $title): ?int
+    {
+        static $cachedBrands = null;
+        if ($cachedBrands === null) {
+            try {
+                $cachedBrands = Brand::query()
+                    ->where('status', 'active')
+                    ->get(['id', 'name'])
+                    ->filter(fn($b) => mb_strlen(trim((string) $b->name)) >= 3)
+                    ->sortByDesc(fn($b) => mb_strlen(trim((string) $b->name)))
+                    ->values()
+                    ->all();
+            } catch (\Throwable) {
+                $cachedBrands = [];
+            }
+        }
+
+        foreach ($cachedBrands as $brand) {
+            $name = trim((string) $brand->name);
+            if ($name === '') {
+                continue;
+            }
+            $pattern = '/^' . preg_quote($name, '/') . '(?=$|[\s,\-–—:|\(\)\/™®])/iu';
+            if (preg_match($pattern, $title)) {
+                return (int) $brand->id;
+            }
+        }
+
+        return null;
     }
 }

@@ -6,10 +6,11 @@ use App\Http\Controllers\Common\SupportAndConnect\Admin\AdminSupportTicketApiCon
 use App\Http\Middleware\AuthenticateAdmin;
 
 Route::prefix('admin')->group(function () {
-    Route::middleware(AuthenticateAdmin::class)->group(function () {
+    Route::middleware([AuthenticateAdmin::class, 'admin.role:admin,super_admin'])->group(function () {
 
         // Support ticket routes
         Route::get('/support/stats', [AdminSupportTicketApiController::class, 'stats']);
+        Route::get('/support/export', [AdminSupportTicketApiController::class, 'exportCsv']);
         Route::get('/support', [AdminSupportTicketApiController::class, 'index']);
         Route::get('/support/{ticket}', [AdminSupportTicketApiController::class, 'show']);
         Route::post('/support/{ticket}/reply', [AdminSupportTicketApiController::class, 'reply']);

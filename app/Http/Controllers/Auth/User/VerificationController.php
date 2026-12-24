@@ -6,6 +6,7 @@ use App\Models\User;
 use App\Mail\VerifyEmail;
 use Illuminate\Support\Str;
 
+use App\Support\AuthCookie;
 use Illuminate\Http\Request;
 use App\Mail\OtpNotification;
 use Illuminate\Routing\Controller;
@@ -27,15 +28,23 @@ class VerificationController extends Controller
     public function verifyEmail(Request $request, $hash)
     {
         // Find the user by the hash
-        $user = User::where('email_verification_hash', $hash)->first();
+        $user = User::where('email_verification_hash', hash('sha256', (string) $hash))->first();
 
         if (!$user) {
             return response()->json(['error' => 'Invalid or expired verification link.'], 400);
+        }
+        $sentAt = $user->email_verification_sent_at ?? null;
+        if (!$sentAt || \Illuminate\Support\Carbon::parse($sentAt)->lt(now()->subHours(48))) {
+            $user->email_verification_hash = null;
+            $user->email_verification_sent_at = null;
+            $user->save();
+            return response()->json(['error' => 'Verification link has expired. Please request a new one.'], 400);
         }
 
         // Check if the email is already verified
         if ($user->hasVerifiedEmail()) {
             $user->email_verification_hash = null;
+            $user->email_verification_sent_at = null;
             $user->save();
 
             return response()->json([
@@ -46,6 +55,7 @@ class VerificationController extends Controller
         // If not verified, verify the user's email and invalidate one-time hash
         $user->markEmailAsVerified();
         $user->email_verification_hash = null;
+        $user->email_verification_sent_at = null;
         $user->save();
 
         // Generate a new token for the user after verification
@@ -54,7 +64,7 @@ class VerificationController extends Controller
             'tenant_db' => \App\Services\TenantDatabaseManager::currentDatabase(),
         ])->fromUser($user);
 
-        return response()->json([
+        return AuthCookie::attachFresh(response()->json([
             'message' => 'Email verified successfully.',
             'user' => [
                 'email' => $user->email,
@@ -63,8 +73,7 @@ class VerificationController extends Controller
                 'step' => $user->step,
                 'email_verified' => true,
             ],
-            'token' => $token
-        ], 200);
+        ], 200), 'user_token', $token, AuthCookie::userMinutes());
     }
 
 
@@ -72,51 +81,65 @@ class VerificationController extends Controller
 
     public function verifyOtp(VerifyOtpRequest $request)
     {
-
-
         $AuthUser = Auth::user();
-        if (!$AuthUser) {
-            return response()->json(['error' => 'Unauthorized'], 401);
+        $user = $AuthUser
+            ? User::find($AuthUser->id)
+            : User::where('email', strtolower(trim((string) $request->input('email'))))->first();
+
+        // Generic error: unknown email, wrong purpose, expired and wrong
+        // code are indistinguishable (no account enumeration).
+        if (!$user || ($user->otp_purpose ?? null) !== 'email_verification'
+            || !$user->otp || !$user->otp_expires_at || $user->otp_expires_at < now()) {
+            return response()->json(['error' => 'Invalid or expired OTP'], 400);
+        }
+        if ($user->is_blocked || !$user->is_active) {
+            return response()->json(['error' => 'Invalid or expired OTP'], 400);
         }
 
-        // Find the user by ID
-        $user = User::find($AuthUser->id);
-
-        // Check if the OTP has expired
-        if ($user->otp_expires_at < now()) {
-            return response()->json(['error' => 'OTP has expired'], 400);
+        $attemptKey = 'verify_otp_attempts:' . strtolower((string) $user->email);
+        $attempts = (int) \Illuminate\Support\Facades\Cache::get($attemptKey, 0);
+        if ($attempts >= 5) {
+            $user->otp = null;
+            $user->otp_expires_at = null;
+            $user->otp_purpose = null;
+            $user->save();
+            \Illuminate\Support\Facades\Cache::forget($attemptKey);
+            return response()->json(['error' => 'Too many invalid attempts. Please request a new OTP.'], 429);
         }
 
         // Check if the provided OTP matches the stored OTP
         if (Hash::check($request->otp, $user->otp)) {
+            \Illuminate\Support\Facades\Cache::forget($attemptKey);
+            // One-time: burn the OTP in every branch (already-verified too),
+            // so it can never be replayed as a login code.
+            $user->otp = null;
+            $user->otp_expires_at = null;
+            $user->otp_purpose = null;
+            $user->save();
+            $claims = [
+                'guard' => 'user',
+                'tenant_db' => \App\Services\TenantDatabaseManager::currentDatabase(),
+            ];
             // Check if the email is already verified
             if ($user->hasVerifiedEmail()) {
-                // Generate a new token for the user
-                $token = JWTAuth::fromUser($user);
+                $token = JWTAuth::customClaims($claims)->fromUser($user);
 
-                return response()->json([
+                return AuthCookie::attachFresh(response()->json([
                     'message' => 'Email already verified.',
                     'user' => [
                         'email' => $user->email,
                         'name' => $user->name,
                         'username' => $user->username,
                         'step' => $user->step,
-                        'email_verified' => true, // Email was already verified
+                        'email_verified' => true,
                     ],
-                    'token' => $token // Return the new token
-                ], 200);
+                ], 200), 'user_token', $token, AuthCookie::userMinutes());
             }
 
-            // If not verified, verify the user's email
             $user->markEmailAsVerified();
-
-            // Clear the OTP from the user model
-            $user->otp = null;
-            $user->otp_expires_at = null; // Clear expiration time
             $user->save();
 
-            // Generate a new token for the user after verification
-            $token = JWTAuth::fromUser($user);
+            $token = JWTAuth::customClaims($claims)->fromUser($user);
 
 
             NotificationHelper::sendUserNotification(
@@ -132,7 +155,7 @@ class VerificationController extends Controller
             );
 
 
-            return response()->json([
+            return AuthCookie::attachFresh(response()->json([
                 'message' => 'Email verified successfully.',
                 'user' => [
                     'email' => $user->email,
@@ -141,10 +164,10 @@ class VerificationController extends Controller
                     'step' => $user->step,
                     'email_verified' => true, // Email was verified
                 ],
-                'token' => $token // Return the new token
-            ], 200);
+            ], 200), 'user_token', $token, AuthCookie::userMinutes());
         }
 
+        \Illuminate\Support\Facades\Cache::put($attemptKey, $attempts + 1, now()->addMinutes(15));
         return response()->json(['error' => 'Invalid OTP'], 400);
     }
 
@@ -154,25 +177,28 @@ class VerificationController extends Controller
     {
 
         // Find the user by email
-        $user = User::where('email', $request->email)->first();
+        $user = User::where('email', strtolower(trim((string) $request->email)))->first();
 
         // Check if the user exists and if the email is not already verified
         if (!$user || $user->hasVerifiedEmail()) {
-            return response()->json(['message' => 'Email is either already verified or user does not exist.'], 400);
+            return response()->json(['message' => 'If an account exists with that email and is not verified, a verification link has been sent.'], 200);
         }
 
         // Generate a new verification token
-        $verificationToken = Str::random(60); // Generate a unique token
-        $user->email_verification_hash = $verificationToken;
+        $verificationToken = Str::random(60);
+        $user->email_verification_hash = hash('sha256', $verificationToken);
+        $user->email_verification_sent_at = now();
         $user->save();
 
-        // Build the new verification URL
-        $verify_url = $request->verify_url;
+        // Build the new verification URL — always force store host (#61b)
+        $branding = \App\Providers\AppServiceProvider::resolveEmailBranding();
+        $storeUrl = rtrim((string) ($branding['storeUrl'] ?? config('app.frontend_url', 'http://localhost:3000')), '/');
+        $verify_url = $storeUrl . \App\Support\SafeUrl::safePath($request->verify_url);
 
         // Resend the verification email
-        Mail::to($user->email)->send(new VerifyEmail($user, $verify_url));
+        Mail::to($user->email)->send(new VerifyEmail($user, $verify_url, $verificationToken));
     //    return response()->json($emailstatus);
-        return response()->json(['message' => 'Verification link has been sent.'], 200);
+        return response()->json(['message' => 'If an account exists with that email and is not verified, a verification link has been sent.'], 200);
     }
 
 
@@ -180,28 +206,24 @@ class VerificationController extends Controller
     {
 
         $AuthUser = Auth::user();
-        if (!$AuthUser) {
-            return response()->json(['error' => 'Unauthorized'], 401);
-        }
-
-        // Find the user by ID
-        $user = User::find($AuthUser->id);
-
-        // Check if the user exists and if the email is not already verified
+        $user = $AuthUser
+            ? User::find($AuthUser->id)
+            : User::where('email', strtolower(trim((string) $request->input('email'))))->first();
         if (!$user || $user->hasVerifiedEmail()) {
-            return response()->json(['message' => 'Email is either already verified or user does not exist.'], 400);
+            return response()->json(['message' => 'If an account exists with that email and is not verified, a new OTP has been sent.'], 200);
         }
 
         // Generate a new 6-digit numeric OTP
-        $otp = random_int(100000, 999999); // Generates a random integer between 100000 and 999999
-        $user->otp = Hash::make($otp); // Store hashed OTP
-        $user->otp_expires_at = now()->addMinutes(5); // Set expiration time
+        $otp = random_int(100000, 999999);
+        $user->otp = Hash::make($otp);
+        $user->otp_expires_at = now()->addMinutes(5);
+        $user->otp_purpose = 'email_verification';
         $user->save();
 
         // Send the new OTP via email
         Mail::to($user->email)->send(new OtpNotification($otp));
 
-        return response()->json(['message' => 'A new OTP has been sent to your email.'], 200);
+        return response()->json(['message' => 'If an account exists with that email and is not verified, a new OTP has been sent.'], 200);
     }
 
 

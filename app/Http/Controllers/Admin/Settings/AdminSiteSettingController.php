@@ -12,6 +12,37 @@ use Illuminate\Support\Str;
 
 class AdminSiteSettingController extends Controller
 {
+    private const SECRET_KEY_PATTERN = '/(password|passwd|secret|credential|access_key|api_key|app_key|private|token|webhook|bearer|signature|auth_key|signing_key|encryption_key|license_key)/i';
+
+    // F4: Identifiers / public keys that must stay visible in the admin UI.
+    private const NON_SECRET_KEYS = [
+        'stripe_publishable_key',
+        'recaptcha_site_key',
+        'aws_access_key_id',
+        'apple_key_id',
+        'apple_team_id',
+        'google_client_id',
+        'apple_client_id',
+        'paypal_client_id',
+    ];
+
+    private static function isSecretKey(string $key): bool
+    {
+        $k = strtolower(trim($key));
+        if (in_array($k, self::NON_SECRET_KEYS, true)) {
+            return false;
+        }
+        // Non-secret suffixes (webhook_url, token_expiry, *_enabled, ...) stay
+        // visible unless the name itself says secret/credential/private/etc.
+        if (
+            preg_match('/(_url|_uri|_expiry|_expires_at|_ttl|_enabled|_mode)$/', $k)
+            && !preg_match('/(secret|password|passwd|credential|bearer|private|access_key)/', $k)
+        ) {
+            return false;
+        }
+        return preg_match(self::SECRET_KEY_PATTERN, $k) === 1;
+    }
+
     private const EMAIL_SETTING_MAP = [
         'mail_mailer' => 'MAIL_MAILER',
         'mail_host' => 'MAIL_HOST',
@@ -32,7 +63,7 @@ class AdminSiteSettingController extends Controller
     {
         $settings = SiteSetting::where('group', $group)->get();
         
-        // Transform to key-value object for easier frontend consumption
+        // Transform to key-value object for easier frontend consumption, masking secrets (F4)
         $formattedSettings = [];
         foreach ($settings as $setting) {
             if ($group === 'walmart' && in_array($setting->key, [
@@ -42,6 +73,10 @@ class AdminSiteSettingController extends Controller
                 'walmart_api_key',
             ], true)) {
                 $formattedSettings['has_' . str_replace('walmart_', '', $setting->key)] = !empty($setting->value);
+                continue;
+            }
+            if (self::isSecretKey((string) $setting->key)) {
+                $formattedSettings['has_' . $setting->key] = !empty($setting->value);
                 continue;
             }
             $formattedSettings[$setting->key] = $setting->value;
@@ -60,6 +95,13 @@ class AdminSiteSettingController extends Controller
                 ->pluck('value', 'key');
 
             foreach (self::EMAIL_SETTING_MAP as $siteKey => $sysKey) {
+                if (self::isSecretKey($siteKey)) {
+                    if (!array_key_exists('has_' . $siteKey, $formattedSettings)) {
+                        $fallback = $systemEmailSettings->get($sysKey);
+                        $formattedSettings['has_' . $siteKey] = $fallback !== null && (string) $fallback !== '';
+                    }
+                    continue;
+                }
                 $current = $formattedSettings[$siteKey] ?? null;
                 if ($current === null || trim((string) $current) === '') {
                     $fallback = $systemEmailSettings->get($sysKey);
@@ -85,10 +127,55 @@ class AdminSiteSettingController extends Controller
      */
     public function update(Request $request)
     {
-        $settingsData = $request->input('settings', []);
+        $settingsData = $request->input('settings');
         $group = $request->input('group', 'general');
 
+        if (!is_array($settingsData) || !is_string($group) || trim($group) === '' || strlen($group) > 100) {
+            return response()->json([
+                'success' => false,
+                'message' => 'Invalid settings payload or group.',
+            ], 422);
+        }
+
+        // #38: never persist placeholder example or malformed Apple redirect URI.
+        if (is_array($settingsData) && array_key_exists('apple_redirect_uri', $settingsData)) {
+            $redirectUri = trim((string) ($settingsData['apple_redirect_uri'] ?? ''));
+            $settingsData['apple_redirect_uri'] = $redirectUri;
+
+            if ($redirectUri !== '') {
+                $parts = parse_url($redirectUri);
+                $host = strtolower((string) ($parts['host'] ?? ''));
+                $isPlaceholder = $host === 'your-storefront-domain.example'
+                    || str_ends_with($host, '.example')
+                    || str_contains($host, 'your-storefront-domain');
+                $isValid = filter_var($redirectUri, FILTER_VALIDATE_URL) !== false
+                    && ($parts['scheme'] ?? '') === 'https'
+                    && $host !== ''
+                    && $host !== 'localhost'
+                    && !$isPlaceholder
+                    && ($parts['path'] ?? '') === '/callback'
+                    && empty($parts['query'])
+                    && empty($parts['fragment'])
+                    && empty($parts['user'])
+                    && empty($parts['pass']);
+
+                if (!$isValid) {
+                    return response()->json([
+                        'success' => false,
+                        'message' => 'Apple redirect URL is invalid. Leave it empty or enter https://<store-domain>/callback.',
+                        'errors' => [
+                            'apple_redirect_uri' => ['Redirect URL must be empty or exactly https://<store-domain>/callback (no example/placeholder domain, no query or hash).'],
+                        ],
+                    ], 422);
+                }
+            }
+        }
+
         foreach ($settingsData as $key => $value) {
+            // F4: Never overwrite stored secrets with blank values when masking is active
+            if (self::isSecretKey((string) $key) && trim((string) ($value ?? '')) === '') {
+                continue;
+            }
             SiteSetting::updateOrCreate(
                 ['key' => $key],
                 ['value' => $value, 'group' => $group]
@@ -98,6 +185,9 @@ class AdminSiteSettingController extends Controller
         if ($group === 'email') {
             foreach (self::EMAIL_SETTING_MAP as $siteKey => $sysKey) {
                 if (array_key_exists($siteKey, $settingsData)) {
+                    if (self::isSecretKey($siteKey) && trim((string) ($settingsData[$siteKey] ?? '')) === '') {
+                        continue;
+                    }
                     SystemSetting::updateOrCreate(
                         ['key' => $sysKey],
                         ['value' => (string) ($settingsData[$siteKey] ?? '')]
@@ -133,6 +223,12 @@ class AdminSiteSettingController extends Controller
                 }
             }
         }
+
+        if (in_array($group, ['sitemap', 'robots'], true)) {
+            app(\App\Services\TenantSitemapService::class)->clearCache();
+        }
+
+        app(\App\Services\FrontendRevalidateService::class)->revalidate('settings');
 
         return response()->json([
             'success' => true,

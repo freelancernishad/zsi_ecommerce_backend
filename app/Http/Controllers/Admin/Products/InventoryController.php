@@ -170,7 +170,7 @@ class InventoryController extends Controller
             fputcsv($file, ['Variant ID', 'Product Name', 'Variant Combination', 'SKU', 'Barcode', 'Available Stock', 'Price']);
 
             foreach ($variants as $v) {
-                fputcsv($file, [
+                fputcsv($file, array_map([\App\Services\HtmlSanitizer::class, 'csvCell'], [
                     $v->id,
                     $v->product->name ?? 'N/A',
                     $v->combination_label ?? 'Default',
@@ -178,7 +178,7 @@ class InventoryController extends Controller
                     $v->sku ?? ('BAR-' . sprintf('%06d', $v->id)),
                     $v->available_quantity ?? 0,
                     $v->price ?? 0.00,
-                ]);
+                ]));
             }
             fclose($file);
         };

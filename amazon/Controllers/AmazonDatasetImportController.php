@@ -187,7 +187,7 @@ class AmazonDatasetImportController extends Controller
             'profit_margin_percent' => 'nullable|numeric|min:-99',
             'markup_type' => 'nullable|string|in:percentage,fixed',
             'fixed_markup_amount' => 'nullable|numeric',
-            'category_id' => 'nullable|exists:categories,id',
+            'category_id' => 'required|exists:categories,id',
             'default_stock' => 'nullable|integer|min:1',
             'status' => 'nullable|string|in:published,draft',
         ]);

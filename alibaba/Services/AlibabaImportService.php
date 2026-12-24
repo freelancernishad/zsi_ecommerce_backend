@@ -29,13 +29,22 @@ class AlibabaImportService
         string $markupType = 'percentage'
     ): Product {
         $cfg = $this->authService->getConfiguration();
-        $margin = $profitMarginPercent ?? $cfg['default_profit_margin'];
         $resolvedMarkupType = in_array($markupType, ['percentage', 'fixed'], true) ? $markupType : 'percentage';
         $stockFallback = $defaultStock ?? $cfg['default_stock'];
         $productStatus = in_array($status, ['published', 'draft'], true) ? $status : 'published';
 
         $detail = $this->alibabaService->getProductDetail($productIdOrUrl);
         $alibabaId = (string) $detail['product_id'];
+
+        // Without a chosen margin, importing again keeps the markup saved on the product, also 0 or below.
+        $saved = $profitMarginPercent === null ? Product::where('alibaba_product_id', $alibabaId)->first() : null;
+        if ($saved && $saved->sync_markup_value !== null) {
+            $margin = (float) $saved->sync_markup_value;
+            $resolvedMarkupType = $saved->sync_markup_type === 'fixed' ? 'fixed' : 'percentage';
+        } else {
+            $margin = $profitMarginPercent ?? $cfg['default_profit_margin'];
+            $margin = is_numeric($margin) && (float) $margin > 0 ? (float) $margin : 25.0;
+        }
 
         return DB::transaction(function () use ($detail, $alibabaId, $margin, $resolvedMarkupType, $categoryId, $stockFallback, $productStatus) {
             $basePrice = (float) ($detail['price'] ?? 0);
@@ -44,6 +53,8 @@ class AlibabaImportService
 
             $product = Product::where('alibaba_product_id', $alibabaId)->first();
             $isNew = !$product;
+            if ($isNew) \App\Services\ProductDuplicateGuard::assertNotDuplicate((string) ($detail['title'] ?? ''), 'alibaba_product_id', $alibabaId);
+            if (\App\Services\ProductDuplicateGuard::isPlaceholderName($detail['title'] ?? '') || $sellingPrice <= 0) $productStatus = 'draft';
 
             if ($isNew) {
                 $product = new Product();
@@ -51,11 +62,14 @@ class AlibabaImportService
                 $product->sku = 'ALB-' . $alibabaId;
             }
 
-            $description = (string) ($detail['description'] ?? '');
+            $description = \App\Services\ProductDescriptionFallback::ensure((string) ($detail['title'] ?? ''),
+                (strlen(trim(strip_tags((string) ($detail['description'] ?? '')))) >= 30 || $isNew) ? ($detail['description'] ?? '') : $product->description);
+            $cleanDescText = preg_replace('/<(style|script)\b[^>]*>.*?<\/\1>/is', ' ', $description) ?? $description;
+            $cleanDescText = trim(preg_replace('/\s+/', ' ', html_entity_decode(strip_tags($cleanDescText), ENT_QUOTES | ENT_HTML5, 'UTF-8')) ?? '');
             $product->fill([
                 'name' => Str::limit((string) ($detail['title'] ?? 'Alibaba Product #' . $alibabaId), 240),
                 'description' => $description,
-                'short_description' => Str::limit(strip_tags($description), 250),
+                'short_description' => Str::limit($cleanDescText, 250),
                 'cost_per_item' => $basePrice,
                 'supplier_shipping_cost' => round((float) ($detail['shipping_fee'] ?? 0), 2),
                 'sync_markup_type' => $resolvedMarkupType,
@@ -121,6 +135,9 @@ class AlibabaImportService
                     'stock' => $stockQty,
                     'available_quantity' => $stockQty,
                 ]);
+            } elseif ($product->variants()->count() === 1) {
+                // One option only: it must follow the product, or its old price and stock win below.
+                $product->variants()->first()->update(['price' => $sellingPrice, 'stock' => $stockQty, 'available_quantity' => $stockQty]);
             }
 
             if (method_exists($product, 'syncLowestVariantPrice')) {
@@ -179,9 +196,9 @@ class AlibabaImportService
             return 0.0;
         }
         if ($markupType === 'fixed') {
-            return round(max(0, $basePrice + $marginValue), 2);
+            return round(max(0.01, $basePrice + $marginValue), 2);
         }
-        return round(max(0, $basePrice * (1 + ($marginValue / 100))), 2);
+        return round(max(0.01, $basePrice * (1 + ($marginValue / 100))), 2);
     }
 
     protected function generateUniqueSlug(string $title): string

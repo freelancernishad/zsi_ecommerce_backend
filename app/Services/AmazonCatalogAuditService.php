@@ -68,9 +68,9 @@ class AmazonCatalogAuditService
         if ($cost > 0 && $price > 0 && $price < $cost) {
             $issues[] = [
                 'code' => 'negative_margin',
-                'severity' => 'info',
+                'severity' => 'warning',
                 'message' => sprintf(
-                    'Intentional negative margin: price $%.2f is below cost $%.2f (actual diff -$%.2f).',
+                    'Below-cost price: price $%.2f is below cost $%.2f (actual diff -$%.2f).',
                     $price,
                     $cost,
                     $cost - $price

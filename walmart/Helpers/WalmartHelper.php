@@ -236,10 +236,10 @@ class WalmartHelper
             return null;
         }
 
+        // The markup is used as given, also 0 or negative. New imports choose their own default.
         $retail = $markupType === 'fixed'
             ? ($cost + $markupValue)
             : ($cost * (1 + ($markupValue / 100)));
-
         return max(0.01, round($retail, 2));
     }
 

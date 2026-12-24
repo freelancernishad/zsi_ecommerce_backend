@@ -44,7 +44,10 @@ class ApiResponse
         // Initialize the formatted response structure
         $formattedResponse = [
             'data' => $this->extractData($responseData),
-            'Message' => $responseData['message'] ?? $responseData['data']['message'] ?? $errorMessage,
+            'message' => $responseData['message'] ?? (is_array($responseData['data'] ?? null) ? ($responseData['data']['message'] ?? null) : null) ?? $errorMessage,
+            'Message' => $responseData['message'] ?? (is_array($responseData['data'] ?? null) ? ($responseData['data']['message'] ?? null) : null) ?? $errorMessage,
+            'success' => $responseData['success'] ?? ($statusCode < 400),
+            'errors' => $responseData['errors'] ?? null,
             'isError' => false,
             'error' => null,
             'status_code' => $statusCode,
@@ -146,7 +149,9 @@ class ApiResponse
             return $responseData;
         }
 
-        // If the response has a 'data' key (and isn't a paginator), return the sub-data
+        if (isset($responseData['segments']) || isset($responseData['errors'])) {
+            return $responseData;
+        }
         if (isset($responseData['data'])) {
             return $responseData['data'];
         }
@@ -207,9 +212,12 @@ class ApiResponse
             return $errors[0][0] ?? 'An error occurred';
         }
 
-        // Check if the response contains a 'message' key
-        if (isset($responseData['message']) && is_string($responseData['message'])) {
+        // Check if the response contains a 'message' or 'Message' key
+        if (isset($responseData['message']) && is_string($responseData['message']) && trim($responseData['message']) !== '') {
             return $responseData['message'];
+        }
+        if (isset($responseData['Message']) && is_string($responseData['Message']) && trim($responseData['Message']) !== '') {
+            return $responseData['Message'];
         }
 
         // Check if the response contains an 'error_description' key (common in OAuth2 errors)

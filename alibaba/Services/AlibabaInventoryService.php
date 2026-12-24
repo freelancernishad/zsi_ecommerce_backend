@@ -3,6 +3,8 @@
 namespace Alibaba\Services;
 
 use App\Models\Product;
+use App\Models\ProductImage;
+use App\Services\InventorySyncService;
 use Throwable;
 
 class AlibabaInventoryService
@@ -33,6 +35,7 @@ class AlibabaInventoryService
         $margin = $product->sync_markup_value !== null
             ? (float) $product->sync_markup_value
             : ($markupPercent ?? $cfg['default_profit_margin']);
+        $margin = (float) $margin;
 
         try {
             $live = $this->alibabaService->getLivePriceAndStock((string) $product->alibaba_product_id);
@@ -44,8 +47,8 @@ class AlibabaInventoryService
                     return 0.0;
                 }
                 return $markupType === 'fixed'
-                    ? round(max(0, $cost + $margin), 2)
-                    : round(max(0, $cost * (1 + ($margin / 100))), 2);
+                    ? round(max(0.01, $cost + $margin), 2)
+                    : round(max(0.01, $cost * (1 + ($margin / 100))), 2);
             };
 
             if ($costPrice > 0) {
@@ -56,7 +59,31 @@ class AlibabaInventoryService
                 $product->supplier_shipping_cost = round((float) $live['shipping_fee'], 2);
             }
 
-            // Update per-variant live stock & price
+            // Sync missing product gallery images (including newly discovered SKU images)
+            $liveImages = array_values(array_filter(array_map('strval', (array) ($live['images'] ?? []))));
+            $imagesUpdated = 0;
+            if (!empty($liveImages)) {
+                $existingPaths = ProductImage::where('product_id', $product->id)
+                    ->pluck('image_path')
+                    ->all();
+                $hasPrimary = ProductImage::where('product_id', $product->id)
+                    ->where('is_primary', true)
+                    ->exists();
+                foreach ($liveImages as $idx => $imgUrl) {
+                    if ($imgUrl !== '' && !in_array($imgUrl, $existingPaths, true)) {
+                        ProductImage::create([
+                            'product_id' => $product->id,
+                            'image_path' => $imgUrl,
+                            'is_primary' => !$hasPrimary && $idx === 0,
+                        ]);
+                        $existingPaths[] = $imgUrl;
+                        $hasPrimary = true;
+                        $imagesUpdated++;
+                    }
+                }
+            }
+
+            // Update per-variant live stock, price, and repair/update variant image
             $variantMap = [];
             foreach ((array) ($live['variants'] ?? []) as $v) {
                 if (!empty($v['sku_id'])) {
@@ -64,6 +91,7 @@ class AlibabaInventoryService
                 }
             }
 
+            $variantImagesUpdated = 0;
             if (!empty($variantMap)) {
                 $product->loadMissing('variants');
                 foreach ($product->variants as $variant) {
@@ -76,6 +104,14 @@ class AlibabaInventoryService
                         if (isset($vData['shipping_fee'])) {
                             $variant->supplier_shipping_cost = round((float) $vData['shipping_fee'], 2);
                         }
+                        $vImage = trim((string) ($vData['image'] ?? ''));
+                        $hasSkuImage = !empty($vData['has_sku_image']);
+                        if ($vImage !== '') {
+                            if (($hasSkuImage && $variant->image !== $vImage) || empty($variant->image)) {
+                                $variant->image = $vImage;
+                                $variantImagesUpdated++;
+                            }
+                        }
                         $vStock = max(0, (int) ($vData['stock'] ?? 0));
                         $variant->stock = $vStock;
                         $variant->available_quantity = $vStock;
@@ -86,6 +122,17 @@ class AlibabaInventoryService
 
             $product->stock_quantity = $newStock;
             $product->alibaba_synced_at = now();
+            if (!empty($product->supplier_unavailable_at)) {
+                // Supplier has it again: clear stamp and restore listing.
+                if (Product::hasSupplierUnavailableColumns()) {
+                    $product->supplier_unavailable_at = null;
+                    $product->supplier_unavailable_supplier = null;
+                    $product->supplier_unavailable_reason = null;
+                }
+                if ($product->status === 'draft' && (float) $product->price > 0) {
+                    $product->status = 'published';
+                }
+            }
             $product->save();
 
             return [
@@ -95,8 +142,18 @@ class AlibabaInventoryService
                 'product_id' => $product->id,
                 'price' => $product->price,
                 'stock' => $product->stock_quantity,
+                'images_added' => $imagesUpdated,
+                'variant_images_updated' => $variantImagesUpdated,
             ];
         } catch (Throwable $e) {
+            if (InventorySyncService::isDefinitiveSupplierRemoved($e->getMessage(), (int) $e->getCode() ?: null)) {
+                return app(InventorySyncService::class)->handleSupplierRemoved(
+                    $product,
+                    'alibaba',
+                    (string) $product->alibaba_product_id,
+                    $e->getMessage()
+                ) + ['synced' => false, 'supplier' => 'alibaba'];
+            }
             return [
                 'status' => 'failed',
                 'synced' => false,

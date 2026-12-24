@@ -75,7 +75,7 @@ class PageController extends Controller
         $page = Page::create([
             'title' => $request->title,
             'slug' => $slug,
-            'content' => $request->content,
+            'content' => \App\Services\HtmlSanitizer::clean($request->content),
             'banner_image' => $bannerPath,
             'meta_title' => $request->meta_title,
             'meta_description' => $request->meta_description,
@@ -118,7 +118,7 @@ class PageController extends Controller
         $data = [
             'title' => $request->title,
             'slug' => $request->slug,
-            'content' => $request->content,
+            'content' => \App\Services\HtmlSanitizer::clean($request->content),
             'meta_title' => $request->meta_title,
             'meta_description' => $request->meta_description,
             'status' => $request->status,

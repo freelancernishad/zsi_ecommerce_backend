@@ -14,15 +14,40 @@ class ProductVariant extends Model
         'product_id', 
         'combination_label', 
         'title',
+        'description',
+        'aplus_description',
         'price', 
         'discount_price', 
         'sku', 
         'available_quantity',
         'stock',
+        'rating',
+        'review_count',
+        'rating_scope',
+        'availability_text',
+        'weight',
+        'dimensions',
         'color', 
         'size', 
         'image',
+        'images',
         'price_adjustment',
+        'cj_vid',
+        'cj_variant_sku',
+        'cj_weight',
+        'amazon_asin',
+        'amazon_variant_sku',
+        'aliexpress_sku_id',
+        'aliexpress_variant_sku',
+        'walmart_variant_id',
+        'walmart_variant_sku',
+        'alibaba_sku_id',
+        'alibaba_variant_sku',
+        'supplier_shipping_cost',
+        'last_synced_at',
+    ];
+
+    protected $hidden = [
         'cj_vid',
         'cj_variant_sku',
         'cj_weight',
@@ -37,6 +62,10 @@ class ProductVariant extends Model
         'supplier_shipping_cost',
     ];
 
+    protected $casts = [
+        'images' => 'array',
+    ];
+
     public function product()
     {
         return $this->belongsTo(Product::class);
@@ -45,5 +74,12 @@ class ProductVariant extends Model
     public function orderItems()
     {
         return $this->hasMany(OrderItem::class, 'variant_id');
+    }
+
+    protected static function booted()
+    {
+        static::deleting(function ($variant) {
+            Cart::where('variant_id', $variant->id)->delete();
+        });
     }
 }

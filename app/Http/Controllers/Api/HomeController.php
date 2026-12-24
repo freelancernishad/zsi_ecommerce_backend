@@ -134,6 +134,7 @@ class HomeController extends Controller
         if (!empty($springFlingConfig['product_ids'])) {
             $springFlingProducts = Product::with($productWith)
                 ->withCount('variants')
+                ->where('status', 'published')
                 ->whereIn('id', $springFlingConfig['product_ids'])
                 ->get();
         }
@@ -148,6 +149,7 @@ class HomeController extends Controller
         if (!empty($trendsConfig['viral_pick_id'])) {
             $viralPick = Product::with($productWith)
                 ->withCount('variants')
+                ->where('status', 'published')
                 ->find($trendsConfig['viral_pick_id']);
         }
 
@@ -211,12 +213,12 @@ class HomeController extends Controller
                 return $cat;
             });
 
-        // 2b. Fetch Filtered Categories - For Carousel Tabs (Show only if products exist in branch)
+        // 2b. Fetch Filtered Categories - For Carousel Tabs (Show only if published products exist in branch)
         $carouselCategories = Category::where('show_on_home', true)
             ->where(function($query) {
-                $query->whereHas('products') 
-                      ->orWhereHas('children.products') 
-                      ->orWhereHas('children.children.products');
+                $query->whereHas('products', fn($q) => $q->where('status', 'published'))
+                      ->orWhereHas('children.products', fn($q) => $q->where('status', 'published'))
+                      ->orWhereHas('children.children.products', fn($q) => $q->where('status', 'published'));
             })
             ->orderBy('home_order', 'asc')
             ->get()
@@ -372,6 +374,7 @@ class HomeController extends Controller
         $dealOfTheDay = Product::with($productWith)
             ->withCount('variants')
             ->where('status', 'published')
+            ->where('price', '>', 0)
             ->where(function($query) {
                 $query->whereColumn('original_price', '>', 'price')
                       ->orWhere(function($q) {
@@ -388,9 +391,10 @@ class HomeController extends Controller
             ->get()
             ->map($formatProduct);
 
-        // 5. Fetch New Arrivals (Last 8 products)
+        // 5. Fetch New Arrivals (Last 8 published products)
         $newArrivals = Product::with($productWith)
             ->withCount('variants')
+            ->where('status', 'published')
             ->orderBy('created_at', 'desc')
             ->limit(8)
             ->get()
@@ -413,6 +417,7 @@ class HomeController extends Controller
         $exclusiveDeals = Product::with($productWith)
             ->withCount('variants')
             ->where('status', 'published')
+            ->where('price', '>', 0)
             ->where(function($query) {
                 $query->whereColumn('original_price', '>', 'price')
                       ->orWhere(function($q) {

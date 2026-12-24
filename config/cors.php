@@ -19,8 +19,16 @@ return [
 
     'allowed_methods' => ['*'],
 
-    // Populated dynamically per request from the active tenant's `allowed_origins` DB table.
-    'allowed_origins' => [],
+    // Populated dynamically per request from the active tenant's `allowed_origins` DB table,
+    // merged with exact origins from CORS_ALLOWED_ORIGINS (comma-separated, never "*").
+    'allowed_origins' => array_values(array_filter(array_map(
+        fn ($o) => trim((string) $o),
+        explode(',', (string) env('CORS_ALLOWED_ORIGINS', ''))
+    ))),
+    'allowed_origins_base' => array_values(array_filter(array_map(
+        fn ($o) => trim((string) $o),
+        explode(',', (string) env('CORS_ALLOWED_ORIGINS', ''))
+    ))),
 
     'allowed_origins_patterns' => [],
 

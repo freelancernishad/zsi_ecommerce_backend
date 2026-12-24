@@ -1,83 +1,39 @@
 <?php
-
 namespace App\Http\Controllers\Admin\UserManagement;
-
 use App\Http\Controllers\Controller;
 use App\Models\User;
 use App\Models\Order;
 use Illuminate\Http\Request;
-use Illuminate\Support\Facades\DB;
-
-class CustomerSegmentController extends Controller
-{
-    /**
-     * Get real-time customer segments and analytics.
-     */
-    public function index()
-    {
-        // 1. VIP: 5+ orders AND $500+ spend
-        $vipIds = Order::select('user_id')
-            ->groupBy('user_id')
-            ->havingRaw('COUNT(*) >= 5')
-            ->havingRaw('SUM(total) >= 500')
-            ->pluck('user_id');
-        $vipCount = $vipIds->count();
-
-        // 2. New: Joined in last 30 days AND 1+ orders
+class CustomerSegmentController extends Controller {
+    public function index() {
+        $paid = function ($q) {
+            $q->whereNotNull('user_id')
+              ->whereNotIn('status', ['cancelled','refunded','returned','failed'])
+              ->where(function ($pq) {
+                  $pq->whereIn('payment_status', ['paid','partially_refunded'])
+                     ->orWhereRaw("LOWER(COALESCE(payment_method,'')) IN ('cod','cash_on_delivery','cash')");
+              });
+        };
+        $vipIds = Order::where($paid)->select('user_id')->groupBy('user_id')
+            ->havingRaw('COUNT(*) >= 5')->havingRaw('SUM(total) >= 500')->pluck('user_id')->filter()->values();
         $newCount = User::where('created_at', '>=', now()->subDays(30))
-            ->whereHas('orders')
-            ->count();
-
-        // 3. Inactive: No orders in last 90 days
-        $activeIn90DaysIds = Order::where('created_at', '>=', now()->subDays(90))
-            ->distinct('user_id')
-            ->pluck('user_id');
-        $inactiveCount = User::whereNotIn('id', $activeIn90DaysIds)->count();
-
-        // 4. Big Spenders: Average Order Value (AOV) > 100
-        $bigSpenderCount = Order::select('user_id')
-            ->groupBy('user_id')
-            ->havingRaw('AVG(total) > 100')
-            ->get()
-            ->count();
-
-        // 5. Loyal: 10+ orders
-        $loyalCount = User::has('orders', '>=', 10)->count();
-
-        // 6. Churn Risk: VIP criteria AND no orders in last 60 days
-        $activeIn60DaysIds = Order::where('created_at', '>=', now()->subDays(60))
-            ->distinct('user_id')
-            ->pluck('user_id');
+            ->whereHas('orders', $paid)->count();
+        $active90 = Order::where($paid)->where('created_at', '>=', now()->subDays(90))->distinct()->pluck('user_id')->filter()->values();
+        $inactiveCount = User::when($active90->isNotEmpty(), fn ($q) => $q->whereNotIn('id', $active90))->count();
+        $bigSpenderCount = Order::where($paid)->select('user_id')->groupBy('user_id')->havingRaw('AVG(total) > 100')->get()->count();
+        $loyalCount = User::withCount(['orders as paid_orders_count' => $paid])->having('paid_orders_count', '>=', 10)->count();
+        $active60 = Order::where($paid)->where('created_at', '>=', now()->subDays(60))->distinct()->pluck('user_id')->filter()->values();
         $churnRiskCount = User::whereIn('id', $vipIds)
-            ->whereNotIn('id', $activeIn60DaysIds)
-            ->count();
-
-        // Analytics Banner Stats
-        $totalCustomersWithOrders = User::has('orders')->count();
-        $usersWithTwoPlusOrders = User::has('orders', '>=', 2)->count();
-        
-        $retentionRate = $totalCustomersWithOrders > 0 
-            ? round(($usersWithTwoPlusOrders / $totalCustomersWithOrders) * 100, 1) 
-            : 0;
-
-        $totalLtv = Order::sum('total');
-        $avgLtv = $totalCustomersWithOrders > 0 
-            ? round($totalLtv / $totalCustomersWithOrders, 2) 
-            : 0;
-
-        return response()->json([
-            'segments' => [
-                'vip' => $vipCount,
-                'new' => $newCount,
-                'inactive' => $inactiveCount,
-                'big_spenders' => $bigSpenderCount,
-                'loyal' => $loyalCount,
-                'risky' => $churnRiskCount,
-            ],
-            'analytics' => [
-                'retention_rate' => $retentionRate . '%',
-                'avg_ltv' => '$' . $avgLtv
-            ]
-        ]);
+            ->when($active60->isNotEmpty(), fn ($q) => $q->whereNotIn('id', $active60))->count();
+        $totalCustomersWithOrders = User::whereHas('orders', $paid)->count();
+        $usersWithTwoPlus = User::withCount(['orders as paid_orders_count' => $paid])->having('paid_orders_count', '>=', 2)->count();
+        $retentionRate = $totalCustomersWithOrders > 0 ? round(($usersWithTwoPlus / $totalCustomersWithOrders) * 100, 1) : 0;
+        $totalLtv = (float) Order::where($paid)->sum('total');
+        $avgLtv = $totalCustomersWithOrders > 0 ? round($totalLtv / $totalCustomersWithOrders, 2) : 0;
+        $payload = [
+            'segments' => ['vip'=>$vipIds->count(),'new'=>$newCount,'inactive'=>$inactiveCount,'big_spenders'=>$bigSpenderCount,'loyal'=>$loyalCount,'risky'=>$churnRiskCount],
+            'analytics' => ['retention_rate'=>$retentionRate.'%','avg_ltv'=>'$'.$avgLtv],
+        ];
+        return response()->json(array_merge(['data' => $payload], $payload));
     }
 }

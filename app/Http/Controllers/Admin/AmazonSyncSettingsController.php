@@ -4,6 +4,7 @@ namespace App\Http\Controllers\Admin;
 
 use App\Http\Controllers\Controller;
 use App\Models\SiteSetting;
+use App\Services\AmazonManualSmartSyncJobService;
 use App\Services\AmazonSmartSyncService;
 use Exception;
 use Illuminate\Http\Request;
@@ -11,10 +12,14 @@ use Illuminate\Http\Request;
 class AmazonSyncSettingsController extends Controller
 {
     protected AmazonSmartSyncService $smartSyncService;
+    protected AmazonManualSmartSyncJobService $manualJobService;
 
-    public function __construct(AmazonSmartSyncService $smartSyncService)
-    {
+    public function __construct(
+        AmazonSmartSyncService $smartSyncService,
+        AmazonManualSmartSyncJobService $manualJobService
+    ) {
         $this->smartSyncService = $smartSyncService;
+        $this->manualJobService = $manualJobService;
     }
 
     /**
@@ -133,25 +138,85 @@ class AmazonSyncSettingsController extends Controller
     }
 
     /**
-     * Trigger a manual Amazon Smart Sync batch.
+     * Trigger a manual Amazon Smart Sync batch in the background queue.
      */
     public function triggerSync(Request $request)
     {
-        $limit = $request->input('limit') ? (int) $request->input('limit') : null;
+        $config = $this->smartSyncService->getConfig();
+        $limit = $request->input('limit') ? (int) $request->input('limit') : (int) ($config['batch_limit'] ?? 20);
         $tier = (string) $request->input('tier', 'all');
         $force = (bool) $request->input('force', true);
+        $mode = in_array((string) $request->input('mode', 'full'), ['full', 'price_stock'], true)
+            ? (string) $request->input('mode', 'full')
+            : 'full';
 
         try {
-            $summary = $this->smartSyncService->runSmartSync($limit, $tier, $force);
+            $result = $this->manualJobService->enqueue($limit, $tier, $force, null, $mode);
+            $job = $result['job'];
+            $alreadyRunning = (bool) ($result['already_running'] ?? false);
+
             return response()->json([
                 'success' => true,
-                'message' => $summary['message'] ?? "Amazon Smart Sync completed ({$summary['successful']}/{$summary['total_checked']} synced).",
-                'data' => $summary,
+                'queued' => true,
+                'already_running' => $alreadyRunning,
+                'message' => $alreadyRunning
+                    ? 'A manual Amazon Smart Sync batch is already running in the background.'
+                    : "Amazon Smart Sync queued in background (limit: {$job['limit']}, tier: {$job['tier']}).",
+                'data' => $job,
+            ], 202);
+        } catch (Exception $e) {
+            return response()->json([
+                'success' => false,
+                'message' => 'Failed to queue manual sync: ' . $e->getMessage(),
+            ], 500);
+        }
+    }
+
+    /**
+     * Get the latest Manual Amazon Smart Sync background job status & progress.
+     */
+    public function manualJobStatus()
+    {
+        try {
+            return response()->json([
+                'success' => true,
+                'data' => $this->manualJobService->getLatestJobState(),
+            ])->header('Cache-Control', 'no-store, no-cache, must-revalidate, max-age=0')
+              ->header('Pragma', 'no-cache');
+        } catch (Exception $e) {
+            return response()->json([
+                'success' => false,
+                'message' => 'Failed to load manual sync job status: ' . $e->getMessage(),
+            ], 500);
+        }
+    }
+
+    public function controlManualJob(Request $request)
+    {
+        $action = strtolower(trim((string) $request->input('action', '')));
+        if (!in_array($action, ['pause', 'resume', 'cancel'], true)) {
+            return response()->json([
+                'success' => false,
+                'message' => 'Invalid action. Allowed: pause, resume, cancel.',
+            ], 422);
+        }
+
+        try {
+            $job = match ($action) {
+                'pause' => $this->manualJobService->pause(),
+                'resume' => $this->manualJobService->resume(),
+                'cancel' => $this->manualJobService->cancel(),
+            };
+
+            return response()->json([
+                'success' => true,
+                'message' => $job['message'] ?? "Manual sync {$action}d.",
+                'data' => $job,
             ]);
         } catch (Exception $e) {
             return response()->json([
                 'success' => false,
-                'message' => 'Manual sync failed: ' . $e->getMessage(),
+                'message' => "Failed to {$action} manual sync job: " . $e->getMessage(),
             ], 500);
         }
     }
@@ -233,9 +298,15 @@ class AmazonSyncSettingsController extends Controller
                 'per_page' => $request->query('per_page', 20),
             ]);
 
+            $runHistory = json_decode((string) SiteSetting::getValue('auto_sync_run_history', '[]', 'amazon_sync'), true);
+            if (!is_array($runHistory)) {
+                $runHistory = [];
+            }
+
             return response()->json([
                 'success' => true,
                 'data' => $data,
+                'run_history' => $runHistory,
             ]);
         } catch (Exception $e) {
             return response()->json([
@@ -276,12 +347,59 @@ class AmazonSyncSettingsController extends Controller
      */
     public function syncProducts(Request $request)
     {
+        $isBackground = $request->boolean('background', false);
+        $skipRecentHours = max(0, min(720, (int) $request->input('skip_recent_hours', 0)));
         $validated = $request->validate([
-            'product_ids' => 'required|array|min:1|max:50',
+            'product_ids' => $isBackground ? 'required|array|min:1|max:500' : 'required|array|min:1|max:50',
             'product_ids.*' => 'integer',
         ]);
 
         try {
+            if ($isBackground) {
+                $ids = array_values(array_unique(array_map('intval', $validated['product_ids'])));
+                $skippedCount = 0;
+                if ($skipRecentHours > 0 && !empty($ids)) {
+                    $cutoff = now()->subHours($skipRecentHours);
+                    $recentIds = \App\Models\Product::whereIn('id', $ids)
+                        ->whereNotNull('amazon_synced_at')
+                        ->where('amazon_synced_at', '>', $cutoff)
+                        ->pluck('id')
+                        ->map(fn($id) => (int) $id)
+                        ->all();
+                    if (!empty($recentIds)) {
+                        $recentSet = array_flip($recentIds);
+                        $ids = array_values(array_filter($ids, fn($id) => !isset($recentSet[$id])));
+                        $skippedCount = count($recentIds);
+                    }
+                }
+
+                if (empty($ids)) {
+                    return response()->json([
+                        'success' => true,
+                        'queued' => false,
+                        'skipped' => $skippedCount,
+                        'message' => "All {$skippedCount} product(s) were already synced within the last {$skipRecentHours}h — nothing queued.",
+                        'data' => null,
+                    ]);
+                }
+
+                $result = $this->manualJobService->enqueue(count($ids), 'all', true, null, 'full', $ids);
+                $job = $result['job'];
+                $alreadyRunning = (bool) ($result['already_running'] ?? false);
+                $skipSuffix = $skippedCount > 0 ? " (skipped {$skippedCount} synced within {$skipRecentHours}h)" : "";
+
+                return response()->json([
+                    'success' => true,
+                    'queued' => true,
+                    'already_running' => $alreadyRunning,
+                    'skipped' => $skippedCount,
+                    'message' => $alreadyRunning
+                        ? 'A background Amazon sync batch is already running. Pause or cancel it first.'
+                        : "Queued " . count($ids) . " Amazon product(s) for background full resync{$skipSuffix} — safe to reload or close tab.",
+                    'data' => $job,
+                ], 202);
+            }
+
             $summary = $this->smartSyncService->syncSpecificProducts($validated['product_ids']);
             return response()->json([
                 'success' => true,
@@ -304,7 +422,7 @@ class AmazonSyncSettingsController extends Controller
         $validated = $request->validate([
             'product_id' => 'required|integer',
             'sync_markup_type' => 'nullable|string|in:auto,percentage,fixed',
-            'sync_markup_value' => 'nullable|numeric|min:-10000|max:10000',
+            'sync_markup_value' => 'nullable|numeric|gt:0|max:10000',
         ]);
 
         try {
@@ -340,9 +458,15 @@ class AmazonSyncSettingsController extends Controller
                 'per_page' => $request->query('per_page', 20),
             ]);
 
+            $runHistory = json_decode((string) SiteSetting::getValue('auto_sync_run_history', '[]', 'amazon_sync'), true);
+            if (!is_array($runHistory)) {
+                $runHistory = [];
+            }
+
             return response()->json([
                 'success' => true,
                 'data' => $data,
+                'run_history' => $runHistory,
             ]);
         } catch (Exception $e) {
             return response()->json([

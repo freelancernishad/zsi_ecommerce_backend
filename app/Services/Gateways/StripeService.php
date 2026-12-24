@@ -65,6 +65,32 @@ class StripeService
         return $customer;
     }
 
+    public function assertPaymentMethodOwnedBy(User $user, $paymentMethod): void
+    {
+        $pmId = is_string($paymentMethod) ? $paymentMethod : ($paymentMethod->id ?? null);
+        // A payment method already saved for a different user can never be claimed.
+        if ($pmId && UserPaymentMethod::where('stripe_payment_method_id', $pmId)
+            ->where('user_id', '!=', $user->id)->exists()) {
+            throw new \DomainException('Not allowed');
+        }
+        $hasCustomerProp = is_object($paymentMethod) && property_exists($paymentMethod, 'customer');
+        $pmCustomer = $hasCustomerProp ? $paymentMethod->customer : null;
+        if ($pmCustomer === null && $pmId && (is_string($paymentMethod) || $hasCustomerProp)) {
+            $pmCustomer = PaymentMethod::retrieve($pmId)->customer ?? null;
+        }
+        if ($pmCustomer && $user->stripe_id && $pmCustomer !== $user->stripe_id) {
+            throw new \DomainException('Not allowed');
+        }
+        if ($user->stripe_id && $pmCustomer && $pmCustomer === $user->stripe_id) return;
+        $ownsLocally = $pmId && UserPaymentMethod::where('user_id', $user->id)
+            ->where('stripe_payment_method_id', $pmId)->exists();
+        // Internal object without a customer field (SetupIntent/webhook-verified
+        // callers, test doubles): other-user claim already blocked above.
+        if (!$ownsLocally && (is_string($paymentMethod) || $hasCustomerProp)) {
+            throw new \DomainException('Not allowed');
+        }
+    }
+
     /**
      * Normalize metadata into string key-value pairs required by Stripe API.
      */
@@ -331,6 +357,8 @@ class StripeService
         }
 
         if ($paymentMethodId) {
+            if (!$user) throw new Exception('Please sign in to use a saved card.');
+            $this->assertPaymentMethodOwnedBy($user, $paymentMethodId);
             $params['payment_method'] = $paymentMethodId;
             // If we have a payment method, we can disable automatic methods or keep them
             // Usually for saved cards we want to confirm it.
@@ -630,6 +658,7 @@ class StripeService
         if (is_string($paymentMethod)) {
             $paymentMethod = PaymentMethod::retrieve($paymentMethod);
         }
+        $this->assertPaymentMethodOwnedBy($user, $paymentMethod);
 
         if (($paymentMethod->type ?? null) !== 'card' || empty($paymentMethod->card)) {
             return null;
@@ -780,6 +809,7 @@ class StripeService
      */
     public function setDefaultPaymentMethod(User $user, string $paymentMethodId)
     {
+        $this->assertPaymentMethodOwnedBy($user, $paymentMethodId);
         $customer = $this->createOrGetCustomer($user);
 
         return Customer::update($customer->id, [
@@ -795,7 +825,9 @@ class StripeService
     public function syncPaymentMethodFromSetupIntent(User $user, string $setupIntentId)
     {
         $setupIntent = SetupIntent::retrieve($setupIntentId);
-        
+        if (!$user->stripe_id || ($setupIntent->customer ?? null) !== $user->stripe_id) {
+            throw new \DomainException('Not allowed');
+        }
         if ($setupIntent->status !== 'succeeded') {
             throw new Exception("Setup intent not succeeded. Status: " . $setupIntent->status);
         }
@@ -867,12 +899,20 @@ class StripeService
         $items = [];
         $taxableSubtotal = 0;
 
+        // Discount prorate: caller passes amount = subtotal - discount while
+        // line items may still carry full prices. Scale lines to the amount.
+        $discountFactor = 1.0;
+        if (!empty($lineItems) && $amount > 0) {
+            $grossTotal = 0.0;
+            foreach ($lineItems as $li) $grossTotal += (float) ($li['price'] ?? 0) * (int) ($li['quantity'] ?? 1);
+            if ($grossTotal > $amount + 0.005) $discountFactor = $amount / $grossTotal;
+        }
         if (!empty($lineItems)) {
             foreach ($lineItems as $idx => $item) {
                 $productId = $item['product_id'] ?? null;
                 $isTaxable = $this->isProductTaxable($productId, $item);
 
-                $itemPrice = (float) ($item['price'] ?? 0);
+                $itemPrice = (float) ($item['price'] ?? 0) * $discountFactor;
                 $itemQty = (int) ($item['quantity'] ?? 1);
                 $itemAmount = round($itemPrice * $itemQty * 100);
 

@@ -21,7 +21,14 @@ use Exception;
 
 class InventorySyncService
 {
+    /** How often, and over how many hours, a supplier must say "nothing here" before a product is hidden. */
+    public const MISSING_ANSWERS_LIMIT = 5;
+    public const MISSING_ANSWERS_HOURS = 48;
+
     public const DETAIL_VIEW_COOLDOWN_HOURS = 6;
+    public const SETTINGS_GROUP = 'inventory_sync';
+    /** site_settings.key is unique across groups and Amazon Sync uses the same names, so ours are prefixed. */
+    public const SETTINGS_KEY_PREFIX = 'inventory_sync.';
     protected AliExpressService $aliExpressService;
     protected CjDropshippingService $cjService;
     protected AmazonScraperService $amazonService;
@@ -50,14 +57,122 @@ class InventorySyncService
     }
 
     /**
+     * Definitive supplier-removed signal only. Timeouts, auth/credential
+     * problems, rate limits, captchas, region/country restrictions and
+     * plain out-of-stock ("currently unavailable") must NEVER unpublish a
+     * product — they preserve the existing listing.
+     */
+    public static function isDefinitiveSupplierRemoved(?string $message, ?int $httpStatus = null): bool
+    {
+        if ($httpStatus === 404 || $httpStatus === 410) {
+            return true;
+        }
+        $msg = str_replace("'", '', strtolower(trim((string) $message)));
+        if ($msg === '') {
+            return false;
+        }
+        if (preg_match('/timeout|timed out|rate.?limit|too many requests|captcha|forbidden|unauthori[sz]ed|credential|access token|api key|region|country|destination|shipping to|temporarily|try again|network|connection|currently unavailable|out of stock|\b429\b|\b403\b|\b401\b|\b50[0-9]\b/', $msg)) {
+            return false;
+        }
+        return (bool) preg_match(
+            '/\b404\b|\b410\b|not found|does not exist|no longer (available|exists|offered|sold)|removed|delisted|discontinued|product (was )?deleted|listing (has )?ended|item (has )?ended|couldnt find|could not find|could not find/',
+            $msg
+        );
+    }
+
+    /**
+     * The supplier answered, but had nothing for this product. One such answer
+     * proves nothing; see hasRepeatedMissingAnswers().
+     */
+    public static function isMissingAnswer(?string $message): bool
+    {
+        return (bool) preg_match(
+            '/no product details found|returned empty (product )?details|removed from shelves|results not found/i',
+            (string) $message
+        );
+    }
+
+    /**
+     * True when the supplier kept answering "nothing here" for this product:
+     * at least MISSING_ANSWERS_LIMIT times over MISSING_ANSWERS_HOURS since its
+     * last good sync, while other products of the same supplier did sync in that
+     * period (so the API and its credentials were working).
+     */
+    public function hasRepeatedMissingAnswers(Product $product, string $supplier): bool
+    {
+        $lastSuccess = InventorySyncLog::where('product_id', $product->id)
+            ->where('supplier', $supplier)->where('status', 'success')->max('created_at');
+
+        $dates = InventorySyncLog::where('product_id', $product->id)
+            ->where('supplier', $supplier)->where('status', 'error')
+            ->when($lastSuccess, fn ($q) => $q->where('created_at', '>', $lastSuccess))
+            ->orderBy('created_at')->get(['error_message', 'created_at'])
+            ->filter(fn ($log) => self::isMissingAnswer($log->error_message))
+            ->pluck('created_at')->values();
+
+        if ($dates->count() < self::MISSING_ANSWERS_LIMIT) {
+            return false;
+        }
+        $first = \Carbon\Carbon::parse($dates->first());
+        $last = \Carbon\Carbon::parse($dates->last());
+        if ($first->diffInHours($last) < self::MISSING_ANSWERS_HOURS) {
+            return false;
+        }
+
+        return InventorySyncLog::where('supplier', $supplier)->where('status', 'success')
+            ->where('product_id', '!=', $product->id)
+            ->whereBetween('created_at', [$first, $last])->exists();
+    }
+
+    /**
+     * Auto-unpublish a supplier-removed product (draft + stamp, never
+     * delete) and shape the sync result. Already-unavailable products
+     * report unavailable without counting as a new transition.
+     */
+    public function handleSupplierRemoved(Product $product, string $supplier, string $supplierId, string $reason, array $config = []): array
+    {
+        $transitioned = $product->markSupplierUnavailable($supplier, $reason);
+        $product->refresh();
+        $unavailable = $product->isSupplierUnavailable();
+
+        InventorySyncLog::create([
+            'product_id' => $product->id,
+            'product_name' => $product->name,
+            'supplier' => $supplier,
+            'supplier_id' => $supplierId,
+            'status' => 'error',
+            'changes_detected' => $transitioned,
+            'old_stock' => null,
+            'new_stock' => 0,
+            'details' => [
+                'trigger' => $config['_trigger'] ?? 'cron',
+                'supplier_removed' => true,
+                'auto_unpublished' => $transitioned,
+            ],
+            'error_message' => 'Supplier removed product; auto-unpublished: ' . $reason,
+        ]);
+
+        return [
+            'status' => 'failed',
+            'product_id' => $product->id,
+            'name' => $product->name,
+            'error' => $reason,
+            'unavailable' => $unavailable,
+            'supplier_removed' => true,
+            'auto_unpublished' => $transitioned,
+        ];
+    }
+
+    /**
      * Load inventory sync configuration from database or defaults.
      */
     public function getConfig(): array
     {
-        $settings = SiteSetting::where('group', 'inventory_sync')->pluck('value', 'key')->toArray();
+        $settings = SiteSetting::where('group', self::SETTINGS_GROUP)->pluck('value', 'key')->toArray();
 
         $getVal = function ($key, $default) use ($settings) {
-            $val = $settings[$key] ?? $default;
+            // Rows saved before the prefix existed are still read.
+            $val = $settings[self::SETTINGS_KEY_PREFIX . $key] ?? $settings[$key] ?? $default;
             if (is_array($val)) return $val[0] ?? $default;
             return $val;
         };
@@ -90,9 +205,14 @@ class InventorySyncService
     public function saveConfig(array $newSettings): array
     {
         foreach ($newSettings as $k => $v) {
-            SiteSetting::setValue($k, $v, 'inventory_sync');
+            $this->saveSetting($k, $v);
         }
         return $this->getConfig();
+    }
+
+    protected function saveSetting(string $key, $value): void
+    {
+        SiteSetting::setValue(self::SETTINGS_KEY_PREFIX . $key, $value, self::SETTINGS_GROUP);
     }
 
     /**
@@ -112,6 +232,7 @@ class InventorySyncService
             'price_changes' => 0,
             'out_of_stock_detected' => 0,
             'restocked' => 0,
+            'unavailable_detected' => 0,
             'channel' => $channel,
             'started_at' => now()->toDateTimeString(),
             'finished_at' => null,
@@ -123,7 +244,7 @@ class InventorySyncService
             $aliProducts = Product::where('is_aliexpress_product', true)
                 ->whereNotNull('aliexpress_product_id')
                 ->with('variants')
-                ->orderBy('aliexpress_synced_at', 'asc')
+                ->supplierSyncOrder('aliexpress_synced_at')
                 ->take($batchLimit)
                 ->get();
 
@@ -131,6 +252,7 @@ class InventorySyncService
                 if ($idx > 0 && $config['rate_limit_delay_ms'] > 0) {
                     usleep($config['rate_limit_delay_ms'] * 1000);
                 }
+                $prod->markSupplierSyncAttempt();
                 $result = $this->syncSingleAliExpressProduct($prod, $config);
                 $this->accumulateSummary($summary, $result);
                 if (is_callable($onProgress)) {
@@ -144,7 +266,7 @@ class InventorySyncService
             $cjProducts = Product::where('is_cj_product', true)
                 ->whereNotNull('cj_product_id')
                 ->with('variants')
-                ->orderBy('cj_synced_at', 'asc')
+                ->supplierSyncOrder('cj_synced_at')
                 ->take($batchLimit)
                 ->get();
 
@@ -152,6 +274,7 @@ class InventorySyncService
                 if ($idx > 0 && $config['rate_limit_delay_ms'] > 0) {
                     usleep($config['rate_limit_delay_ms'] * 1000);
                 }
+                $prod->markSupplierSyncAttempt();
                 $result = $this->syncSingleCjProduct($prod, $config);
                 $this->accumulateSummary($summary, $result);
                 if (is_callable($onProgress)) {
@@ -165,7 +288,7 @@ class InventorySyncService
             $amzProducts = Product::where('is_amazon_product', true)
                 ->whereNotNull('amazon_asin')
                 ->with('variants')
-                ->orderBy('amazon_synced_at', 'asc')
+                ->supplierSyncOrder('amazon_synced_at')
                 ->take($batchLimit)
                 ->get();
 
@@ -173,6 +296,7 @@ class InventorySyncService
                 if ($idx > 0 && $config['rate_limit_delay_ms'] > 0) {
                     usleep($config['rate_limit_delay_ms'] * 1000);
                 }
+                $prod->markSupplierSyncAttempt();
                 $result = $this->syncSingleAmazonProduct($prod, $config);
                 $this->accumulateSummary($summary, $result);
                 if (is_callable($onProgress)) {
@@ -186,7 +310,7 @@ class InventorySyncService
             $walmartProducts = Product::where('is_walmart_product', true)
                 ->whereNotNull('walmart_item_id')
                 ->with('variants')
-                ->orderBy('walmart_synced_at', 'asc')
+                ->supplierSyncOrder('walmart_synced_at')
                 ->take($batchLimit)
                 ->get();
 
@@ -194,6 +318,7 @@ class InventorySyncService
                 if ($idx > 0 && $config['rate_limit_delay_ms'] > 0) {
                     usleep($config['rate_limit_delay_ms'] * 1000);
                 }
+                $prod->markSupplierSyncAttempt();
                 $result = $this->syncSingleWalmartProduct($prod, $config);
                 $this->accumulateSummary($summary, $result);
                 if (is_callable($onProgress)) {
@@ -207,7 +332,7 @@ class InventorySyncService
             $alibabaProducts = Product::where('is_alibaba_product', true)
                 ->whereNotNull('alibaba_product_id')
                 ->with('variants')
-                ->orderBy('alibaba_synced_at', 'asc')
+                ->supplierSyncOrder('alibaba_synced_at')
                 ->take($batchLimit)
                 ->get();
 
@@ -215,6 +340,7 @@ class InventorySyncService
                 if ($idx > 0 && $config['rate_limit_delay_ms'] > 0) {
                     usleep($config['rate_limit_delay_ms'] * 1000);
                 }
+                $prod->markSupplierSyncAttempt();
                 $result = $this->alibabaSync()->syncProduct($prod, (float) ($config['default_markup_percent'] ?? 20.0));
                 $this->accumulateSummary($summary, $result);
                 if (is_callable($onProgress)) {
@@ -226,8 +352,8 @@ class InventorySyncService
         $summary['finished_at'] = now()->toDateTimeString();
 
         // Update site settings with last sync status
-        SiteSetting::setValue('last_sync_at', $summary['finished_at'], 'inventory_sync');
-        SiteSetting::setValue('last_sync_summary', $summary, 'inventory_sync');
+        $this->saveSetting('last_sync_at', $summary['finished_at']);
+        $this->saveSetting('last_sync_summary', $summary);
 
         return $summary;
     }
@@ -250,14 +376,33 @@ class InventorySyncService
                 }
             } catch (Exception $e) {
                 $lastException = $e;
+                if (self::isMissingAnswer($e->getMessage())) {
+                    break; // a clear answer: asking again does not change it
+                }
                 if ($attempt < $maxRetries) {
-                    usleep(500000); // 0.5s pause before retry
+                    // AliExpress bans for 1 second when called too often.
+                    usleep(stripos($e->getMessage(), 'frequency exceeds') !== false ? 1200000 : 500000);
                 }
             }
         }
 
+        if ($rawDetail && !empty($rawDetail['productId'])
+            && (\App\Services\ProductDuplicateGuard::isPlaceholderName((string) ($rawDetail['title'] ?? ''))
+                || str_contains((string) ($rawDetail['mainImage'] ?? ''), 'images.unsplash.com'))) {
+            return $this->handleSupplierRemoved(
+                $product,
+                'aliexpress',
+                $supplierId,
+                'AliExpress returned placeholder data (product removed)',
+                $config
+            );
+        }
+
         if (!$rawDetail || empty($rawDetail['productId'])) {
             $errMsg = $lastException ? $lastException->getMessage() : "Could not fetch details from AliExpress for Item ID {$supplierId}";
+            if ($lastException && self::isDefinitiveSupplierRemoved($errMsg, (int) $lastException->getCode() ?: null)) {
+                return $this->handleSupplierRemoved($product, 'aliexpress', $supplierId, $errMsg, $config);
+            }
             InventorySyncLog::create([
                 'product_id' => $product->id,
                 'product_name' => $product->name,
@@ -271,6 +416,9 @@ class InventorySyncService
                 ],
                 'error_message' => "Timeout/Error (Preserved existing stock): " . $errMsg,
             ]);
+            if (self::isMissingAnswer($errMsg) && $this->hasRepeatedMissingAnswers($product, 'aliexpress')) {
+                return $this->handleSupplierRemoved($product, 'aliexpress', $supplierId, 'AliExpress repeatedly has no details for this product (removed or not sold to this country)', $config);
+            }
 
             return [
                 'status' => 'failed',
@@ -357,10 +505,17 @@ class InventorySyncService
     public function syncProductOnDetailView(Product $product, string $stage = 'full', array $excludeAsins = [], ?int $variantId = null): array
     {
         if ($product->is_amazon_product && !empty($product->amazon_asin)) {
-            return app(AmazonSmartSyncService::class)->syncSingleOnDetailView($product, $stage, $excludeAsins, $variantId);
+            $amazonRes = app(AmazonSmartSyncService::class)->syncSingleOnDetailView($product, $stage, $excludeAsins, $variantId);
+            $product->refresh();
+            if ($product->isSupplierUnavailable()) {
+                $amazonRes['unavailable'] = true;
+                $amazonRes['supplier_removed'] = true;
+                $amazonRes['has_remaining'] = false;
+            }
+            return $amazonRes;
         }
 
-        if (in_array($stage, ['remaining', 'variant'], true)) {
+        if (in_array($stage, ['remaining', 'variant', 'unavailable'], true)) {
             return [
                 'synced' => false,
                 'reason' => 'no_stage_needed',
@@ -414,8 +569,11 @@ class InventorySyncService
                     Cache::put("{$tenant}_detail_view_sync_recent_{$product->id}", true, 60);
                 }
 
+                $product->refresh();
                 return [
                     'synced' => ($res['status'] ?? '') === 'success',
+                    'unavailable' => $product->isSupplierUnavailable() || !empty($res['unavailable']),
+                    'supplier_removed' => !empty($res['supplier_removed']),
                     'repaired' => $isBroken && (($res['status'] ?? '') === 'success'),
                     'supplier' => 'cjdropshipping',
                     'result' => $res,
@@ -467,8 +625,11 @@ class InventorySyncService
                     Cache::put("{$tenant}_detail_view_sync_recent_{$product->id}", true, 60);
                 }
 
+                $product->refresh();
                 return [
                     'synced' => ($res['status'] ?? '') === 'success',
+                    'unavailable' => $product->isSupplierUnavailable() || !empty($res['unavailable']),
+                    'supplier_removed' => !empty($res['supplier_removed']),
                     'repaired' => $isBroken && (($res['status'] ?? '') === 'success'),
                     'supplier' => 'aliexpress',
                     'result' => $res,
@@ -525,8 +686,11 @@ class InventorySyncService
                     Cache::put("{$tenant}_detail_view_sync_recent_{$product->id}", true, 60);
                 }
 
+                $product->refresh();
                 return [
                     'synced' => ($res['status'] ?? '') === 'success',
+                    'unavailable' => $product->isSupplierUnavailable() || !empty($res['unavailable']),
+                    'supplier_removed' => !empty($res['supplier_removed']),
                     'repaired' => $isBroken && (($res['status'] ?? '') === 'success'),
                     'supplier' => 'walmart',
                     'result' => $res,
@@ -569,8 +733,11 @@ class InventorySyncService
                     Cache::put("{$tenant}_detail_view_sync_recent_{$product->id}", true, 60);
                 }
 
+                $product->refresh();
                 return [
                     'synced' => ($res['status'] ?? '') === 'success',
+                    'unavailable' => $product->isSupplierUnavailable() || !empty($res['unavailable']),
+                    'supplier_removed' => !empty($res['supplier_removed']),
                     'repaired' => $isBroken && (($res['status'] ?? '') === 'success'),
                     'supplier' => 'alibaba',
                     'result' => $res,
@@ -726,6 +893,8 @@ class InventorySyncService
 
             return [
                 'synced' => $isSuccess,
+                'unavailable' => $product->isSupplierUnavailable() || !empty($result['unavailable']),
+                'supplier_removed' => !empty($result['supplier_removed']),
                 'trigger' => $trigger,
                 'supplier' => $supplierSpec['supplier'],
                 'product_id' => $product->id,
@@ -754,7 +923,7 @@ class InventorySyncService
         for ($attempt = 1; $attempt <= $maxRetries; $attempt++) {
             try {
                 $rawDetail = $this->cjService->getProductDetail($supplierId, 1, $timeout);
-                if (!empty($rawDetail)) {
+                if (!empty($rawDetail) || self::isDefinitiveSupplierRemoved($this->cjService->lastProductError)) {
                     break;
                 }
             } catch (Exception $e) {
@@ -766,7 +935,11 @@ class InventorySyncService
         }
 
         if (!$rawDetail) {
-            $errMsg = $lastException ? $lastException->getMessage() : "CJ Dropshipping API returned empty details for PID {$supplierId}";
+            $errMsg = $this->cjService->lastProductError
+                ?: ($lastException ? $lastException->getMessage() : "CJ Dropshipping API returned empty details for PID {$supplierId}");
+            if (self::isDefinitiveSupplierRemoved($errMsg, $lastException ? ((int) $lastException->getCode() ?: null) : null)) {
+                return $this->handleSupplierRemoved($product, 'cjdropshipping', $supplierId, $errMsg, $config);
+            }
             InventorySyncLog::create([
                 'product_id' => $product->id,
                 'product_name' => $product->name,
@@ -780,6 +953,9 @@ class InventorySyncService
                 ],
                 'error_message' => "Timeout/Error: " . $errMsg,
             ]);
+            if (self::isMissingAnswer($errMsg) && $this->hasRepeatedMissingAnswers($product, 'cjdropshipping')) {
+                return $this->handleSupplierRemoved($product, 'cjdropshipping', $supplierId, 'CJ repeatedly has no details for this product (removed)', $config);
+            }
 
             return [
                 'status' => 'failed',
@@ -818,6 +994,9 @@ class InventorySyncService
 
         if (!$rawDetail) {
             $errMsg = $lastException ? $lastException->getMessage() : "Amazon scraper could not retrieve data for ASIN {$supplierId}";
+            if ($lastException && self::isDefinitiveSupplierRemoved($errMsg, (int) $lastException->getCode() ?: null)) {
+                return $this->handleSupplierRemoved($product, 'amazon', $supplierId, $errMsg, $config);
+            }
             InventorySyncLog::create([
                 'product_id' => $product->id,
                 'product_name' => $product->name,
@@ -911,6 +1090,7 @@ class InventorySyncService
             $oldProductStock = (int)($product->stock_quantity ?? $product->stock ?? 0);
             $oldProductPrice = (float)($product->price ?? 0);
             $oldProductStatus = (string)$product->status;
+            $wasSupplierUnavailable = !empty($product->supplier_unavailable_at);
 
             $variantLogs = [];
             $stockChanged = false;
@@ -1152,14 +1332,26 @@ class InventorySyncService
             if ($isOutOfStock) {
                 if ($config['stock_out_action'] === 'unpublish_product') {
                     $newProductStatus = 'draft';
+                } elseif (!\App\Services\ProductDuplicateGuard::isPlaceholderName((string) $product->name)) {
+                    // Kept published with 0 stock — including a product that
+                    // just came back from supplier-removed: it exists again,
+                    // so it shows as ordinary out-of-stock, not unavailable.
+                    $newProductStatus = 'published';
                 } else {
-                    $newProductStatus = 'published'; // Kept published with 0 stock
+                    $newProductStatus = 'draft';
                 }
             } else {
-                // If it was previously moved to draft due to stockout and auto_restock is enabled, restore to published
-                if ($oldProductStatus === 'draft' && $config['auto_restock_enabled']) {
+                // If it was previously moved to draft due to stockout and auto_restock is enabled, restore to published.
+                // A supplier-removed product that is back in stock always restores.
+                if ($oldProductStatus === 'draft' && ($config['auto_restock_enabled'] || $wasSupplierUnavailable)) {
                     $newProductStatus = 'published';
                 }
+            }
+            if ($wasSupplierUnavailable && Product::hasSupplierUnavailableColumns()) {
+                // Supplier has it again: the unavailable stamp is stale.
+                $product->supplier_unavailable_at = null;
+                $product->supplier_unavailable_supplier = null;
+                $product->supplier_unavailable_reason = null;
             }
 
             // Update Parent Product
@@ -1323,6 +1515,7 @@ class InventorySyncService
             if (!empty($itemResult['restocked'])) $summary['restocked']++;
         } else {
             $summary['failed']++;
+            if (!empty($itemResult['supplier_removed'])) $summary['unavailable_detected'] = ($summary['unavailable_detected'] ?? 0) + 1;
         }
         $summary['logs'][] = $itemResult;
     }

@@ -4,7 +4,9 @@ namespace Walmart\Services;
 
 use App\Models\InventorySyncLog;
 use App\Models\Product;
+use App\Models\ProductImage;
 use App\Models\SiteSetting;
+use App\Services\InventorySyncService;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
 use Throwable;
@@ -32,7 +34,7 @@ class WalmartInventoryService
         $products = Product::where('is_walmart_product', true)
             ->whereNotNull('walmart_item_id')
             ->with('variants')
-            ->orderBy('walmart_synced_at', 'asc')
+            ->supplierSyncOrder('walmart_synced_at')
             ->take(max(1, $batchSize))
             ->get();
 
@@ -44,6 +46,7 @@ class WalmartInventoryService
             'price_changes' => 0,
             'out_of_stock_detected' => 0,
             'restocked' => 0,
+            'unavailable_detected' => 0,
             'results' => [],
         ];
 
@@ -52,6 +55,7 @@ class WalmartInventoryService
                 usleep($delayMs * 1000);
             }
 
+            $product->markSupplierSyncAttempt();
             $res = $this->syncSingleProduct($product, $syncConfig);
             $summary['total_checked']++;
             if (($res['status'] ?? '') === 'success') {
@@ -70,6 +74,9 @@ class WalmartInventoryService
                 }
             } else {
                 $summary['failed']++;
+                if (!empty($res['supplier_removed'])) {
+                    $summary['unavailable_detected']++;
+                }
             }
             $summary['results'][] = $res;
 
@@ -111,6 +118,12 @@ class WalmartInventoryService
 
         if ($dto === null || $dto->productId === '') {
             $errMsg = $lastException ? $lastException->getMessage() : "Could not retrieve Walmart product {$itemId}";
+            $httpStatus = $lastException instanceof \Walmart\Exceptions\WalmartApiException
+                ? $lastException->getHttpStatus()
+                : ($lastException ? (int) $lastException->getCode() : null);
+            if ($lastException && InventorySyncService::isDefinitiveSupplierRemoved($errMsg, $httpStatus ?: null)) {
+                return app(InventorySyncService::class)->handleSupplierRemoved($product, 'walmart', $itemId, $errMsg, $syncConfig);
+            }
 
             Log::warning('Walmart inventory sync failed; existing stock preserved', [
                 'tenant' => WalmartHelper::tenantKey(),
@@ -206,6 +219,12 @@ class WalmartInventoryService
                     $lVar->stock = $newVarStock;
                     $lVar->available_quantity = $newVarStock;
                     $lVar->price = $newVarPrice;
+                    if ($matched && !empty($matched->image)) {
+                        $mImg = trim((string) $matched->image);
+                        if (str_starts_with($mImg, 'https://') && ($lVar->image !== $mImg || empty($lVar->image))) {
+                            $lVar->image = $mImg;
+                        }
+                    }
                     $lVar->save();
 
                     $totalVariantStock += $newVarStock;
@@ -263,12 +282,44 @@ class WalmartInventoryService
                 }
             }
 
+            // Sync any missing product gallery images (preserves existing images)
+            $candidateUrls = [];
+            if (!empty($dto->mainImage)) {
+                $candidateUrls[] = $dto->mainImage;
+            }
+            foreach ((array) $dto->galleryImages as $gImg) {
+                $candidateUrls[] = $gImg;
+            }
+            $existingPaths = ProductImage::where('product_id', $product->id)->pluck('image_path')->all();
+            $hasPrimary = ProductImage::where('product_id', $product->id)->where('is_primary', true)->exists();
+            foreach ($candidateUrls as $idx => $rawUrl) {
+                $url = trim((string) $rawUrl);
+                if ($url === '' || !str_starts_with($url, 'https://') || in_array($url, $existingPaths, true)) {
+                    continue;
+                }
+                ProductImage::create([
+                    'product_id' => $product->id,
+                    'image_path' => $url,
+                    'is_primary' => !$hasPrimary && $idx === 0,
+                ]);
+                $existingPaths[] = $url;
+                $hasPrimary = true;
+            }
+
             $isOutOfStock = $newStock <= 0;
             $newStatus = $oldStatus;
+            $wasSupplierUnavailable = !empty($product->supplier_unavailable_at);
             if ($isOutOfStock) {
-                $newStatus = $stockOutAction === 'unpublish_product' ? 'draft' : $oldStatus;
-            } elseif ($oldStatus === 'draft' && $autoRestock && $newPrice > 0 && $oldStock <= 0) {
+                $newStatus = $stockOutAction === 'unpublish_product'
+                    ? 'draft'
+                    : ($wasSupplierUnavailable ? 'published' : $oldStatus);
+            } elseif ($oldStatus === 'draft' && ($autoRestock || $wasSupplierUnavailable) && $newPrice > 0) {
                 $newStatus = 'published';
+            }
+            if ($wasSupplierUnavailable && Product::hasSupplierUnavailableColumns()) {
+                $product->supplier_unavailable_at = null;
+                $product->supplier_unavailable_supplier = null;
+                $product->supplier_unavailable_reason = null;
             }
 
             $product->stock_quantity = $newStock;
