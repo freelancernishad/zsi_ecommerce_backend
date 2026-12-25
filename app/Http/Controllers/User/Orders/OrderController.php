@@ -642,6 +642,8 @@ class OrderController extends Controller
                     foreach ($resolvedItems as $resolved) {
                         $taxLineItems[] = [
                             'product_id' => $resolved['product']->id,
+                            'variant_id' => $resolved['variant_id'],
+                            'name' => $resolved['product']->name,
                             'price' => round($resolved['price'] * $discountFactor, 4),
                             'quantity' => $resolved['quantity'],
                         ];
@@ -653,17 +655,7 @@ class OrderController extends Controller
                         if (!empty($taxResult['success'])) {
                             $taxAmount = max(0.0, round((float) ($taxResult['tax_amount'] ?? 0), 2));
                             $taxRate = max(0.0, (float) ($taxResult['tax_rate'] ?? 0));
-                            $taxDetails = $taxResult['tax_breakdown'] ?? null;
-                            if (!empty($taxResult['tax_items'])) {
-                                // Snapshot for the admin: rows are in the order of $resolvedItems.
-                                $taxDetails = [
-                                    'breakdown' => $taxDetails ?? [],
-                                    'items' => array_map(fn ($row, $resolved) => $row + [
-                                        'variant_id' => $resolved['variant_id'],
-                                        'name' => Str::limit((string) $resolved['product']->name, 120),
-                                    ], $taxResult['tax_items'], array_values($resolvedItems)),
-                                ];
-                            }
+                            $taxDetails = \App\Services\OrderTaxService::details($taxResult, $taxLineItems);
                         }
                     } catch (\Throwable $e) {
                         \Illuminate\Support\Facades\Log::warning('Server-side tax calculation failed during placeOrder: ' . $e->getMessage());

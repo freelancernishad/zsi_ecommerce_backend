@@ -153,6 +153,40 @@ class OrderController extends Controller
         return response()->json(['status' => 'success', 'data' => $order]);
     }
 
+    /** Tax for the order form before it is saved; with order_id, for an edit of that order. */
+    public function taxPreview(Request $request)
+    {
+        $data = $request->validate([
+            'order_id' => 'nullable|integer',
+            'items' => 'required|array|max:100',
+            'items.*.product_id' => 'nullable|integer',
+            'items.*.price' => 'required|numeric|min:0|max:1000000',
+            'items.*.quantity' => 'required|integer|min:1|max:' . (int) config('cart.max_quantity', 1000),
+            'discount' => 'nullable|numeric|min:0',
+            'country' => 'nullable|string|max:80',
+            'state' => 'nullable|string|max:80',
+            'city' => 'nullable|string|max:120',
+            'postalCode' => 'nullable|string|max:20',
+            'addressLine1' => 'nullable|string|max:255',
+        ]);
+        $lines = array_map(fn ($i) => ['product_id' => $i['product_id'] ?? null, 'price' => round((float) $i['price'], 2),
+            'quantity' => (int) $i['quantity']], $data['items']);
+        $discount = (float) ($data['discount'] ?? 0);
+        $service = app(\App\Services\OrderTaxService::class);
+
+        try {
+            $quote = !empty($data['order_id'])
+                ? $service->requote(Order::with('items')->findOrFail($data['order_id']), $lines, $discount)
+                : $service->quote($data, $lines, $discount);
+        } catch (\DomainException $e) {
+            return response()->json(['status' => 'error', 'message' => $e->getMessage()], 422);
+        }
+
+        return response()->json(['status' => 'success', 'data' => [
+            'tax' => $quote['tax'], 'rate' => $quote['rate'], 'source' => $quote['source'],
+        ]]);
+    }
+
     public function update(Request $request, $id)
     {
         $request->validate([
@@ -169,7 +203,7 @@ class OrderController extends Controller
 
         try {
             $order = DB::transaction(function () use ($request, $id) {
-                $order = Order::with('items')->whereKey($id)->lockForUpdate()->firstOrFail();
+                $order = Order::with('items.product')->whereKey($id)->lockForUpdate()->firstOrFail();
 
                 $state = strtolower((string) ($order->delivery_status ?: $order->status));
                 if (in_array($state, ['cancelled', 'refunded'], true)
@@ -192,6 +226,20 @@ class OrderController extends Controller
                     $deltas[$key][2] += $delta;
                 };
 
+                $lines = [];
+                foreach ($request->items as $itemData) {
+                    if ($item = $order->items->firstWhere('id', (int) $itemData['id'])) {
+                        $lines[$item->id] = ['product_id' => $item->product_id, 'variant_id' => $item->variant_id,
+                            'name' => $item->product?->name, 'price' => round((float) $itemData['price'], 2),
+                            'quantity' => (int) $itemData['quantity']];
+                    }
+                }
+                $newSubtotal = array_sum(array_map(fn ($l) => $l['price'] * $l['quantity'], $lines));
+                $shippingCost = (float) $request->get('shipping_cost', $order->shipping_cost);
+                $discount = round(min((float) $request->get('discount', $order->discount), $newSubtotal + $shippingCost), 2);
+                // Before the items change: the old lines decide whether the tax changes at all.
+                $tax = app(\App\Services\OrderTaxService::class)->requote($order, $lines, $discount);
+
                 $keptItemIds = [];
                 foreach ($request->items as $itemData) {
                     $item = $order->items->firstWhere('id', (int) $itemData['id']);
@@ -200,9 +248,11 @@ class OrderController extends Controller
                     }
                     $addDelta($item, (int) $itemData['quantity'] - (int) $item->quantity);
 
-                    $reg = $itemData['regular_price'] ?? $item->regular_price ?? $itemData['price'];
-                    $disc = $itemData['discount_price'] ?? $item->discount_price ?? 0;
-                    $sellingPrice = max(0, $reg - $disc);
+                    // The price on the form is the selling price. As in store(), discount_price
+                    // holds that sale price, not an amount to take off.
+                    $sellingPrice = round((float) $itemData['price'], 2);
+                    $reg = max($sellingPrice, (float) ($itemData['regular_price'] ?? $item->regular_price ?? 0));
+                    $disc = $sellingPrice < $reg ? $sellingPrice : 0;
 
                     $item->update([
                         'quantity' => $itemData['quantity'],
@@ -229,27 +279,14 @@ class OrderController extends Controller
                 }
 
                 // Recalculate Subtotal based on the updated items
-                $subtotal = $order->items()->sum(DB::raw('quantity * price'));
-
-                $taxRate = 0;
-                if ($order->shipping_state && $order->shipping_country) {
-                    $taxRecord = DB::table('taxes')
-                        ->where('country', $order->shipping_country)
-                        ->where('state', $order->shipping_state)
-                        ->first();
-                    if ($taxRecord) {
-                        $taxRate = $taxRecord->tax_rate;
-                    }
-                }
-
-                $shippingCost = (float) $request->get('shipping_cost', $order->shipping_cost);
-                $discount = min((float) $request->get('discount', $order->discount), $subtotal + $shippingCost);
-                $taxAmount = round((max(0, $subtotal - min($discount, $subtotal)) * $taxRate) / 100, 2);
-                $total = max(0, round($subtotal + $taxAmount + $shippingCost - $discount, 2));
+                $subtotal = round((float) $order->items()->sum(DB::raw('quantity * price')), 2);
+                $total = max(0, round($subtotal + $tax['tax'] + $shippingCost - $discount, 2));
 
                 $updatePayload = [
                     'subtotal' => $subtotal,
-                    'tax' => $taxAmount,
+                    'tax' => $tax['tax'],
+                    'tax_rate' => $tax['rate'],
+                    'tax_details' => $tax['details'],
                     'shipping_cost' => $shippingCost,
                     'discount' => $discount,
                     'total' => $total,
@@ -765,6 +802,7 @@ class OrderController extends Controller
 
             $maxQuantity = (int) config('cart.max_quantity', 1000);
             $resolvedItems = [];
+            $taxLines = [];
             $subtotal = 0.0;
             foreach ($aggregated as $line) {
                 if ($line['quantity'] > $maxQuantity) {
@@ -845,6 +883,8 @@ class OrderController extends Controller
                 }
 
                 $subtotal += $unitPrice * $line['quantity'];
+                $taxLines[] = ['product_id' => $product->id, 'variant_id' => $variant?->id, 'name' => $product->name,
+                    'price' => $unitPrice, 'quantity' => $line['quantity']];
                 $resolvedItems[] = [
                     'product_id' => $product->id,
                     'variant_id' => $variant?->id,
@@ -867,26 +907,24 @@ class OrderController extends Controller
                 $orderNumber = 'ORD-' . strtoupper(substr(md5(uniqid()), 0, 7));
             } while (Order::where('order_number', $orderNumber)->exists());
 
-            // Auto-calculate tax if state & country provided
-            $taxRate = 0;
-            if ($request->shipping_state && $request->shipping_country) {
-                $taxRecord = DB::table('taxes')
-                    ->where('country', $request->shipping_country)
-                    ->where('state', $request->shipping_state)
-                    ->first();
-                if ($taxRecord) $taxRate = $taxRecord->tax_rate;
-            }
-
             $shippingCost = (float) $request->get('shipping_cost', 0);
-            $discount     = min((float) $request->get('discount', 0), $subtotal + $shippingCost);
-            $taxAmount    = round((max(0, $subtotal - min($discount, $subtotal)) * $taxRate) / 100, 2);
-            $total        = max(0, round($subtotal + $taxAmount + $shippingCost - $discount, 2));
+            $discount     = round(min((float) $request->get('discount', 0), $subtotal + $shippingCost), 2);
+            $tax          = app(\App\Services\OrderTaxService::class)->quote([
+                'country' => $request->shipping_country,
+                'state' => $request->shipping_state,
+                'city' => $request->shipping_city,
+                'postalCode' => $request->shipping_zip_code,
+                'addressLine1' => $request->shipping_street_address,
+            ], $taxLines, $discount);
+            $total        = max(0, round($subtotal + $tax['tax'] + $shippingCost - $discount, 2));
 
             $order = Order::create([
                 'order_number'            => $orderNumber,
                 'user_id'                 => $request->get('user_id'),
                 'subtotal'                => $subtotal,
-                'tax'                     => $taxAmount,
+                'tax'                     => $tax['tax'],
+                'tax_rate'                => $tax['rate'],
+                'tax_details'             => $tax['details'],
                 'shipping_cost'           => $shippingCost,
                 'discount'                => $discount,
                 'total'                   => $total,
@@ -929,6 +967,9 @@ class OrderController extends Controller
         } catch (\Illuminate\Validation\ValidationException $e) {
             DB::rollBack();
             throw $e;
+        } catch (\DomainException $e) {
+            DB::rollBack();
+            return response()->json(['status' => 'error', 'message' => $e->getMessage(), 'isError' => true], 422);
         } catch (\Exception $e) {
             DB::rollBack();
             return response()->json([

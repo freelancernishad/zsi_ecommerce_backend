@@ -10,6 +10,7 @@ Route::prefix('admin/orders')->middleware([AuthenticateAdmin::class, 'admin.role
     Route::get('/export', [OrderController::class, 'exportCsv']);
     Route::get('/', [OrderController::class, 'index']);
     Route::post('/', [OrderController::class, 'store']);
+    Route::post('/tax-preview', [OrderController::class, 'taxPreview']);
     Route::get('/{id}', [OrderController::class, 'show']);
     Route::put('/{id}', [OrderController::class, 'update']);
     Route::put('/{id}/status', [OrderController::class, 'updateStatus']);

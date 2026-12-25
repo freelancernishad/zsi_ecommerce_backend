@@ -1037,6 +1037,7 @@ class StripeService
         $secretKey = \App\Models\SiteSetting::where('key', 'stripe_secret_key')->value('value')
             ?: config('services.stripe.secret');
 
+        $stripeFailed = false;
         if ($secretKey && !empty($isoCountry)) {
             try {
                 Stripe::setApiKey($secretKey);
@@ -1100,6 +1101,7 @@ class StripeService
                     'raw_stripe_calculation' => $calculation->toArray(),
                 ];
             } catch (Exception $e) {
+                $stripeFailed = true;
                 \Illuminate\Support\Facades\Log::warning("Stripe Tax calculation failed: " . $e->getMessage());
             }
         }
@@ -1146,6 +1148,7 @@ class StripeService
             'taxable_subtotal' => $taxableSubtotal,
             'tax_rate' => $taxRate,
             'source' => 'local',
+            'stripe_failed' => $stripeFailed,
             'tax_items' => $this->withLineTax($taxItems, $this->splitTax($items, (int) round($taxAmount * 100)), (int) round($taxAmount * 100)),
         ];
     }
