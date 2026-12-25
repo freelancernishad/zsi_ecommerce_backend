@@ -654,6 +654,16 @@ class OrderController extends Controller
                             $taxAmount = max(0.0, round((float) ($taxResult['tax_amount'] ?? 0), 2));
                             $taxRate = max(0.0, (float) ($taxResult['tax_rate'] ?? 0));
                             $taxDetails = $taxResult['tax_breakdown'] ?? null;
+                            if (!empty($taxResult['tax_items'])) {
+                                // Snapshot for the admin: rows are in the order of $resolvedItems.
+                                $taxDetails = [
+                                    'breakdown' => $taxDetails ?? [],
+                                    'items' => array_map(fn ($row, $resolved) => $row + [
+                                        'variant_id' => $resolved['variant_id'],
+                                        'name' => Str::limit((string) $resolved['product']->name, 120),
+                                    ], $taxResult['tax_items'], array_values($resolvedItems)),
+                                ];
+                            }
                         }
                     } catch (\Throwable $e) {
                         \Illuminate\Support\Facades\Log::warning('Server-side tax calculation failed during placeOrder: ' . $e->getMessage());

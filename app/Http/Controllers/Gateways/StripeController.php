@@ -509,6 +509,13 @@ class StripeController extends Controller
 
         try {
             $result = $this->stripeService->calculateTax($addressData, $amount, $lineItems);
+            // The shopper sees the tax per product, not where we import it from.
+            if (!empty($result['tax_items'])) {
+                $result['tax_items'] = array_map(
+                    fn ($row) => \Illuminate\Support\Arr::except($row, ['source', 'reason']),
+                    $result['tax_items']
+                );
+            }
             return response()->json($result);
         } catch (\Exception $e) {
             return response()->json([

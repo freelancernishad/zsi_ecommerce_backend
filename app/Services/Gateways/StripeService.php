@@ -844,16 +844,22 @@ class StripeService
      */
     public function isProductTaxable($productId, array $item = [])
     {
+        return $this->productTaxStatus($productId, $item)['reason'] === null;
+    }
+
+    /**
+     * Where the product comes from, and why it is not taxed:
+     * null (taxed), 'product_off' (its own Charge tax flag) or 'source_off' (the channel's switch).
+     */
+    private function productTaxStatus($productId, array $item = []): array
+    {
         $product = null;
         if ($productId) {
             $product = \App\Models\Product::find($productId);
         }
 
         if ($product) {
-            if (isset($product->charge_tax) && !$product->charge_tax) {
-                return false;
-            }
-
+            $flag = $product->charge_tax;
             $source = 'manual';
             if (!empty($product->is_cj_product) || strtolower($product->import_source ?? '') === 'cj') {
                 $source = 'cj';
@@ -861,10 +867,7 @@ class StripeService
                 $source = strtolower(trim($product->import_source));
             }
         } else {
-            if (isset($item['charge_tax']) && !$item['charge_tax']) {
-                return false;
-            }
-
+            $flag = $item['charge_tax'] ?? null;
             $source = 'manual';
             if (!empty($item['is_cj_product']) || strtolower($item['import_source'] ?? '') === 'cj') {
                 $source = 'cj';
@@ -873,11 +876,78 @@ class StripeService
             }
         }
 
+        if ($flag !== null && !$flag) {
+            return ['source' => $source, 'reason' => 'product_off'];
+        }
+
         $default = ($source === 'manual') ? '1' : '0';
         $settingKey = 'tax_source_' . $source;
         $val = \App\Models\SiteSetting::getValue($settingKey, $default);
 
-        return filter_var($val, FILTER_VALIDATE_BOOLEAN) || $val === '1' || $val === 1 || $val === true;
+        return ['source' => $source, 'reason' => filter_var($val, FILTER_VALIDATE_BOOLEAN) ? null : 'source_off'];
+    }
+
+    /**
+     * Put each line's tax (in cents, keyed by line reference) on the per-product list.
+     * Returns null when the lines do not add up to the total: no detail is better than a wrong one.
+     */
+    private function withLineTax(array $taxItems, ?array $lineCents, int $totalCents): ?array
+    {
+        if ($lineCents === null || array_sum($lineCents) !== $totalCents) {
+            return null;
+        }
+        foreach ($taxItems as $reference => $row) {
+            $cents = $lineCents[$reference] ?? 0;
+            $taxItems[$reference]['tax_amount'] = round($cents / 100, 2);
+            if ($cents === 0 && $row['reason'] === null) {
+                $taxItems[$reference]['reason'] = 'no_tax_here';
+            }
+        }
+
+        return array_values($taxItems);
+    }
+
+    /** Tax per line reference from a Stripe calculation, or null when Stripe did not send the lines. */
+    private function stripeLineTax($calculation): ?array
+    {
+        try {
+            $lines = $calculation->line_items ?? null;
+            if ($lines && !empty($lines->has_more)) {
+                // The embedded list is short; a big cart needs the full one.
+                $lines = \Stripe\Tax\Calculation::allLineItems($calculation->id, ['limit' => 100]);
+            }
+            if (!$lines) {
+                return null;
+            }
+            $cents = [];
+            foreach ($lines->data as $line) {
+                $cents[$line->reference] = (int) $line->amount_tax;
+            }
+
+            return $cents;
+        } catch (\Throwable $e) {
+            \Illuminate\Support\Facades\Log::warning('Tax per product is not available: ' . $e->getMessage());
+
+            return null;
+        }
+    }
+
+    /** Split a tax total over the lines by amount, to the cent (largest remainder first). */
+    private function splitTax(array $items, int $totalCents): array
+    {
+        $base = array_sum(array_column($items, 'amount'));
+        $cents = $rest = [];
+        foreach ($items as $item) {
+            $exact = $base > 0 ? $totalCents * $item['amount'] / $base : 0;
+            $cents[$item['reference']] = (int) floor($exact);
+            $rest[$item['reference']] = $exact - floor($exact);
+        }
+        arsort($rest);
+        foreach (array_slice(array_keys($rest), 0, $totalCents - array_sum($cents)) as $reference) {
+            $cents[$reference]++;
+        }
+
+        return $cents;
     }
 
     /**
@@ -897,6 +967,7 @@ class StripeService
 
         // Filter line items based on taxability
         $items = [];
+        $taxItems = [];
         $taxableSubtotal = 0;
 
         // Discount prorate: caller passes amount = subtotal - discount while
@@ -908,19 +979,29 @@ class StripeService
             if ($grossTotal > $amount + 0.005) $discountFactor = $amount / $grossTotal;
         }
         if (!empty($lineItems)) {
-            foreach ($lineItems as $idx => $item) {
+            foreach (array_values($lineItems) as $idx => $item) {
                 $productId = $item['product_id'] ?? null;
-                $isTaxable = $this->isProductTaxable($productId, $item);
+                $status = $this->productTaxStatus($productId, $item);
+                $reference = 'Item_' . ($idx + 1);
 
                 $itemPrice = (float) ($item['price'] ?? 0) * $discountFactor;
                 $itemQty = (int) ($item['quantity'] ?? 1);
                 $itemAmount = round($itemPrice * $itemQty * 100);
 
-                if ($isTaxable && $itemAmount > 0) {
+                $taxItems[$reference] = [
+                    'product_id' => $productId,
+                    'quantity' => $itemQty,
+                    'amount' => round($itemAmount / 100, 2),
+                    'tax_amount' => 0.0,
+                    'source' => $status['source'],
+                    'reason' => $status['reason'],
+                ];
+
+                if ($status['reason'] === null && $itemAmount > 0) {
                     $taxableSubtotal += ($itemPrice * $itemQty);
                     $items[] = [
                         'amount' => (int) $itemAmount,
-                        'reference' => 'Item_' . ($idx + 1),
+                        'reference' => $reference,
                         'tax_behavior' => 'exclusive',
                         'tax_code' => 'txcd_99999999',
                     ];
@@ -949,6 +1030,7 @@ class StripeService
                 'tax_rate' => 0,
                 'source' => 'rules',
                 'calculation_summary' => "No taxable products in cart.",
+                'tax_items' => $this->withLineTax($taxItems, [], 0),
             ];
         }
 
@@ -974,6 +1056,7 @@ class StripeService
                     'currency' => 'usd',
                     'line_items' => $items,
                     'customer_details' => $customerDetails,
+                    'expand' => ['line_items'],
                 ]);
 
                 \Illuminate\Support\Facades\Log::info("Stripe Tax Calculation Response", $calculation->toArray());
@@ -1010,6 +1093,7 @@ class StripeService
                     'tax_rate' => $taxRatePercentage,
                     'taxability_reason' => $taxabilityReason,
                     'tax_breakdown' => $taxBreakdown,
+                    'tax_items' => $this->withLineTax($taxItems, $this->stripeLineTax($calculation), (int) $taxCents),
                     'source' => 'stripe',
                     'stripe_calculation_id' => $calculation->id ?? null,
                     'calculation_summary' => "Taxable Subtotal: \${$taxableSubtotal}, Tax Rate: {$taxRatePercentage}%, Tax Amount: \${$taxAmount}" . ($taxabilityReason ? " (Reason: {$taxabilityReason})" : ""),
@@ -1062,6 +1146,7 @@ class StripeService
             'taxable_subtotal' => $taxableSubtotal,
             'tax_rate' => $taxRate,
             'source' => 'local',
+            'tax_items' => $this->withLineTax($taxItems, $this->splitTax($items, (int) round($taxAmount * 100)), (int) round($taxAmount * 100)),
         ];
     }
 
