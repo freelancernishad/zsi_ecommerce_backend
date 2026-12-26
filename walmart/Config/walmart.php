@@ -53,7 +53,7 @@ return [
 
     // Import Defaults
     'default_markup_type' => env('WALMART_DEFAULT_MARKUP_TYPE', 'percentage'), // percentage | fixed
-    'default_profit_margin' => (float) env('WALMART_DEFAULT_PROFIT_MARGIN', 20.0),
+    'default_profit_margin' => 0.0, // no markup unless the admin sets one in Settings
     'default_category_id' => env('WALMART_DEFAULT_CATEGORY_ID', null),
     'default_stock' => (int) env('WALMART_DEFAULT_STOCK', 0),
     'default_status' => env('WALMART_DEFAULT_STATUS', 'draft'), // draft | published

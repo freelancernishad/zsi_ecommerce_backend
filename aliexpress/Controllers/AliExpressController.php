@@ -23,14 +23,6 @@ class AliExpressController extends Controller
         $this->importService = $importService;
     }
 
-    /** Default margin from the admin DB setting (never a new env flag). */
-    private function defaultProfitMargin(): float
-    {
-        $value = \App\Models\SiteSetting::getValue('aliexpress_default_profit_margin', 20);
-        $margin = is_numeric($value) ? (float) $value : 20.0;
-        return $margin > 0 ? $margin : 20.0;
-    }
-
     /**
      * Fetch and search AliExpress product categories.
      */
@@ -190,7 +182,7 @@ class AliExpressController extends Controller
     {
         $request->validate([
             'product_id_or_url' => 'required|string',
-            'profit_margin_percent' => 'nullable|numeric|gt:0|max:500',
+            'profit_margin_percent' => 'nullable|numeric|min:0|max:500',
             'markup_type' => 'nullable|string|in:percentage,fixed',
             'category_id' => 'required|exists:categories,id',
             'default_stock' => 'nullable|integer|min:1',
@@ -200,7 +192,7 @@ class AliExpressController extends Controller
         try {
             $profitMargin = $request->filled('profit_margin_percent')
                 ? (float) $request->input('profit_margin_percent')
-                : $this->defaultProfitMargin();
+                : null;
             $markupType = (string)$request->input('markup_type', 'percentage');
 
             $categoryId = $request->input('category_id') ? (int)$request->input('category_id') : null;
@@ -237,7 +229,7 @@ class AliExpressController extends Controller
         $request->validate([
             'product_ids_or_urls' => 'required|array|min:1',
             'product_ids_or_urls.*' => 'required|string',
-            'profit_margin_percent' => 'nullable|numeric|gt:0|max:500',
+            'profit_margin_percent' => 'nullable|numeric|min:0|max:500',
             'markup_type' => 'nullable|string|in:percentage,fixed',
             'category_id' => 'required|exists:categories,id',
             'default_stock' => 'nullable|integer|min:1',
@@ -248,7 +240,7 @@ class AliExpressController extends Controller
         $items = $request->input('product_ids_or_urls');
         $profitMargin = $request->filled('profit_margin_percent')
             ? (float) $request->input('profit_margin_percent')
-            : $this->defaultProfitMargin();
+            : null;
         $markupType = (string)$request->input('markup_type', 'percentage');
         $categoryId = $request->input('category_id') ? (int)$request->input('category_id') : null;
         $defaultStock = $request->input('default_stock') ? (int)$request->input('default_stock') : 50;
@@ -550,7 +542,7 @@ class AliExpressController extends Controller
                 'user_nick' => $userNick,
                 'token_expires_at' => $tokenExpiresAt,
                 'is_token_expired' => $isTokenExpired,
-                'default_profit_margin' => (float)$getVal('aliexpress_default_profit_margin', (string)config('aliexpress.default_profit_margin', 20.0)),
+                'default_profit_margin' => (float)$getVal('aliexpress_default_profit_margin', (string)config('aliexpress.default_profit_margin', 0.0)),
                 'default_stock' => (int)$getVal('aliexpress_default_stock', (string)config('aliexpress.default_stock', 50)),
                 'ship_to_country' => $getVal('aliexpress_ship_to_country', config('aliexpress.ship_to_country', 'US')),
                 'currency' => $getVal('aliexpress_currency', config('aliexpress.currency', 'USD')),

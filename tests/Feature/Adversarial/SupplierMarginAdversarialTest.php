@@ -20,15 +20,16 @@ class SupplierMarginAdversarialTest extends TestCase
         $this->setUpAdversarial();
     }
 
-    public function test_issue11_C9_margin_validation_never_at_or_below_cost(): void
+    public function test_issue11_C9_margin_validation_never_below_cost(): void
     {
         $super = $this->makeAdmin(['role' => 'super_admin']);
         $h = $this->bearer($this->adminToken($super));
-        foreach ([0, -1, -100, 100000] as $margin) {
+        foreach ([-1, -100, 100000] as $margin) {
             $r = $this->postJson('/api/admin/alibaba/settings', ['alibaba_default_profit_margin' => $margin], $h);
             $this->assertSame(422, $r->status(), "alibaba margin {$margin}");
         }
         $this->assertContains($this->postJson('/api/admin/alibaba/settings', ['alibaba_default_profit_margin' => 25], $h)->status(), [200, 201]);
+        $this->postJson('/api/admin/alibaba/settings', ['alibaba_default_profit_margin' => 0], $h)->assertSuccessful();
         // Bulk profit margin on products: negative/zero refused, guest refused.
         $p = $this->makeProduct(['cost_per_item' => 40, 'price' => 50]);
         $this->postJson('/api/admin/products/bulk-profit-margin',

@@ -24,7 +24,7 @@ class CjHelper
     /**
      * Calculate retail price based on cost and profit margin percentage.
      */
-    public static function calculateRetailPrice(float $costPrice, float $marginPercentage = 20.0): float
+    public static function calculateRetailPrice(float $costPrice, float $marginPercentage = 0.0): float
     {
         return round($costPrice * (1 + ($marginPercentage / 100)), 2);
     }

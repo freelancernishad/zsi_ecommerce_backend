@@ -27,7 +27,7 @@ class AliExpressImportService
      */
     public function bulkImportAliExpressProducts(
         array $productIdsOrUrls,
-        float $profitMarginPercent = 0.0,
+        ?float $profitMarginPercent = null,
         ?int $categoryId = null,
         int $defaultStock = 50,
         string $status = 'published',
@@ -113,7 +113,8 @@ class AliExpressImportService
             $productId = (string)$aliData['productId'];
             $existingProduct = Product::where('aliexpress_product_id', $productId)->first();
 
-            if ($profitMarginPercent !== null) {
+            // Nothing or 0 chosen: importing again keeps the markup of the product; a new product gets 0 or the default from Settings.
+            if ($profitMarginPercent !== null && ($profitMarginPercent != 0 || !$existingProduct)) {
                 $resolvedMarkupType = in_array($markupType, ['percentage', 'fixed'], true) ? $markupType : 'percentage';
                 $resolvedMarkupValue = round((float) $profitMarginPercent, 2);
             } elseif ($existingProduct && !empty($existingProduct->sync_markup_type) && $existingProduct->sync_markup_value !== null) {
@@ -129,17 +130,10 @@ class AliExpressImportService
                 $resolvedMarkupValue = round((float) $existingProduct->sync_markup_value, 2);
             } else {
                 $resolvedMarkupType = 'percentage';
-                $dbDefault = \App\Models\SiteSetting::getValue('aliexpress_default_profit_margin', 20);
-                    $resolvedMarkupValue = is_numeric($dbDefault) && (float) $dbDefault > 0 ? (float) $dbDefault : 20.0;
+                $default = $profitMarginPercent ?? \App\Models\SiteSetting::getValue('aliexpress_default_profit_margin', 0);
+                $resolvedMarkupValue = is_numeric($default) ? max(0.0, (float) $default) : 0.0;
             }
 
-            // Default margin only for new products: a re-import keeps the markup the product has.
-            $hasMarkup = ($existingProduct && ((!empty($existingProduct->sync_markup_type) && $existingProduct->sync_markup_value !== null) || ((float) $existingProduct->cost_per_item > 0 && (float) $existingProduct->price > 0)));
-            if ($resolvedMarkupValue <= 0 && !$hasMarkup) {
-                $dbDefault = \App\Models\SiteSetting::getValue('aliexpress_default_profit_margin', 20);
-                $resolvedMarkupType = 'percentage';
-                $resolvedMarkupValue = is_numeric($dbDefault) && (float) $dbDefault > 0 ? (float) $dbDefault : 20.0;
-            }
             $costPrice = (float)($aliData['costPrice'] ?? 0);
             $retailPrice = ($resolvedMarkupType === 'fixed')
                 ? round(max(0.01, $costPrice + $resolvedMarkupValue), 2)

@@ -63,7 +63,7 @@ class AliExpressService
         $this->rapidApiHost = $getVal('aliexpress_rapidapi_host', config('aliexpress.rapidapi_host', 'aliexpress-datahub.p.rapidapi.com'));
         $this->scraperProvider = $getVal('aliexpress_scraper_provider', config('aliexpress.scraper_provider', 'auto'));
 
-        $this->defaultProfitMargin = (float)($getVal('aliexpress_default_profit_margin', (string)config('aliexpress.default_profit_margin', 20.0)));
+        $this->defaultProfitMargin = (float)($getVal('aliexpress_default_profit_margin', (string)config('aliexpress.default_profit_margin', 0.0)));
         $this->defaultStock = (int)($getVal('aliexpress_default_stock', (string)config('aliexpress.default_stock', 50)));
         $this->shipToCountry = $getVal('aliexpress_ship_to_country', config('aliexpress.ship_to_country', 'US'));
         $this->currency = $getVal('aliexpress_currency', config('aliexpress.currency', 'USD'));

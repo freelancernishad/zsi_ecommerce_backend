@@ -54,7 +54,7 @@ class AlibabaController extends Controller
             'clear_rapidapi_key' => 'nullable|boolean',
             'alibaba_timeout' => 'nullable|integer|min:5|max:120',
             'alibaba_rate_limit_delay_ms' => 'nullable|integer|min:100|max:10000',
-            'alibaba_default_profit_margin' => 'nullable|numeric|gt:0|max:1000',
+            'alibaba_default_profit_margin' => 'nullable|numeric|min:0|max:1000',
             'alibaba_default_stock' => 'nullable|integer|min:0|max:100000',
             'alibaba_default_status' => 'nullable|string|in:published,draft',
             'alibaba_max_moq' => 'nullable|integer|min:1|max:10000',
@@ -249,7 +249,7 @@ class AlibabaController extends Controller
     {
         $validated = $request->validate([
             'product_id_or_url' => 'required|string',
-            'profit_margin_percent' => 'nullable|numeric|gt:0|max:1000',
+            'profit_margin_percent' => 'nullable|numeric|min:0|max:1000',
             'markup_type' => 'nullable|string|in:percentage,fixed',
             'category_id' => 'required|integer|exists:categories,id',
             'default_stock' => 'nullable|integer|min:0',
@@ -284,7 +284,7 @@ class AlibabaController extends Controller
         $validated = $request->validate([
             'product_ids_or_urls' => 'required|array|min:1|max:100',
             'product_ids_or_urls.*' => 'required|string',
-            'profit_margin_percent' => 'nullable|numeric|gt:0|max:1000',
+            'profit_margin_percent' => 'nullable|numeric|min:0|max:1000',
             'markup_type' => 'nullable|string|in:percentage,fixed',
             'category_id' => 'required|integer|exists:categories,id',
             'default_stock' => 'nullable|integer|min:0',

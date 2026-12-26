@@ -5,6 +5,7 @@ namespace Alibaba\Services;
 use App\Models\Product;
 use App\Models\ProductImage;
 use App\Models\ProductVariant;
+use App\Support\SyncPriceRule;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Str;
 use Throwable;
@@ -36,14 +37,17 @@ class AlibabaImportService
         $detail = $this->alibabaService->getProductDetail($productIdOrUrl);
         $alibabaId = (string) $detail['product_id'];
 
-        // Without a chosen margin, importing again keeps the markup saved on the product, also 0 or below.
-        $saved = $profitMarginPercent === null ? Product::where('alibaba_product_id', $alibabaId)->first() : null;
+        // Without a chosen margin (nothing or 0), importing again keeps the markup of the product.
+        $saved = (float) $profitMarginPercent === 0.0 ? Product::where('alibaba_product_id', $alibabaId)->first() : null;
+        if ($saved) {
+            SyncPriceRule::start($saved);
+        }
         if ($saved && $saved->sync_markup_value !== null) {
             $margin = (float) $saved->sync_markup_value;
             $resolvedMarkupType = $saved->sync_markup_type === 'fixed' ? 'fixed' : 'percentage';
         } else {
             $margin = $profitMarginPercent ?? $cfg['default_profit_margin'];
-            $margin = is_numeric($margin) && (float) $margin > 0 ? (float) $margin : 25.0;
+            $margin = is_numeric($margin) ? max(0.0, (float) $margin) : 0.0;
         }
 
         return DB::transaction(function () use ($detail, $alibabaId, $margin, $resolvedMarkupType, $categoryId, $stockFallback, $productStatus) {

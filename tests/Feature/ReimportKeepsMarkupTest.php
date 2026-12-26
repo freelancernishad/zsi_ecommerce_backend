@@ -11,7 +11,7 @@ use CjDropshipping\Services\CjImportService;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Tests\TestCase;
 
-/** Importing a product again keeps its saved markup, also 0; a new product gets the default margin. */
+/** Importing a product again keeps its saved markup, also 0; a new product gets 0% unless a margin was chosen or saved in Settings. */
 class ReimportKeepsMarkupTest extends TestCase
 {
     use RefreshDatabase;
@@ -23,6 +23,16 @@ class ReimportKeepsMarkupTest extends TestCase
             'category_id' => $category->id, 'sync_markup_type' => 'percentage', 'sync_markup_value' => 0, $column => 'OLD1'])->save();
     }
 
+    /** A chosen 0: a new product sells at cost, an existing one keeps its saved markup, or the one its price shows. */
+    private function assertZeroKeepsSaved(string $column, \Closure $import): void
+    {
+        $this->assertEqualsWithDelta(12.00, (float) $import('NEW2', 0.0)->fresh()->price, 0.001);
+        Product::where($column, 'NEW2')->update(['sync_markup_type' => 'percentage', 'sync_markup_value' => 30]);
+        $this->assertEqualsWithDelta(15.60, (float) $import('NEW2', 0.0)->fresh()->price, 0.001);
+        Product::where($column, 'NEW2')->update(['sync_markup_type' => null, 'sync_markup_value' => null, 'price' => 15, 'cost_per_item' => 10]);
+        $this->assertEqualsWithDelta(18.00, (float) $import('NEW2', 0.0)->fresh()->price, 0.001);
+    }
+
     public function test_cj(): void
     {
         $this->existing('cj_product_id');
@@ -31,7 +41,8 @@ class ReimportKeepsMarkupTest extends TestCase
         $import = new CjImportService($cj);
 
         $this->assertEqualsWithDelta(12.00, (float) $import->importCjProduct('OLD1')->fresh()->price, 0.001);
-        $this->assertEqualsWithDelta(14.40, (float) $import->importCjProduct('NEW1')->fresh()->price, 0.001);
+        $this->assertEqualsWithDelta(12.00, (float) $import->importCjProduct('NEW1')->fresh()->price, 0.001);
+        $this->assertZeroKeepsSaved('cj_product_id', fn (string $id, ?float $margin) => $import->importCjProduct($id, $margin));
     }
 
     public function test_aliexpress(): void
@@ -42,7 +53,12 @@ class ReimportKeepsMarkupTest extends TestCase
         $import = new AliExpressImportService($ali);
 
         $this->assertEqualsWithDelta(12.00, (float) $import->importAliExpressProduct('OLD1')->fresh()->price, 0.001);
-        $this->assertEqualsWithDelta(14.40, (float) $import->importAliExpressProduct('NEW1')->fresh()->price, 0.001);
+        $this->assertEqualsWithDelta(12.00, (float) $import->importAliExpressProduct('NEW1')->fresh()->price, 0.001);
+        $this->assertZeroKeepsSaved('aliexpress_product_id', fn (string $id, ?float $margin) => $import->importAliExpressProduct($id, $margin));
+
+        \App\Models\SiteSetting::setValue('aliexpress_default_profit_margin', 10, 'aliexpress');
+        $this->assertEqualsWithDelta(13.20, (float) $import->importAliExpressProduct('NEW3')->fresh()->price, 0.001, 'the default saved in Settings');
+        $this->assertEqualsWithDelta(12.00, (float) $import->importAliExpressProduct('NEW4', 0)->fresh()->price, 0.001, 'a chosen 0 wins over it');
     }
 
     public function test_alibaba(): void
@@ -60,6 +76,7 @@ class ReimportKeepsMarkupTest extends TestCase
         $this->assertEqualsWithDelta(12.00, (float) $import->importProduct('OLD1')->price, 0.001);
         $this->assertEqualsWithDelta(15.00, (float) $import->importProduct('NEW1')->price, 0.001);
         $this->assertEqualsWithDelta(18.00, (float) $import->importProduct('OLD1', 50)->price, 0.001, 'a chosen margin wins');
+        $this->assertZeroKeepsSaved('alibaba_product_id', fn (string $id, ?float $margin) => $import->importProduct($id, $margin));
     }
 
     public function test_amazon_importers(): void

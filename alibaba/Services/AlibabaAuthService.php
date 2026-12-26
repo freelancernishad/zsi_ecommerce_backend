@@ -55,7 +55,7 @@ class AlibabaAuthService
             'rapidapi_host' => trim((string) ($get('alibaba_rapidapi_host', config('alibaba.rapidapi_host', 'alibaba-datahub.p.rapidapi.com')) ?: 'alibaba-datahub.p.rapidapi.com')),
             'timeout' => max(5, min(120, (int) $get('alibaba_timeout', config('alibaba.timeout', 25)))),
             'rate_limit_delay_ms' => max(100, min(10000, (int) $get('alibaba_rate_limit_delay_ms', config('alibaba.rate_limit_delay_ms', 1000)))),
-            'default_profit_margin' => (float) $get('alibaba_default_profit_margin', config('alibaba.default_profit_margin', 25.0)),
+            'default_profit_margin' => (float) $get('alibaba_default_profit_margin', config('alibaba.default_profit_margin', 0.0)),
             'default_stock' => max(0, (int) $get('alibaba_default_stock', config('alibaba.default_stock', 50))),
             'default_status' => in_array((string) $get('alibaba_default_status', config('alibaba.default_status', 'draft')), ['published', 'draft'], true)
                 ? (string) $get('alibaba_default_status', config('alibaba.default_status', 'draft'))

@@ -431,7 +431,7 @@ class WalmartInventoryService
 
         $markupVal = $product->sync_markup_value !== null
             ? (float) $product->sync_markup_value
-            : (float) ($walmartCfg['default_profit_margin'] ?? 20.0);
+            : (float) ($walmartCfg['default_profit_margin'] ?? 0.0);
 
         $targetPrice = WalmartHelper::calculateRetailPrice($remoteCost, $markupType, $markupVal) ?? $currentPrice;
 

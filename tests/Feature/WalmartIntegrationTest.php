@@ -834,6 +834,7 @@ class WalmartIntegrationTest extends TestCase
         ]);
 
         $product = $imported['product'];
+        $this->assertEqualsWithDelta((float) $product->cost_per_item, (float) $product->price, 0.001, 'a chosen 0% sells at cost');
         $this->assertSame(24, (int) $product->stock_quantity);
         $this->assertCount(2, $product->variants);
         $this->assertSame(12, (int) $product->variants->firstWhere('walmart_variant_id', '21314309401')->stock);
@@ -847,6 +848,13 @@ class WalmartIntegrationTest extends TestCase
         $this->assertNull($again->sale_price);
         $this->assertNull($again->variants->firstWhere('walmart_variant_id', '21314309401')->discount_price);
         $this->assertEquals(4.12, (float) $again->variants->firstWhere('walmart_variant_id', '21362815600')->discount_price);
+
+        // Nothing or 0 chosen: the saved 50% stays.
+        foreach ([[], ['markup_type' => 'fixed', 'markup_value' => 0]] as $options) {
+            $kept = $importService->importProduct('21362815600', $options)['product']->fresh();
+            $this->assertSame('percentage', $kept->sync_markup_type);
+            $this->assertEquals(50, (float) $kept->sync_markup_value);
+        }
     }
 
     public function test_walmart_jit_sync_on_detail_view_cart_and_checkout(): void

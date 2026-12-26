@@ -39,7 +39,7 @@ class ProcessCjBulkImportJob implements ShouldQueue
     /**
      * Create a new job instance.
      */
-    public function __construct(array $cjProductIds, float $profitMarginPercent = 20.0, ?int $categoryId = null, ?string $tenantDatabase = null)
+    public function __construct(array $cjProductIds, float $profitMarginPercent = 0.0, ?int $categoryId = null, ?string $tenantDatabase = null)
     {
         $this->cjProductIds = $cjProductIds;
         $this->profitMarginPercent = $profitMarginPercent;

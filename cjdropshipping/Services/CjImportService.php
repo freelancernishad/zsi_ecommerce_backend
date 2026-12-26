@@ -92,7 +92,8 @@ class CjImportService
 
         $existing = Product::where('cj_product_id', $cjProductId)->first();
 
-        if ($profitMarginPercent !== null) {
+        // Nothing or 0 chosen: importing again keeps the markup of the product; a new product gets 0%.
+        if ($profitMarginPercent !== null && ($profitMarginPercent != 0 || !$existing)) {
             $resolvedMarkupType = in_array($markupType, ['percentage', 'fixed'], true) ? $markupType : 'percentage';
             $resolvedMarkupValue = round((float) $profitMarginPercent, 2);
         } elseif ($existing && !empty($existing->sync_markup_type) && $existing->sync_markup_value !== null) {
@@ -111,9 +112,6 @@ class CjImportService
             $resolvedMarkupValue = 0.0;
         }
 
-        // Default margin only for new products: a re-import keeps the markup the product has.
-        $hasMarkup = ($existing && ((!empty($existing->sync_markup_type) && $existing->sync_markup_value !== null) || ((float) $existing->cost_per_item > 0 && (float) $existing->price > 0)));
-        if ($resolvedMarkupValue <= 0 && !$hasMarkup) { $resolvedMarkupType = 'percentage'; $db = \App\Models\SiteSetting::getValue('default_markup_percent', 20); $resolvedMarkupValue = is_numeric($db) && (float) $db > 0 ? (float) $db : 20.0; }
         return DB::transaction(function () use ($cjData, $resolvedMarkupType, $resolvedMarkupValue, $categoryId, $existing) {
             $costPrice = $this->parsePrice($cjData['sellPrice'] ?? 0);
             $salePrice = $costPrice <= 0 ? 0.0 : (($resolvedMarkupType === 'fixed')

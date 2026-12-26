@@ -65,7 +65,7 @@ class ProcessWalmartBulkImportCommand extends Command
             $options = [
                 'identifier_type' => $batchData['identifier_type'] ?? 'auto',
                 'markup_type' => $batchData['markup_type'] ?? 'percentage',
-                'markup_value' => isset($batchData['markup_value']) ? (float) $batchData['markup_value'] : (float) ($batchData['profit_margin_percent'] ?? 20.0),
+                'markup_value' => $batchData['markup_value'] ?? $batchData['profit_margin_percent'] ?? null,
                 'category_id' => !empty($batchData['category_id']) ? (int) $batchData['category_id'] : null,
                 'default_stock' => !empty($batchData['default_stock']) ? (int) $batchData['default_stock'] : 20,
                 'status' => (string) ($batchData['product_status'] ?? 'draft'),

@@ -73,8 +73,14 @@ class WalmartImportService
 
             $markupType = $this->resolveMarkupType($options, $existingProduct, $settings);
             $markupValue = $this->resolveMarkupValue($options, $markupType, $existingProduct, $settings);
-            // Default margin only without a saved markup: a re-import keeps what the product has.
-            if ($markupValue <= 0 && $existingProduct?->sync_markup_value === null) { $markupType = 'percentage'; $markupValue = 20.0; }
+            // Nothing or 0 chosen: importing again keeps the markup of the product.
+            if ($existingProduct && $this->resolveMarkupValue($options, $markupType, null, []) == 0) {
+                \App\Support\SyncPriceRule::start($existingProduct);
+                if ($existingProduct->sync_markup_value !== null) {
+                    $markupType = $existingProduct->sync_markup_type === 'fixed' ? 'fixed' : 'percentage';
+                    $markupValue = (float) $existingProduct->sync_markup_value;
+                }
+            }
             $defaultStock = isset($options['default_stock']) && is_numeric($options['default_stock'])
                 ? max(0, (int) $options['default_stock'])
                 : max(0, (int) ($settings['default_stock'] ?? 0));
@@ -354,7 +360,7 @@ class WalmartImportService
         if ($existing && $existing->sync_markup_value !== null) {
             return (float) $existing->sync_markup_value;
         }
-        return (float) ($settings['default_profit_margin'] ?? 20.0);
+        return (float) ($settings['default_profit_margin'] ?? 0.0);
     }
 
     protected function resolveBrandId(?string $rawBrand, ?Product $existing): ?int

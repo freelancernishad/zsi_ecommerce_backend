@@ -70,7 +70,7 @@ class WalmartAuthService
             'max_requests_per_minute' => max(1, min(300, (int) $get('walmart_max_requests_per_minute', config('walmart.max_requests_per_minute', 30)))),
             'retry_attempts' => max(0, min(5, (int) $get('walmart_retry_attempts', config('walmart.retry_attempts', 2)))),
             'default_markup_type' => (string) ($get('walmart_default_markup_type', config('walmart.default_markup_type', 'percentage')) ?: 'percentage'),
-            'default_profit_margin' => (float) $get('walmart_default_profit_margin', config('walmart.default_profit_margin', 20.0)),
+            'default_profit_margin' => (float) $get('walmart_default_profit_margin', config('walmart.default_profit_margin', 0.0)),
             'default_category_id' => $get('walmart_default_category_id', config('walmart.default_category_id')) ? (int) $get('walmart_default_category_id') : null,
             'default_stock' => max(0, (int) $get('walmart_default_stock', config('walmart.default_stock', 0))),
             'default_status' => in_array((string) $get('walmart_default_status', config('walmart.default_status', 'draft')), ['published', 'draft'], true)

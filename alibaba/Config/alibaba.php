@@ -39,7 +39,7 @@ return [
     'rate_limit_delay_ms' => (int) env('ALIBABA_RATE_LIMIT_DELAY_MS', 1000),
 
     // Import Defaults
-    'default_profit_margin' => (float) env('ALIBABA_PROFIT_MARGIN', 25.0),
+    'default_profit_margin' => 0.0, // no markup unless the admin sets one in Settings
     'default_stock' => (int) env('ALIBABA_DEFAULT_STOCK', 50),
     'default_status' => env('ALIBABA_DEFAULT_STATUS', 'draft'), // draft | published
     'max_moq' => (int) env('ALIBABA_MAX_MOQ', 5),
