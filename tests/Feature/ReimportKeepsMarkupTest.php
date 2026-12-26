@@ -78,7 +78,7 @@ class ReimportKeepsMarkupTest extends TestCase
         $this->assertEqualsWithDelta(11.00, (float) $old->variants->first()->price, 0.001);
         $this->assertSame('fixed', $old->sync_markup_type);
         $this->assertEqualsWithDelta(-1, (float) $old->sync_markup_value, 0.001);
-        $this->assertEqualsWithDelta(14.40, (float) $viaDataset('B0MARKUP02', [])->price, 0.001);
+        $this->assertEqualsWithDelta(12.00, (float) $viaDataset('B0MARKUP02', [])->price, 0.001, 'a new product without a margin sells at cost');
 
         $again = $this->app->make(\Amazon\Services\AmazonImportService::class)
             ->persistNormalizedProduct(['asin' => 'B0MARKUP01', 'title' => 'Lamp for desks', 'price' => 20.00,

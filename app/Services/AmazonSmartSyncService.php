@@ -5188,10 +5188,8 @@ class AmazonSmartSyncService
         }
 
         $resolved = $this->inferExistingMarkup($product);
-        if ($resolved['type'] === 'fixed') {
-            return max(0.01, round($suppCost + $resolved['value'], 2));
-        }
-        return max(0.01, round($suppCost * (1 + ($resolved['value'] / 100)), 2));
+
+        return SyncPriceRule::retailPrice($resolved['type'], (float) $resolved['value'], $suppCost);
     }
 
     /**

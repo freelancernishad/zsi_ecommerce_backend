@@ -1685,11 +1685,12 @@ class AmazonDatasetImportService
         $saved = Product::where('amazon_asin', $asin)->first();
         $given = $markupType === 'fixed' ? $fixedMarkupAmount : $profitMarginPercent;
         $priceRule = null;
+        $costs = [];
+        foreach ((array) ($item['variants'] ?? []) as $v) {
+            $costs[strtoupper(trim((string) ($v['asin'] ?? $asin)))] = (float) ($v['price'] ?? 0) ?: (float) ($v['lowest_other_seller_price'] ?? 0);
+        }
+        SyncPriceRule::refuseMinusAbovePrice($markupType, $given, [...array_values($costs), $costPrice], $saved);
         if ($saved) {
-            $costs = [];
-            foreach ((array) ($item['variants'] ?? []) as $v) {
-                $costs[strtoupper(trim((string) ($v['asin'] ?? $asin)))] = (float) ($v['price'] ?? 0) ?: (float) ($v['lowest_other_seller_price'] ?? 0);
-            }
             $priceRule = SyncPriceRule::startForAmazon($saved, $costs, $costPrice, $given == 0);
         }
         if ($given == 0 && $saved && $saved->sync_markup_value !== null) {
@@ -1697,16 +1698,13 @@ class AmazonDatasetImportService
             $fixedMarkupAmount = $markupType === 'fixed' ? (float) $saved->sync_markup_value : 0.0;
             $profitMarginPercent = $markupType === 'fixed' ? 0.0 : (float) $saved->sync_markup_value;
         }
-        // A new product without a margin gets the default one, as in AmazonImportService.
+        // A new product without a margin gets 0%, as in AmazonImportService.
         if ($given == 0 && $saved?->sync_markup_value === null) {
             $markupType = 'percentage';
-            $default = \App\Models\SiteSetting::getValue('default_markup_percent', 20);
-            $profitMarginPercent = is_numeric($default) && (float) $default > 0 ? (float) $default : 20.0;
+            $profitMarginPercent = 0.0;
         }
 
-        $salePrice = ($markupType === 'fixed')
-            ? round(max(0.01, $costPrice + $fixedMarkupAmount), 2)
-            : round(max(0.01, $costPrice * (1 + ($profitMarginPercent / 100))), 2);
+        $salePrice = SyncPriceRule::retailPrice($markupType, $markupType === 'fixed' ? $fixedMarkupAmount : $profitMarginPercent, $costPrice);
 
         if ($priceRule && empty($item['variants'])) {
             $salePrice = $priceRule->check((float) $saved->price, $salePrice, $costPrice, $asin);
@@ -1949,9 +1947,7 @@ class AmazonDatasetImportService
                         $vCost = $costPrice;
                     }
 
-                    $vPrice = ($markupType === 'fixed')
-                        ? round(max(0.01, $vCost + $fixedMarkupAmount), 2)
-                        : round(max(0.01, $vCost * (1 + ($profitMarginPercent / 100))), 2);
+                    $vPrice = SyncPriceRule::retailPrice($markupType, $markupType === 'fixed' ? $fixedMarkupAmount : $profitMarginPercent, $vCost);
 
                     // Match AmazonImportService: never copy parent price onto out-of-stock variants without a source price
                     if ($vPrice <= 0 && $vStock > 0) {

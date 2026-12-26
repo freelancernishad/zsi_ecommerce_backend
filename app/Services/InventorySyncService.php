@@ -1065,10 +1065,7 @@ class InventorySyncService
         }
 
         if (!empty($product->sync_markup_type) && $product->sync_markup_value !== null) {
-            $val = (float) $product->sync_markup_value;
-            return max(0.01, $product->sync_markup_type === 'fixed'
-                ? round($suppCost + $val, 2)
-                : round($suppCost * (1 + ($val / 100)), 2));
+            return SyncPriceRule::retailPrice($product->sync_markup_type, (float) $product->sync_markup_value, $suppCost);
         }
 
         $baseCost = (float) ($product->cost_per_item ?? 0);

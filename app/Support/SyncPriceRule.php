@@ -98,6 +98,44 @@ class SyncPriceRule
         return $isCleanFixed && !$isCleanPercent ? ['fixed', $diff] : ['percentage', $percent];
     }
 
+    /**
+     * Supplier cost plus the markup. A minus sells below cost on purpose, but one that eats the whole price
+     * (e.g. -$5 on a $4 option) is not used: that option sells at cost, never for a cent.
+     */
+    public static function retailPrice(?string $type, float $value, float $cost): float
+    {
+        $price = $type === 'fixed' ? $cost + $value : $cost * (1 + $value / 100);
+        if ($price <= 0 && $cost > 0) {
+            $price = $cost;
+        }
+
+        return max(0.01, round($price, 2));
+    }
+
+    /**
+     * Refuses a newly chosen minus that is as large as the supplier price. A re-sync passes the saved markup and goes on.
+     *
+     * @param array<int|string, float> $costs
+     */
+    public static function refuseMinusAbovePrice(string $type, float $value, array $costs, ?Product $saved): void
+    {
+        $isSaved = $saved && $saved->sync_markup_value !== null
+            && ($saved->sync_markup_type === 'fixed') === ($type === 'fixed')
+            && abs((float) $saved->sync_markup_value - $value) < 0.005;
+        $costs = array_filter($costs, fn ($cost) => $cost > 0);
+        if ($value >= 0 || $isSaved || $costs === []) {
+            return;
+        }
+        $lowest = min($costs);
+        if ($type === 'fixed' ? $lowest + $value <= 0 : $value <= -100) {
+            throw new \Exception(sprintf(
+                'The markup of %s is too low: the cheapest option costs $%.2f, so nothing would be left of the price. Choose a smaller minus.',
+                $type === 'fixed' ? sprintf('-$%.2f', abs($value)) : round($value, 2) . '%',
+                $lowest
+            ), 422);
+        }
+    }
+
     /** The price to use: the new one, or the old one when the change is only rounding or needs an admin. */
     public function check(float $oldPrice, float $newPrice, float $cost, string $label): float
     {

@@ -281,11 +281,12 @@ class AmazonImportService
             // No margin chosen: keep the one saved on the product.
             $given = $markupType === 'fixed' ? $fixedMarkupAmount : $profitMarginPercent;
             $priceRule = null;
+            $costs = [];
+            foreach ((array) ($amazonData['variants'] ?? []) as $v) {
+                $costs[strtoupper(trim((string) ($v['asin'] ?? $asin)))] = (float) ($v['price'] ?? 0);
+            }
+            SyncPriceRule::refuseMinusAbovePrice($markupType, $given, [...array_values($costs), $costPrice], $existingAmazonProduct);
             if ($existingAmazonProduct) {
-                $costs = [];
-                foreach ((array) ($amazonData['variants'] ?? []) as $v) {
-                    $costs[strtoupper(trim((string) ($v['asin'] ?? $asin)))] = (float) ($v['price'] ?? 0);
-                }
                 $priceRule = SyncPriceRule::startForAmazon($existingAmazonProduct, $costs, $costPrice, $given == 0);
             }
             if ($given == 0 && $existingAmazonProduct && $existingAmazonProduct->sync_markup_value !== null) {
@@ -293,16 +294,13 @@ class AmazonImportService
                 $fixedMarkupAmount = $markupType === 'fixed' ? (float) $existingAmazonProduct->sync_markup_value : 0.0;
                 $profitMarginPercent = $markupType === 'fixed' ? 0.0 : (float) $existingAmazonProduct->sync_markup_value;
             }
-            // The default margin is only for new products. A re-sync keeps the markup saved on the product, also 0 or below.
-            if ($existingAmazonProduct?->sync_markup_value === null && (($markupType === 'fixed' && $fixedMarkupAmount <= 0) || ($markupType !== 'fixed' && $profitMarginPercent <= 0))) {
-                $markupType = 'percentage'; $db = \App\Models\SiteSetting::getValue('default_markup_percent', 20);
-                $profitMarginPercent = is_numeric($db) && (float) $db > 0 ? (float) $db : 20.0;
+            // Without a chosen margin the default is 0%: the product sells at the Amazon price. The shop's default margin is for other suppliers.
+            // A re-sync keeps the markup saved on the product, also 0 or below.
+            if ($given == 0 && $existingAmazonProduct?->sync_markup_value === null) {
+                $markupType = 'percentage';
+                $profitMarginPercent = 0.0;
             }
-            if ($markupType === 'fixed') {
-                $salePrice = round(max(0.01, $costPrice + $fixedMarkupAmount), 2);
-            } else {
-                $salePrice = round(max(0.01, $costPrice * (1 + ($profitMarginPercent / 100))), 2);
-            }
+            $salePrice = SyncPriceRule::retailPrice($markupType, $markupType === 'fixed' ? $fixedMarkupAmount : $profitMarginPercent, $costPrice);
 
             if ($priceRule && empty($amazonData['variants'])) {
                 $salePrice = $priceRule->check((float) $existingAmazonProduct->price, $salePrice, $costPrice, (string) $asin);
@@ -595,11 +593,7 @@ class AmazonImportService
                 $deferredVariants = [];
                 foreach ($amazonData['variants'] as $v) {
                     $vCost = (float) ($v['price'] ?? $costPrice);
-                    if ($markupType === 'fixed') {
-                        $vPrice = round(max(0.01, $vCost + $fixedMarkupAmount), 2);
-                    } else {
-                        $vPrice = round(max(0.01, $vCost * (1 + ($profitMarginPercent / 100))), 2);
-                    }
+                    $vPrice = SyncPriceRule::retailPrice($markupType, $markupType === 'fixed' ? $fixedMarkupAmount : $profitMarginPercent, $vCost);
                     $vLabel = $v['title'] ?? 'Default Title';
                     $vSku = $v['sku'] ?? ($product->sku . '-' . ($v['id'] ?? Str::random(4)));
                     $vStock = (isset($v['available']) && $v['available'] === false)

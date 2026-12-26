@@ -2049,9 +2049,7 @@ class AmazonCustomScraperService
                 ];
 
                 if ($costPrice !== null && $costPrice > 0) {
-                    $salePrice = $markupType === 'fixed'
-                        ? round(max(0.01, $costPrice + $markupValue), 2)
-                        : round(max(0.01, $costPrice * (1 + ($markupValue / 100))), 2);
+                    $salePrice = SyncPriceRule::retailPrice($markupType, $markupValue, (float) $costPrice);
 
                     $salePrice = $priceRule->check((float) $product->price, $salePrice, $costPrice, $asin);
                     $listCost = (float) ($raw['pricing_summary']['list_price'] ?? $raw['price']['list_price'] ?? 0);
@@ -2101,9 +2099,7 @@ class AmazonCustomScraperService
                 ];
 
                 if ($costPrice !== null && $costPrice > 0) {
-                    $vUpdate['price'] = $markupType === 'fixed'
-                        ? round(max(0.01, $costPrice + $markupValue), 2)
-                        : round(max(0.01, $costPrice * (1 + ($markupValue / 100))), 2);
+                    $vUpdate['price'] = SyncPriceRule::retailPrice($markupType, $markupValue, (float) $costPrice);
                     if ($priceRule) {
                         $vUpdate['price'] = $priceRule->check((float) $variant->price, $vUpdate['price'], $costPrice, $asin);
                     }
