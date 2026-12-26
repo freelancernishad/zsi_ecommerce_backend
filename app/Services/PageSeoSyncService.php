@@ -769,6 +769,8 @@ class PageSeoSyncService
                 $response = Http::connectTimeout(1)
                     ->timeout(1)
                     ->acceptJson()
+                    ->withoutRedirecting()
+                    ->withHeaders(self::storefrontSecretHeader($baseUrl))
                     ->get("{$baseUrl}/api/internal/seo-routes");
 
                 if ($response->successful()) {
@@ -783,6 +785,21 @@ class PageSeoSyncService
         }
 
         return [];
+    }
+
+    /** The shared secret goes only to our own storefronts, never to an address that was typed in the settings. */
+    private static function storefrontSecretHeader(string $baseUrl): array
+    {
+        $host = strtolower((string) parse_url($baseUrl, PHP_URL_HOST));
+        $own = [
+            '127.0.0.1', 'localhost',
+            strtolower((string) parse_url((string) config('services.revalidate.frontend_url'), PHP_URL_HOST)),
+            strtolower((string) parse_url((string) config('app.frontend_url'), PHP_URL_HOST)),
+            ...array_map('strtolower', array_keys((array) config('tenants.domains', []))),
+        ];
+        $secret = (string) config('services.revalidate.secret');
+
+        return $secret !== '' && $host !== '' && in_array($host, $own, true) ? ['x-revalidate-secret' => $secret] : [];
     }
 
     public static function humanizePath(string $path): string

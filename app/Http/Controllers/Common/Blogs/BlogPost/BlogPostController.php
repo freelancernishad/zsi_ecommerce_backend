@@ -13,6 +13,8 @@ use App\Http\Requests\Common\Blogs\BlogPostStoreRequest;
 
 class BlogPostController extends Controller
 {
+    private const PUBLIC_LIMIT = 200;
+
     public function __construct(protected FileUploadService $fileUploadService)
     {
     }
@@ -45,7 +47,7 @@ class BlogPostController extends Controller
         } catch (\Throwable $e) {
             return response()->json([
                 'success' => false,
-                'message' => 'S3 image upload failed: ' . $e->getMessage(),
+                'message' => \App\Support\PublicError::text($e, 'The image could not be uploaded.'),
             ], 500);
         }
     }
@@ -71,6 +73,15 @@ class BlogPostController extends Controller
         return $slug;
     }
 
+    /** Visitors get at most PUBLIC_LIMIT articles a request; ?page= gives the older ones. */
+    private function limited($query, Request $request)
+    {
+        $wanted = (int) $request->input('limit');
+        $limit = $wanted > 0 ? min($wanted, self::PUBLIC_LIMIT) : self::PUBLIC_LIMIT;
+
+        return $query->forPage(max(1, min(10000, (int) $request->input('page', 1))), $limit);
+    }
+
     /**
      * Display a listing of the articles.
      */
@@ -87,8 +98,7 @@ class BlogPostController extends Controller
             ], 200);
         }
 
-        $query = Article::with(['categories', 'author'])
-            ->where('status', 'published');
+        $query = Article::with(['categories', 'author'])->live();
 
         if ($request->filled('category')) {
             $categorySlug = (string) $request->input('category');
@@ -117,11 +127,7 @@ class BlogPostController extends Controller
             $query->orderByDesc('published_at')->orderByDesc('id');
         }
 
-        if ($request->filled('limit') && (int) $request->input('limit') > 0) {
-            $query->limit((int) $request->input('limit'));
-        }
-
-        $articles = $query->get();
+        $articles = $this->limited($query, $request)->get();
 
         return response()->json([
             'message' => 'Articles retrieved successfully',
@@ -184,7 +190,7 @@ class BlogPostController extends Controller
     {
         $article = Article::with(['categories', 'author'])
             ->where('slug', $slug)
-            ->where('status', 'published')
+            ->live()
             ->first();
 
         if (!$article) {
@@ -202,7 +208,7 @@ class BlogPostController extends Controller
         $related = collect();
         if (!empty($categoryIds)) {
             $related = Article::with(['categories', 'author'])
-                ->where('status', 'published')
+                ->live()
                 ->where('id', '!=', $article->id)
                 ->whereHas('categories', function ($q) use ($categoryIds) {
                     $q->whereIn('blog_categories.id', $categoryIds);
@@ -216,7 +222,7 @@ class BlogPostController extends Controller
         if ($related->count() < 3) {
             $excludeIds = $related->pluck('id')->push($article->id)->all();
             $more = Article::with(['categories', 'author'])
-                ->where('status', 'published')
+                ->live()
                 ->whereNotIn('id', $excludeIds)
                 ->orderByDesc('published_at')
                 ->orderByDesc('id')
@@ -236,9 +242,10 @@ class BlogPostController extends Controller
     /**
      * Display the specified article with its categories.
      */
-    public function show($id)
+    public function show(Request $request, $id)
     {
-        $query = Article::with(['categories', 'author']);
+        $query = Article::with(['categories', 'author'])
+            ->when(!$request->is('api/admin/*'), fn ($q) => $q->live());
         $article = is_numeric($id)
             ? $query->find($id)
             : $query->where('slug', $id)->first();
@@ -403,7 +410,7 @@ class BlogPostController extends Controller
 
             $articles = Article::with(['categories', 'author'])->whereHas('categories', function ($query) use ($category) {
                 $query->whereIn('blog_categories.id', $category->descendantsAndSelf()->pluck('id'));
-            })->get();
+            })->when(!$request->is('api/admin/*'), fn ($q) => $this->limited($q->live()->orderByDesc('published_at')->orderByDesc('id'), $request))->get();
 
             return response()->json(['message' => 'Articles retrieved successfully', 'data' => $articles], 200);
         }
@@ -417,7 +424,7 @@ class BlogPostController extends Controller
 
             $articles = Article::with(['categories', 'author'])->whereHas('categories', function ($query) use ($category) {
                 $query->whereIn('blog_categories.id', $category->descendantsAndSelf()->pluck('id'));
-            })->get();
+            })->when(!$request->is('api/admin/*'), fn ($q) => $this->limited($q->live()->orderByDesc('published_at')->orderByDesc('id'), $request))->get();
 
             return response()->json(['message' => 'Articles retrieved successfully', 'data' => $articles], 200);
         }

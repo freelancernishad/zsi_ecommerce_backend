@@ -2,11 +2,11 @@
 
 namespace App\Http\Middleware;
 
-// use App\Models\TokenBlacklist; // Import your TokenBlacklist model
 use App\Support\AuthCookie;
 use Closure;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Auth;
+use Illuminate\Support\Facades\Log;
 
 class AuthenticateAdmin
 {
@@ -19,14 +19,6 @@ class AuthenticateAdmin
      */
     public function handle(Request $request, Closure $next)
     {
-        // Get the Bearer token from the Authorization header
-        // $token = $request->bearerToken();
-
-        // // Check if the token is blacklisted
-        // if ($token && TokenBlacklist::where('token', $token)->exists()) {
-        //     return response()->json([], 401);
-        // }
-
         // Check if the user is authenticated
         if (!Auth::guard('admin')->check()) {
             if ($request->expectsJson()) {
@@ -85,7 +77,10 @@ class AuthenticateAdmin
             // POS category filter needs a read-only categories list.
             || ($request->isMethod('GET')
                 && $request->is('api/admin/categories', 'api/admin/categories/tree'));
-        if (($admin->role ?? 'super_admin') === 'cashier' && !$cashierAllowed) {
+        if ($admin->roleName() === 'cashier' && !$cashierAllowed) {
+            if (!$admin->role) {
+                Log::warning('Admin without a role was treated as cashier. Give the account a role or run the database updates.', ['admin_id' => $admin->id]);
+            }
             return response()->json(['message' => 'Forbidden. Cashier accounts can only use the POS terminal.'], 403);
         }
 

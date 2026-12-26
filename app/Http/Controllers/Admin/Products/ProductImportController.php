@@ -6,6 +6,7 @@ use App\Http\Controllers\Controller;
 use App\Models\Product;
 use App\Models\ProductImage;
 use App\Models\ProductVariant;
+use App\Services\ImportedVariantWriter;
 use Illuminate\Http\Request;
 use Illuminate\Support\Str;
 use Illuminate\Support\Facades\DB;
@@ -21,6 +22,7 @@ class ProductImportController extends Controller
             'default_stock' => 'nullable|numeric|min:0',
             'price_markup'  => 'nullable|numeric|min:-99',
             'status'        => 'nullable|string|in:published,draft',
+            'preview'       => 'nullable|boolean',
         ]);
 
         $file          = $request->file('file');
@@ -47,7 +49,8 @@ class ProductImportController extends Controller
         }
         $defaultStock = (int) $request->input('default_stock', 10);
         $priceMarkup  = (float) $request->input('price_markup', 0);
-        $forcedStatus = $request->input('status', 'published');
+        $forcedStatus = $request->input('status'); // empty: the file's Published column decides
+        $preview      = $request->boolean('preview'); // only tell what would happen, save nothing
 
         // Read and parse CSV
         $path = $file->getRealPath();
@@ -144,6 +147,7 @@ class ProductImportController extends Controller
 
         $importedProductsCount = 0;
         $skippedDuplicates = [];
+        $updatedProducts = [];
         $importedVariantsCount = 0;
         $importedImagesCount   = 0;
 
@@ -160,7 +164,7 @@ class ProductImportController extends Controller
                 $tagsRaw     = $this->getValue($firstRow, $headerMap, 'Tags');
                 $seoTitle    = $this->getValue($firstRow, $headerMap, 'SEO Title');
                 $seoDesc     = $this->getValue($firstRow, $headerMap, 'SEO Description');
-                $published   = strtolower($this->getValue($firstRow, $headerMap, 'Published')) !== 'false';
+                $publishedCell = strtolower((string) $this->getValue($firstRow, $headerMap, 'Published'));
 
                 $tags = [];
                 if ($tagsRaw) {
@@ -226,12 +230,12 @@ class ProductImportController extends Controller
                     $sku        = $this->getValue($r, $headerMap, 'Variant SKU');
 
                     $varSellingPrice = $rawPrice;
-                    if ($priceMarkup > 0 && $varSellingPrice > 0) {
-                        $varSellingPrice = round($varSellingPrice * (1 + ($priceMarkup / 100)), 2);
+                    if ($varSellingPrice > 0) {
+                        $varSellingPrice = max(0.01, round($varSellingPrice * (1 + ($priceMarkup / 100)), 2));
                     }
 
                     $varComparePrice = $rawCompare;
-                    if ($priceMarkup > 0 && $varComparePrice > 0) {
+                    if ($varComparePrice > 0) {
                         $varComparePrice = round($varComparePrice * (1 + ($priceMarkup / 100)), 2);
                     }
 
@@ -246,7 +250,8 @@ class ProductImportController extends Controller
                         $salePrice    = null;
                     }
 
-                    $qty = (is_numeric($rawQty) && (int)$rawQty > 0) ? (int)$rawQty : $defaultStock;
+                    // Only an empty cell gets the default stock; 0 and below (oversold) is sold out.
+                    $qty = is_numeric($rawQty) ? max(0, (int) $rawQty) : $defaultStock;
 
                     // Only consider it a variant row if it has an option value, SKU, or Price
                     if (!empty($rowOptValues) || $sku || $rawPrice > 0) {
@@ -255,6 +260,7 @@ class ProductImportController extends Controller
                             'price'             => $regularPrice,
                             'discount_price'    => $salePrice,
                             'sku'               => $sku ?: ($key . '-' . (count($variantRows) + 1)),
+                            'generated_sku'     => !$sku,
                             'available_quantity'=> $qty,
                             'stock'             => $qty,
                             'color'             => $colorVal,
@@ -278,16 +284,6 @@ class ProductImportController extends Controller
                 $baseSalePrice     = $firstPricedVariant['discount_price'] ?? null;
                 $baseOriginalPrice = $baseSalePrice ? $basePrice : null;
 
-                // Never publish a product with no price anywhere: it would show
-                // as $0.00 (and could check out free). Import it as draft so an
-                // admin can set a real price first. Existing products keep their
-                // current status on re-import only if the CSV carries a price;
-                // a price-less re-import also drops to draft rather than
-                // overwriting a good price with 0 in public.
-                $effectiveStatus = $basePrice > 0
-                    ? ($forcedStatus ?: ($published ? 'published' : 'draft'))
-                    : 'draft';
-
                 // Build variant_options JSON
                 $variantOptionsFormatted = [];
                 foreach ($optionValuesCollector as $optName => $valsMap) {
@@ -310,11 +306,22 @@ class ProductImportController extends Controller
                 $mainSku = $variantRows[0]['sku'] ?? ($key . '-MAIN');
 
                 // Check if product already exists by url_handle or sku
-                $existingProduct = Product::where('url_handle', $key)
-                    ->orWhere('sku', $mainSku)
-                    ->first();
+                $existingProduct = Product::where('url_handle', $key)->first()
+                    ?? Product::where('sku', $mainSku)->first();
+
+                // Never publish a product with no price anywhere: it would show
+                // as $0.00 (and could check out free). Import it as draft so an
+                // admin can set a real price first. The status is the one the
+                // admin chose, else the file's Published column, else the status
+                // the product has. A price-less re-import also drops to draft
+                // rather than overwriting a good price with 0 in public.
+                $effectiveStatus = $basePrice > 0
+                    ? ($forcedStatus
+                        ?: ($publishedCell === '' ? ($existingProduct?->status ?: 'published') : ($publishedCell === 'false' ? 'draft' : 'published')))
+                    : 'draft';
 
                 if ($existingProduct) {
+                    $updatedProducts[] = ['id' => $existingProduct->id, 'name' => $existingProduct->name, 'title_in_file' => $title];
                     $product = $existingProduct;
                     $product->update([
                         'name'              => $title,
@@ -331,9 +338,10 @@ class ProductImportController extends Controller
                         'import_source'     => 'shopify',
                     ]);
 
-                    // Remove old images & variants before re-importing
-                    $product->images()->delete();
-                    $product->variants()->delete();
+                    // Pictures are replaced only when the file has some
+                    if ($imagesList) {
+                        $product->images()->delete();
+                    }
                 } else {
                     $dup = \App\Services\ProductDuplicateGuard::findPossibleDuplicate($title);
                     if ($dup) { $skippedDuplicates[] = ['title' => $title, 'existing_product_id' => $dup->id]; continue; }
@@ -374,30 +382,25 @@ class ProductImportController extends Controller
 
                 // Create Product Variants
                 if (!empty($variantRows)) {
-                    foreach ($variantRows as $vData) {
-                        ProductVariant::create([
-                            'product_id'        => $product->id,
-                            'combination_label' => $vData['combination_label'] ?: 'Default',
-                            'price'             => $vData['price'],
-                            'discount_price'    => $vData['discount_price'],
-                            'sku'               => $vData['sku'],
-                            'available_quantity'=> $vData['available_quantity'],
-                            'stock'             => $vData['stock'],
-                            'color'             => $vData['color'],
-                            'size'              => $vData['size'],
-                        ]);
-                        $importedVariantsCount++;
-                    }
+                    ImportedVariantWriter::save($product, array_map(
+                        fn (array $vData) => ['combination_label' => $vData['combination_label'] ?: 'Default'] + $vData,
+                        $variantRows
+                    ));
+                    $importedVariantsCount += count($variantRows);
                 }
             }
 
-            DB::commit();
+            $preview ? DB::rollBack() : DB::commit();
 
             return response()->json([
                 'isError' => false,
                 'status'  => 'success',
-                'message' => "Successfully imported {$importedProductsCount} products with {$importedVariantsCount} variants.",
+                'message' => $preview
+                    ? "Preview: {$importedProductsCount} products with {$importedVariantsCount} variants would be imported, " . count($updatedProducts) . ' of them replace an existing product. Nothing was saved.'
+                    : "Successfully imported {$importedProductsCount} products with {$importedVariantsCount} variants.",
                 'data'    => [
+                    'preview'           => $preview,
+                    'updated_products'  => $updatedProducts,
                     'imported_products' => $importedProductsCount,
                     'imported_variants' => $importedVariantsCount,
                     'imported_images'   => $importedImagesCount,

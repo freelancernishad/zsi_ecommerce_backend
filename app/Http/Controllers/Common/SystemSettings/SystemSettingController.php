@@ -60,9 +60,12 @@ class SystemSettingController extends Controller
 
     public function storeOrUpdate(SystemSettingStoreRequest $request)
     {
-        $settingsData = $request->all();
+        $settingsData = $request->validated();
 
         foreach ($settingsData as $setting) {
+            if (str_starts_with($setting['key'], 'has_')) {
+                continue;
+            }
             // F4: Never overwrite stored secrets with blank values
             if (self::isSecretKey((string) ($setting['key'] ?? '')) && trim((string) ($setting['value'] ?? '')) === '') {
                 continue;
@@ -91,12 +94,9 @@ class SystemSettingController extends Controller
                 'message' => 'Cache cleared and configuration refreshed successfully!',
             ], 200);
         } catch (\Exception $e) {
-            // Log the error and return a failure response
-            \Log::error('Error clearing cache: ' . $e->getMessage());
-
             return response()->json([
                 'message' => 'Failed to clear cache.',
-                'error' => $e->getMessage(),
+                'error' => \App\Support\PublicError::text($e, 'The cache could not be cleared.'),
             ], 500);
         }
     }

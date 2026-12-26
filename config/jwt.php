@@ -91,7 +91,8 @@ return [
     |--------------------------------------------------------------------------
     |
     | Specify the length of time (in minutes) that the token will be valid for.
-    | Defaults to 1 hour.
+    | Customers: 7 days, renewed while they use the shop. Admins have their own,
+    | shorter time: "admin_token_minutes" in config/auth_cookie.php.
     |
     | You can also set this to null, to yield a never expiring token.
     | Some people may want this behaviour for e.g. a mobile app.
@@ -101,7 +102,7 @@ return [
     |
     */
 
-    'ttl' => env('JWT_TTL', 43200),
+    'ttl' => (int) env('JWT_TTL', 10080),
 
     /*
     |--------------------------------------------------------------------------
@@ -111,7 +112,7 @@ return [
     | Specify the length of time (in minutes) that the token can be refreshed
     | within. I.E. The user can refresh their token within a 2 week window of
     | the original token being created until they must re-authenticate.
-    | Defaults to 2 weeks.
+    | Defaults to 30 days, the life of the customer cookie.
     |
     | You can also set this to null, to yield an infinite refresh time.
     | Some may want this instead of never expiring tokens for e.g. a mobile app.
@@ -120,7 +121,7 @@ return [
     |
     */
 
-    'refresh_ttl' => env('JWT_REFRESH_TTL', 525600),
+    'refresh_ttl' => (int) env('JWT_REFRESH_TTL', 43200),
 
     /*
     |--------------------------------------------------------------------------
@@ -215,11 +216,12 @@ return [
     |--------------------------------------------------------------------------
     |
     | In order to invalidate tokens, you must have the blacklist enabled.
-    | If you do not want or need this functionality, then set this to false.
+    | Always on: without it a copied login keeps working after logout. It can not
+    | be switched off by .env or by a store setting.
     |
     */
 
-    'blacklist_enabled' => env('JWT_BLACKLIST_ENABLED', true),
+    'blacklist_enabled' => true,
 
     /*
     | -------------------------------------------------------------------------
@@ -234,7 +236,7 @@ return [
     |
     */
 
-    'blacklist_grace_period' => env('JWT_BLACKLIST_GRACE_PERIOD', 0),
+    'blacklist_grace_period' => (int) env('JWT_BLACKLIST_GRACE_PERIOD', 30),
 
     /*
     |--------------------------------------------------------------------------
@@ -296,7 +298,7 @@ return [
         |
         */
 
-        'storage' => Tymon\JWTAuth\Providers\Storage\Illuminate::class,
+        'storage' => App\Support\JwtBlacklistStorage::class,
 
     ],
 

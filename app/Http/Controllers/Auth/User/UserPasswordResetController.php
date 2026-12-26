@@ -101,7 +101,8 @@ class UserPasswordResetController extends Controller
         $user = User::where('email', strtolower(trim((string) $email)))->first();
 
         // Always return generic response to prevent account enumeration (#63)
-        if (!$user) {
+        // and the same answer when this account already got its codes for this hour (#96).
+        if (!$user || !\App\Support\OtpLimiter::mayIssue('password_reset', $user->email)) {
             return response()->json([
                 'message' => 'If an account exists with that email, an OTP and reset link have been sent.',
                 'email' => $email,
@@ -110,7 +111,7 @@ class UserPasswordResetController extends Controller
 
         // Build reset URL strictly from the store's own URL (#17)
         $branding = \App\Providers\AppServiceProvider::resolveEmailBranding();
-        $redirectUrlBase = rtrim((string) ($branding['storeUrl'] ?? config('app.frontend_url', 'http://localhost:3000')), '/') . '/reset-password';
+        $redirectUrlBase = rtrim((string) ($branding['storeUrl'] ?? (config('app.frontend_url') ?: 'http://localhost:3000')), '/') . '/reset-password';
 
         // Generate a password reset token
         $token = Password::createToken($user);
@@ -123,7 +124,6 @@ class UserPasswordResetController extends Controller
         $user->otp_expires_at = now()->addMinutes(10);
         $user->otp_purpose = 'password_reset';
         $user->save();
-        \Illuminate\Support\Facades\Cache::forget('otp_attempts:' . strtolower($user->email));
 
         // Send OTP & Link email (generic message to prevent account enumeration, F1/F14)
         try {
@@ -165,22 +165,22 @@ class UserPasswordResetController extends Controller
             return ['errorResponse' => response()->json(['error' => 'Invalid or expired OTP code.'], 400)];
         }
 
+        if (!\App\Support\OtpLimiter::mayGuess('password_reset', $user->email)) {
+            return ['errorResponse' => response()->json(['error' => 'Invalid or expired OTP code.'], 400)];
+        }
+
         if (!Hash::check($request->otp, $user->otp)) {
-            $attemptKey = 'otp_attempts:' . strtolower($user->email);
-            $attempts = (int) \Illuminate\Support\Facades\Cache::increment($attemptKey);
-            \Illuminate\Support\Facades\Cache::put($attemptKey, $attempts, now()->addMinutes(15));
-            if ($attempts >= 5) {
+            if (\App\Support\OtpLimiter::wrong('password_reset', $user->email)) {
                 $user->otp = null;
                 $user->otp_expires_at = null;
                 $user->otp_purpose = null;
                 $user->save();
-                \Illuminate\Support\Facades\Cache::forget($attemptKey);
             }
             // Same answer as an unknown email, or accounts can be enumerated (#63).
             return ['errorResponse' => response()->json(['error' => 'Invalid or expired OTP code.'], 400)];
         }
 
-        \Illuminate\Support\Facades\Cache::forget('otp_attempts:' . strtolower($user->email));
+        \App\Support\OtpLimiter::right('password_reset', $user->email);
 
         return ['user' => $user];
     }

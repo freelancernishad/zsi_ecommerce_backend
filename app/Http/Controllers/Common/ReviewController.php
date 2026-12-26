@@ -23,6 +23,7 @@ class ReviewController extends Controller
         $reviews = Review::where('user_id', Auth::id())
             ->with(['product.images'])
             ->latest()
+            ->limit(200)
             ->get();
 
         return response()->json([
@@ -31,13 +32,16 @@ class ReviewController extends Controller
         ]);
     }
 
-    public function productReviews($productId)
+    /** Without ?page the newest reviews as a plain list, with ?page a paginator. */
+    public function productReviews(Request $request, $productId)
     {
-        $reviews = Review::where('product_id', $productId)
+        $perPage = max(1, min(100, $request->integer('per_page', 50)));
+        $query = Review::where('product_id', $productId)
             ->where('status', 'active')
             ->with(['user:id,name'])
             ->latest()
-            ->get();
+            ->latest('id');
+        $reviews = $request->has('page') ? $query->paginate($perPage) : $query->limit($perPage)->get();
 
         return response()->json([
             'status' => 'success',

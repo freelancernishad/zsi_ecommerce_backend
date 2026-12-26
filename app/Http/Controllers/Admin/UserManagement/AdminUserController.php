@@ -75,12 +75,14 @@ public function index(Request $request)
     }
 
     // Sorting
-    $sortBy = $request->input('sort_by', 'id'); // default sort by id
-    $sortOrder = $request->input('sort_order', 'desc');
+    $sortable = ['id', 'name', 'email', 'phone', 'is_active', 'is_blocked', 'created_at', 'updated_at', 'last_login_at',
+        'orders_count', 'total_spent_sum', 'last_order_at_max'];
+    $sortBy = in_array($request->input('sort_by'), $sortable, true) ? $request->input('sort_by') : 'id';
+    $sortOrder = $request->input('sort_order') === 'asc' ? 'asc' : 'desc';
     $query->orderBy($sortBy, $sortOrder);
 
     // Pagination
-    $perPage = $request->input('per_page', 20);
+    $perPage = max(1, min(100, (int) $request->input('per_page', 20)));
     $users = $query->paginate($perPage);
 
 
@@ -109,13 +111,20 @@ public function index(Request $request)
             ], 404);
         }
 
+        // A new e-mail address plus "forgot password" is the same as taking over the account.
+        if ($request->filled('email')
+            && mb_strtolower(trim((string) $request->input('email'))) !== mb_strtolower(trim((string) $user->email))
+            && !auth('admin')->user()?->hasRole('super_admin')) {
+            return response()->json(['message' => 'Only a super admin can change the e-mail address of a customer.'], 403);
+        }
+
         // Update fields
         $user->fill($request->only([
-            'name', 'email', 'role', 'is_active', 'is_blocked', 'notes', 'phone'
+            'name', 'email', 'is_active', 'is_blocked', 'notes', 'phone'
         ]));
 
         // Capture changes for logging
-        $changes = array_intersect_key($request->only(['name', 'email', 'role', 'is_active', 'is_blocked', 'phone']), $user->getDirty());
+        $changes = array_intersect_key($request->only(['name', 'email', 'is_active', 'is_blocked', 'phone']), $user->getDirty());
         
         $user->save();
 
@@ -165,8 +174,10 @@ public function index(Request $request)
     public function resetPassword(AdminUserResetPasswordRequest $request, $id)
     {
         $user = User::findOrFail($id);
-        $newPassword = $request->input('password', Str::random(10));
+        $newPassword = $request->input('password') ?: Str::random(10);
         $user->password = Hash::make($newPassword);
+        // Ends every login made before this moment.
+        $user->password_changed_at = now();
         $user->save();
 
         // Optionally send email notification

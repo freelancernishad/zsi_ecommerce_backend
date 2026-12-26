@@ -185,10 +185,10 @@ class AmazonScraperService
             $response = Http::withHeaders([
                 'User-Agent' => 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
                 'Accept-Language' => 'en-US,en;q=0.9',
-            ])->withOptions(['allow_redirects' => ['track_redirects' => true]])->timeout(12)->get($trimmed);
+            ])->withOptions(['allow_redirects' => AmazonMarketplace::shareLinkRedirects()])->timeout(12)->get($trimmed);
 
             $effective = (string) ($response->effectiveUri() ?: '');
-            if ($effective !== '' && str_contains(strtolower($effective), 'amazon.')) {
+            if (AmazonMarketplace::hostFromUrl($effective) !== null) {
                 return $effective;
             }
         } catch (Exception $e) {
@@ -235,10 +235,7 @@ class AmazonScraperService
 
         $host = 'www.amazon.com';
         if (str_starts_with($asinOrUrl, 'http')) {
-            $parsedHost = parse_url($asinOrUrl, PHP_URL_HOST);
-            if ($parsedHost && str_contains($parsedHost, 'amazon.')) {
-                $host = $parsedHost;
-            }
+            $host = AmazonMarketplace::hostFromUrl($asinOrUrl) ?? $host;
         }
         $url = "https://{$host}/dp/{$asin}?th=1&psc=1";
         if ($host === 'www.amazon.com') {
@@ -762,6 +759,7 @@ class AmazonScraperService
             'brand' => $brand,
             'vendor' => $brand,
             'price' => $price,
+            'currency' => AmazonMarketplace::currencyForUrl($url) ?? 'USD',
             'list_price' => $listPrice,
             'cost_price' => $price,
             'rating' => $ratingStats['rating'],

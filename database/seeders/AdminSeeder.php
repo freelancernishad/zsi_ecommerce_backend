@@ -21,6 +21,7 @@ class AdminSeeder extends Seeder
                 'email' => 'admin@project-a.com',
                 'password' => Hash::make('project a'),
                 'email_verified_at' => now(),
+                'role' => 'super_admin',
             ]
         );
     }

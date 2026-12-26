@@ -68,9 +68,10 @@ class Admin extends Authenticatable implements JWTSubject, MustVerifyEmail
         ];
     }
 
+    /** An account without a role gets the lowest rights. */
     public function roleName(): string
     {
-        return $this->role ?: 'super_admin';
+        return $this->role ?: 'cashier';
     }
 
     public function hasRole(string ...$roles): bool

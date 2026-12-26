@@ -8,6 +8,7 @@ use App\Models\ProductVariant;
 use App\Models\InventorySyncLog;
 use App\Models\SiteSetting;
 use App\Support\SyncClock;
+use App\Support\SyncPriceRule;
 use AliExpress\Services\AliExpressService;
 use CjDropshipping\Services\CjDropshippingService;
 use Amazon\Services\AmazonScraperService;
@@ -550,7 +551,7 @@ class InventorySyncService
                 }
 
                 if ($isBroken) {
-                    Cache::put("{$tenant}_detail_view_repair_cooldown_{$product->id}", true, now()->addMinutes(10));
+                    Cache::put("{$tenant}_detail_view_repair_cooldown_{$product->id}", true, now()->addMinutes(AmazonSmartSyncService::DETAIL_VIEW_RETRY_MINUTES));
                 }
 
                 $config = $this->getConfig();
@@ -561,12 +562,12 @@ class InventorySyncService
                     '_repaired' => $isBroken,
                 ]);
                 $product->loadMissing('variants');
+                // Set before the call: a failed or broken-off check waits too, before a page view tries again.
+                Cache::put("{$tenant}_detail_view_sync_recent_{$product->id}", true, now()->addMinutes(AmazonSmartSyncService::DETAIL_VIEW_RETRY_MINUTES));
                 $res = $this->syncSingleCjProduct($product, $viewConfig);
 
                 if (($res['status'] ?? '') === 'success') {
                     Cache::put("{$tenant}_detail_view_sync_recent_{$product->id}", true, now()->addHours(self::DETAIL_VIEW_COOLDOWN_HOURS));
-                } else {
-                    Cache::put("{$tenant}_detail_view_sync_recent_{$product->id}", true, 60);
                 }
 
                 $product->refresh();
@@ -607,7 +608,7 @@ class InventorySyncService
                 }
 
                 if ($isBroken) {
-                    Cache::put("{$tenant}_detail_view_repair_cooldown_{$product->id}", true, now()->addMinutes(10));
+                    Cache::put("{$tenant}_detail_view_repair_cooldown_{$product->id}", true, now()->addMinutes(AmazonSmartSyncService::DETAIL_VIEW_RETRY_MINUTES));
                 }
 
                 $config = $this->getConfig();
@@ -617,12 +618,12 @@ class InventorySyncService
                     '_repaired' => $isBroken,
                 ]);
                 $product->loadMissing('variants');
+                // Set before the call: a failed or broken-off check waits too, before a page view tries again.
+                Cache::put("{$tenant}_detail_view_sync_recent_{$product->id}", true, now()->addMinutes(AmazonSmartSyncService::DETAIL_VIEW_RETRY_MINUTES));
                 $res = $this->syncSingleAliExpressProduct($product, $viewConfig);
 
                 if (($res['status'] ?? '') === 'success') {
                     Cache::put("{$tenant}_detail_view_sync_recent_{$product->id}", true, now()->addHours(self::DETAIL_VIEW_COOLDOWN_HOURS));
-                } else {
-                    Cache::put("{$tenant}_detail_view_sync_recent_{$product->id}", true, 60);
                 }
 
                 $product->refresh();
@@ -667,7 +668,7 @@ class InventorySyncService
                 }
 
                 if ($isBroken) {
-                    Cache::put("{$tenant}_detail_view_repair_cooldown_{$product->id}", true, now()->addMinutes(10));
+                    Cache::put("{$tenant}_detail_view_repair_cooldown_{$product->id}", true, now()->addMinutes(AmazonSmartSyncService::DETAIL_VIEW_RETRY_MINUTES));
                 }
 
                 $config = $this->getConfig();
@@ -678,12 +679,12 @@ class InventorySyncService
                     '_repaired' => $isBroken,
                 ]);
                 $product->loadMissing('variants');
+                // Set before the call: a failed or broken-off check waits too, before a page view tries again.
+                Cache::put("{$tenant}_detail_view_sync_recent_{$product->id}", true, now()->addMinutes(AmazonSmartSyncService::DETAIL_VIEW_RETRY_MINUTES));
                 $res = $this->syncSingleWalmartProduct($product, $viewConfig);
 
                 if (($res['status'] ?? '') === 'success') {
                     Cache::put("{$tenant}_detail_view_sync_recent_{$product->id}", true, now()->addHours(self::DETAIL_VIEW_COOLDOWN_HOURS));
-                } else {
-                    Cache::put("{$tenant}_detail_view_sync_recent_{$product->id}", true, 60);
                 }
 
                 $product->refresh();
@@ -723,14 +724,18 @@ class InventorySyncService
                     return ['synced' => false, 'fresh' => true, 'reason' => 'recently_synced'];
                 }
 
+                if ($isBroken) {
+                    Cache::put("{$tenant}_detail_view_repair_cooldown_{$product->id}", true, now()->addMinutes(AmazonSmartSyncService::DETAIL_VIEW_RETRY_MINUTES));
+                }
+
                 $config = $this->getConfig();
                 $product->loadMissing('variants');
+                // Set before the call: a failed or broken-off check waits too, before a page view tries again.
+                Cache::put("{$tenant}_detail_view_sync_recent_{$product->id}", true, now()->addMinutes(AmazonSmartSyncService::DETAIL_VIEW_RETRY_MINUTES));
                 $res = $this->syncSingleAlibabaProduct($product, $config);
 
                 if (($res['status'] ?? '') === 'success') {
                     Cache::put("{$tenant}_detail_view_sync_recent_{$product->id}", true, now()->addHours(self::DETAIL_VIEW_COOLDOWN_HOURS));
-                } else {
-                    Cache::put("{$tenant}_detail_view_sync_recent_{$product->id}", true, 60);
                 }
 
                 $product->refresh();
@@ -766,6 +771,11 @@ class InventorySyncService
         $product = Product::with('variants')->find($productId);
         if (!$product) {
             return ['synced' => false, 'reason' => 'product_not_found'];
+        }
+
+        // Shoppers trigger this sync: a product they cannot buy is never looked up or changed.
+        if ($product->status !== 'published') {
+            return ['synced' => false, 'reason' => 'not_published'];
         }
 
         if ($product->is_amazon_product && !empty($product->amazon_asin)) {
@@ -1034,7 +1044,12 @@ class InventorySyncService
         if (is_numeric($raw)) {
             return max(0.0, (float) $raw);
         }
-        if (is_string($raw) && preg_match('/\d+(?:\.\d+)?/', str_replace(',', '', $raw), $m)) {
+        $raw = is_string($raw) ? str_replace(',', '', $raw) : $raw;
+        // A range such as "10.00-15.00" does not say which option costs what, so the higher end counts.
+        if (is_string($raw) && preg_match('/\d+(?:\.\d+)?\s*[-–—~]+\D{0,5}(\d+(?:\.\d+)?)/u', $raw, $range)) {
+            return (float) $range[1];
+        }
+        if (is_string($raw) && preg_match('/\d+(?:\.\d+)?/', $raw, $m)) {
             return max(0.0, (float) $m[0]);
         }
         return 0.0;
@@ -1081,6 +1096,50 @@ class InventorySyncService
         return max(0.01, round($suppCost, 2));
     }
 
+    /** Find the supplier's option for ours: by id or SKU first, by label only as a fallback. */
+    private function matchSupplierVariant(ProductVariant $lVar, array $supplierVariants): ?array
+    {
+        $matchedSuppVar = null;
+        foreach ($supplierVariants as $sVar) {
+            $sSkuId = (string)($sVar['sku_id'] ?? $sVar['vid'] ?? $sVar['asin'] ?? $sVar['id'] ?? '');
+            $sVarSku = (string)($sVar['variantSku'] ?? $sVar['sku'] ?? '');
+            if (
+                ($lVar->aliexpress_sku_id && $sSkuId !== '' && $lVar->aliexpress_sku_id === $sSkuId) ||
+                ($lVar->cj_vid && $sSkuId !== '' && $lVar->cj_vid === $sSkuId) ||
+                ($lVar->cj_variant_sku && $sVarSku !== '' && $lVar->cj_variant_sku === $sVarSku) ||
+                ($lVar->amazon_asin && $sSkuId !== '' && $lVar->amazon_asin === $sSkuId) ||
+                ($lVar->sku && $sVarSku !== '' && $lVar->sku === $sVarSku) ||
+                ($lVar->sku && $sSkuId !== '' && str_ends_with($lVar->sku, $sSkuId))
+            ) {
+                $matchedSuppVar = $sVar;
+                break;
+            }
+        }
+
+        if (!$matchedSuppVar && trim((string) $lVar->combination_label) !== '') {
+            $localLabel = strtolower(trim((string) $lVar->combination_label));
+            foreach ($supplierVariants as $sVar) {
+                $sVarTitle = (string)($sVar['name'] ?? $sVar['title'] ?? $sVar['variantNameEn'] ?? $sVar['variantKeyEn'] ?? $sVar['variantKey'] ?? '');
+                if ($sVarTitle !== '' && $localLabel === strtolower(trim($sVarTitle))) {
+                    $matchedSuppVar = $sVar;
+                    break;
+                }
+            }
+        }
+
+        return $matchedSuppVar;
+    }
+
+    private function supplierVariantCost(?array $supplierVariant, string $channel): float
+    {
+        return $this->parseSupplierPrice(
+            $supplierVariant['cost_price']
+            ?? $supplierVariant['costPrice']
+            ?? $supplierVariant['variantSellPrice']
+            ?? ($channel === 'amazon' ? ($supplierVariant['price'] ?? 0) : 0)
+        );
+    }
+
     /**
      * Apply variant-level and parent-level stock and price comparisons and updates.
      */
@@ -1099,7 +1158,8 @@ class InventorySyncService
             $newProductPrice = $oldProductPrice;
             $minInStockVariantPrice = null;
             $minVariantPrice = null;
-            $minVariantCost = null;
+            $minVariantCost = 0.0;
+            $minInStockVariantCost = 0.0;
             $suppCost = 0.0;
 
             $supplierVariants = $supplierData['variants'] ?? [];
@@ -1123,36 +1183,22 @@ class InventorySyncService
                     ->unique()
                     ->count() < $localVariants->count();
 
-            // Match variants: Pass 1 by exact supplier SKU/ID; Pass 2 by label fallback only.
+            $priceRule = null;
             if ($localVariants->isNotEmpty() && !empty($supplierVariants)) {
+                $matches = [];
+                $optionPrices = [];
                 foreach ($localVariants as $lVar) {
-                    $matchedSuppVar = null;
-                    foreach ($supplierVariants as $sVar) {
-                        $sSkuId = (string)($sVar['sku_id'] ?? $sVar['vid'] ?? $sVar['asin'] ?? $sVar['id'] ?? '');
-                        $sVarSku = (string)($sVar['variantSku'] ?? $sVar['sku'] ?? '');
-                        if (
-                            ($lVar->aliexpress_sku_id && $sSkuId !== '' && $lVar->aliexpress_sku_id === $sSkuId) ||
-                            ($lVar->cj_vid && $sSkuId !== '' && $lVar->cj_vid === $sSkuId) ||
-                            ($lVar->cj_variant_sku && $sVarSku !== '' && $lVar->cj_variant_sku === $sVarSku) ||
-                            ($lVar->amazon_asin && $sSkuId !== '' && $lVar->amazon_asin === $sSkuId) ||
-                            ($lVar->sku && $sVarSku !== '' && $lVar->sku === $sVarSku) ||
-                            ($lVar->sku && $sSkuId !== '' && str_ends_with($lVar->sku, $sSkuId))
-                        ) {
-                            $matchedSuppVar = $sVar;
-                            break;
-                        }
-                    }
+                    $matches[$lVar->id] = $this->matchSupplierVariant($lVar, $supplierVariants);
+                    $optionPrices[] = [
+                        'price' => (float) $lVar->price,
+                        'effective' => (float) $lVar->discount_price > 0 ? (float) $lVar->discount_price : (float) $lVar->price,
+                        'cost' => $this->supplierVariantCost($matches[$lVar->id], $channel),
+                    ];
+                }
+                $priceRule = SyncPriceRule::start($product, $optionPrices);
 
-                    if (!$matchedSuppVar && trim((string) $lVar->combination_label) !== '') {
-                        $localLabel = strtolower(trim((string) $lVar->combination_label));
-                        foreach ($supplierVariants as $sVar) {
-                            $sVarTitle = (string)($sVar['name'] ?? $sVar['title'] ?? $sVar['variantNameEn'] ?? $sVar['variantKeyEn'] ?? $sVar['variantKey'] ?? '');
-                            if ($sVarTitle !== '' && $localLabel === strtolower(trim($sVarTitle))) {
-                                $matchedSuppVar = $sVar;
-                                break;
-                            }
-                        }
-                    }
+                foreach ($localVariants as $lVar) {
+                    $matchedSuppVar = $matches[$lVar->id];
 
                     $oldVarStock = (int)($lVar->stock ?? $lVar->available_quantity ?? 0);
                     $oldVarPrice = (float)($lVar->price ?? 0);
@@ -1172,12 +1218,7 @@ class InventorySyncService
                             $newVarStock = $oldVarStock;
                         }
 
-                        $suppCostPrice = $this->parseSupplierPrice(
-                            $matchedSuppVar['cost_price']
-                            ?? $matchedSuppVar['costPrice']
-                            ?? $matchedSuppVar['variantSellPrice']
-                            ?? ($channel === 'amazon' ? ($matchedSuppVar['price'] ?? 0) : 0)
-                        );
+                        $suppCostPrice = $this->supplierVariantCost($matchedSuppVar, $channel);
                     } else {
                         // Variant was removed by supplier -> 0 stock
                         $newVarStock = 0;
@@ -1189,10 +1230,8 @@ class InventorySyncService
                     // Calculate updated retail price if cost exists
                     $newVarPrice = $oldVarPrice;
                     if ($suppCostPrice > 0) {
-                        if ($minVariantCost === null || $suppCostPrice < $minVariantCost) {
-                            $minVariantCost = $suppCostPrice;
-                        }
                         $calcPrice = $this->resolveTargetRetailPrice($product, $suppCostPrice, $oldVarPrice, $channel, $config);
+                        $calcPrice = $priceRule->check($oldVarPrice, $calcPrice, $suppCostPrice, (string) $lVar->combination_label);
                         if ($oldVarPrice <= 0) {
                             $newVarPrice = $calcPrice;
                             $priceChanged = true;
@@ -1208,12 +1247,18 @@ class InventorySyncService
                         }
                     }
 
-                    if ($newVarPrice > 0) {
-                        if ($minVariantPrice === null || $newVarPrice < $minVariantPrice) {
-                            $minVariantPrice = $newVarPrice;
+                    $lVar->price = $newVarPrice;
+                    $priceRule->dropSaleBelowCost($lVar, 'discount_price', $suppCostPrice, (string) $lVar->combination_label);
+                    $effectiveVarPrice = (float) $lVar->discount_price > 0 ? (float) $lVar->discount_price : $newVarPrice;
+                    if ($effectiveVarPrice > 0) {
+                        // The product shows the price and the cost of the same option.
+                        if ($minVariantPrice === null || $effectiveVarPrice < $minVariantPrice) {
+                            $minVariantPrice = $effectiveVarPrice;
+                            $minVariantCost = $suppCostPrice;
                         }
-                        if ($newVarStock > 0 && ($minInStockVariantPrice === null || $newVarPrice < $minInStockVariantPrice)) {
-                            $minInStockVariantPrice = $newVarPrice;
+                        if ($newVarStock > 0 && ($minInStockVariantPrice === null || $effectiveVarPrice < $minInStockVariantPrice)) {
+                            $minInStockVariantPrice = $effectiveVarPrice;
+                            $minInStockVariantCost = $suppCostPrice;
                         }
                     }
 
@@ -1253,7 +1298,6 @@ class InventorySyncService
                     // Save updated variant record
                     $lVar->stock = $newVarStock;
                     $lVar->available_quantity = $newVarStock;
-                    $lVar->price = $newVarPrice;
                     $suppVarImage = $matchedSuppVar['image'] ?? $matchedSuppVar['variantImage'] ?? null;
                     if (is_string($suppVarImage) && str_starts_with(trim($suppVarImage), 'http')) {
                         $lVar->image = trim($suppVarImage);
@@ -1278,9 +1322,7 @@ class InventorySyncService
                         $priceChanged = true;
                     }
                 }
-                if ($minVariantCost !== null && $minVariantCost > 0) {
-                    $suppCost = $minVariantCost;
-                }
+                $suppCost = $minInStockVariantPrice !== null ? $minInStockVariantCost : $minVariantCost;
             } else {
                 // Single/Non-variant product
                 if (array_key_exists('stock', $supplierData) && is_numeric($supplierData['stock'])) {
@@ -1309,9 +1351,11 @@ class InventorySyncService
                     $stockChanged = true;
                 }
 
+                $priceRule = SyncPriceRule::start($product, [], $suppCost);
                 $newProductPrice = $oldProductPrice;
                 if ($suppCost > 0) {
                     $calcPrice = $this->resolveTargetRetailPrice($product, $suppCost, $oldProductPrice, $channel, $config);
+                    $calcPrice = $priceRule->check($oldProductPrice, $calcPrice, $suppCost, 'product');
                     if ($oldProductPrice <= 0) {
                         $newProductPrice = $calcPrice;
                         $priceChanged = true;
@@ -1323,30 +1367,29 @@ class InventorySyncService
                         $priceChanged = true;
                     }
                 }
+
+                // The supplier has no options: our single "Default" option is the product itself.
+                $onlyVariant = $localVariants->count() === 1 ? $localVariants->first() : null;
+                if ($onlyVariant && $onlyVariant->combination_label === 'Default') {
+                    $onlyVariant->stock = $suppStock;
+                    $onlyVariant->available_quantity = $suppStock;
+                    if ($newProductPrice > 0) {
+                        $onlyVariant->price = $newProductPrice;
+                    }
+                    $priceRule->dropSaleBelowCost($onlyVariant, 'discount_price', $suppCost, 'Default');
+                    $onlyVariant->save();
+                }
             }
 
             // Status decision (Out of Stock vs Published)
-            $newProductStatus = $oldProductStatus;
             $isOutOfStock = $totalNewStock <= 0;
-
-            if ($isOutOfStock) {
-                if ($config['stock_out_action'] === 'unpublish_product') {
-                    $newProductStatus = 'draft';
-                } elseif (!\App\Services\ProductDuplicateGuard::isPlaceholderName((string) $product->name)) {
-                    // Kept published with 0 stock — including a product that
-                    // just came back from supplier-removed: it exists again,
-                    // so it shows as ordinary out-of-stock, not unavailable.
-                    $newProductStatus = 'published';
-                } else {
-                    $newProductStatus = 'draft';
-                }
-            } else {
-                // If it was previously moved to draft due to stockout and auto_restock is enabled, restore to published.
-                // A supplier-removed product that is back in stock always restores.
-                if ($oldProductStatus === 'draft' && ($config['auto_restock_enabled'] || $wasSupplierUnavailable)) {
-                    $newProductStatus = 'published';
-                }
-            }
+            $isPlaceholder = \App\Services\ProductDuplicateGuard::isPlaceholderName((string) $product->name);
+            $newProductStatus = $product->statusAfterSync(
+                !$isOutOfStock,
+                $config['stock_out_action'] === 'unpublish_product' || $isPlaceholder,
+                (bool) $config['auto_restock_enabled'],
+                !$isPlaceholder
+            );
             if ($wasSupplierUnavailable && Product::hasSupplierUnavailableColumns()) {
                 // Supplier has it again: the unavailable stamp is stale.
                 $product->supplier_unavailable_at = null;
@@ -1357,12 +1400,14 @@ class InventorySyncService
             // Update Parent Product
             $product->stock_quantity = $totalNewStock;
             $product->price = $newProductPrice;
+            $priceRule->dropSaleBelowCost($product, 'sale_price', $suppCost, 'product');
             if ($product->sale_price === null && $product->original_price !== null && (float) $product->original_price < $newProductPrice) {
                 $product->original_price = $newProductPrice;
             }
             if ($suppCost > 0) {
                 $product->cost_per_item = $suppCost;
             }
+            $priceNotes = $priceRule->finish();
             $product->status = $newProductStatus;
 
             if ($cjImporter) {
@@ -1370,7 +1415,7 @@ class InventorySyncService
                     $product->variant_options = $cjImporter->buildVariantOptions($supplierData);
                 }
                 if (trim(strip_tags((string) $product->description)) === '' && !empty($supplierData['description'])) {
-                    $product->description = (string) $supplierData['description'];
+                    $product->description = HtmlSanitizer::clean((string) $supplierData['description'], (string) $product->name);
                 }
                 if (trim((string) $product->short_description) === '' && !empty($supplierData['description'])) {
                     $product->short_description = $cjImporter->extractCleanShortDescription($supplierData['description']);
@@ -1403,7 +1448,7 @@ class InventorySyncService
                 }
                 $aliRawDesc = (string) ($supplierData['detail'] ?? $supplierData['description'] ?? '');
                 if (trim(strip_tags((string) $product->description)) === '' && trim(strip_tags($aliRawDesc)) !== '') {
-                    $product->description = $aliRawDesc;
+                    $product->description = HtmlSanitizer::clean($aliRawDesc, (string) $product->name);
                 }
                 if (trim((string) $product->short_description) === '' && trim(strip_tags($aliRawDesc)) !== '') {
                     $product->short_description = \Illuminate\Support\Str::limit(trim(strip_tags($aliRawDesc)), 160);
@@ -1460,7 +1505,7 @@ class InventorySyncService
                 }
             }
 
-            $changesDetected = $stockChanged || $priceChanged || ($oldProductStatus !== $newProductStatus);
+            $changesDetected = $stockChanged || $priceChanged || $priceNotes !== [] || ($oldProductStatus !== $newProductStatus);
 
             // Create Log entry
             InventorySyncLog::create([
@@ -1480,7 +1525,7 @@ class InventorySyncService
                     'old_status' => $oldProductStatus,
                     'new_status' => $newProductStatus,
                     'variants' => $variantLogs,
-                ],
+                ] + $priceNotes,
             ]);
 
             return [

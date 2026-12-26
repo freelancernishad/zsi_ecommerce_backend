@@ -137,8 +137,13 @@ class AdminSupportTicketApiController extends Controller
 
         return response()->json([
             'message' => 'Reply sent successfully and ticket status updated.',
-            'reply' => $reply
+            'reply' => $isAdmin ? $reply : $reply->hideStaff()
         ], 200);
+    }
+
+    public function attachment(SupportTicket $ticket, ?int $reply = null)
+    {
+        return ($reply ? $ticket->replies()->findOrFail($reply) : $ticket)->attachmentResponse();
     }
 
     // Update ticket status

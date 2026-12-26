@@ -42,12 +42,6 @@
                         Stripe
                     </button>
 
-                    <button onclick="switchTab('jwt')" id="tab-btn-jwt" class="tab-btn w-full flex items-center gap-3 px-4 py-3 rounded-xl text-left text-slate-400 hover:text-white hover:bg-white/5 transition-all mb-1">
-                        <svg xmlns="http://www.w3.org/2000/svg" class="h-5 w-5" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M15 7a2 2 0 012 2m4 0a6 6 0 01-7.743 5.743L11 17H9v2H7v2H4a1 1 0 01-1-1v-2.586a1 1 0 01.293-.707l5.964-5.964A6 6 0 1121 9z" />
-                        </svg>
-                        JWT Auth
-                    </button>
 
                      <button onclick="switchTab('twilio')" id="tab-btn-twilio" class="tab-btn w-full flex items-center gap-3 px-4 py-3 rounded-xl text-left text-slate-400 hover:text-white hover:bg-white/5 transition-all mb-1">
                         <svg xmlns="http://www.w3.org/2000/svg" class="h-5 w-5" fill="none" viewBox="0 0 24 24" stroke="currentColor">
@@ -319,32 +313,6 @@
                                         </svg>
                                     </button>
                                 </div>
-                            </div>
-                        </div>
-                    </div>
-
-                    <!-- JWT Tab -->
-                    <div id="tab-jwt" class="tab-content hidden">
-                        <h2 class="text-2xl font-bold font-outfit text-white mb-6">JWT Authentication</h2>
-                        <div class="space-y-6">
-                            <div class="grid grid-cols-2 gap-6">
-                                <div>
-                                    <label class="block text-sm font-medium text-slate-400 mb-2">TTL (Minutes)</label>
-                                    <input type="number" name="JWT_TTL" 
-                                        class="w-full px-4 py-3 rounded-xl bg-white/5 border border-white/10 focus:border-indigo-500 outline-none text-white">
-                                </div>
-                                <div>
-                                    <label class="block text-sm font-medium text-slate-400 mb-2">Refresh TTL (Minutes)</label>
-                                    <input type="number" name="JWT_REFRESH_TTL" 
-                                        class="w-full px-4 py-3 rounded-xl bg-white/5 border border-white/10 focus:border-indigo-500 outline-none text-white">
-                                </div>
-                            </div>
-                             <div>
-                                <label class="flex items-center gap-3">
-                                    <input type="hidden" name="JWT_BLACKLIST_ENABLED" value="false">
-                                    <input type="checkbox" name="JWT_BLACKLIST_ENABLED" value="true" class="w-5 h-5 rounded bg-white/5 border-white/10 text-indigo-500">
-                                    <span class="text-sm font-medium text-slate-400">Enable Blacklist</span>
-                                </label>
                             </div>
                         </div>
                     </div>

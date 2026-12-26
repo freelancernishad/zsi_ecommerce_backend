@@ -2,12 +2,14 @@
 
 namespace App\Services;
 
+use Amazon\Services\AmazonMarketplace;
 use App\Models\InventorySyncLog;
 use App\Models\OrderItem;
 use App\Models\Product;
 use App\Models\SiteSetting;
 use App\Models\UserActivity;
 use App\Support\SyncClock;
+use App\Support\SyncPriceRule;
 use Carbon\Carbon;
 use DOMDocument;
 use DOMXPath;
@@ -28,6 +30,13 @@ class AmazonSmartSyncService
     public const USAGE_GROUP = 'amazon_sync_usage';
     public const DETAIL_VIEW_COOLDOWN_HOURS = 6;
     public const DETAIL_VIEW_VARIANT_GROUP_SIZE = 10;
+    /** After a page view asked the supplier about an option, no page view asks again for this long, whatever the answer was. */
+    public const DETAIL_VIEW_RETRY_MINUTES = 15;
+    /** Share of the daily request cap that only the stock check at checkout may use. */
+    public const CHECKOUT_CAP_RESERVE = 0.2;
+
+    /** True while a page view is being served: its supplier requests also count towards the page view cap. */
+    private bool $servingDetailView = false;
 
     /** First per-ASIN error of the last custom scraper batch: the scraper answers 200 even when its proxy fails. */
     private ?string $lastScraperError = null;
@@ -111,6 +120,8 @@ class AmazonSmartSyncService
             // Phase 4: Cost Guardrails & Pricing Rules
             'daily_request_cap_enabled' => $bool('daily_request_cap_enabled', false),
             'daily_request_cap' => max(0, (int) $val('daily_request_cap', 0)),
+            // Always on, because visitors cause these requests; 0 = no limit
+            'detail_view_daily_cap' => max(0, (int) $val('detail_view_daily_cap', 1000)),
             'monthly_budget_usd' => max(0.0, (float) $val('monthly_budget_usd', 15.0)),
             'estimated_cost_per_1k_requests' => max(0.0, (float) $val('estimated_cost_per_1k_requests', 1.50)),
 
@@ -205,6 +216,11 @@ class AmazonSmartSyncService
             return;
         }
 
+        if ($this->servingDetailView) {
+            Cache::add($this->detailViewUsageKey(), 0, now()->addDay());
+            Cache::increment($this->detailViewUsageKey(), $count);
+        }
+
         $today = now()->format('Y-m-d');
         $month = now()->format('Y-m');
         $usage = SiteSetting::where('group', self::USAGE_GROUP)->pluck('value', 'key')->toArray();
@@ -232,6 +248,7 @@ class AmazonSmartSyncService
         if ($scope === 'daily' || $scope === 'all') {
             SiteSetting::setValue('amazon_sync_daily_date', $today, self::USAGE_GROUP);
             SiteSetting::setValue('amazon_sync_daily_count', 0, self::USAGE_GROUP);
+            Cache::forget($this->detailViewUsageKey());
         }
         if ($scope === 'monthly' || $scope === 'all') {
             SiteSetting::setValue('amazon_sync_monthly_key', $month, self::USAGE_GROUP);
@@ -242,16 +259,45 @@ class AmazonSmartSyncService
     }
 
     /**
-     * Check if daily request cap has been reached.
+     * Check if daily request cap has been reached. Everything except the checkout
+     * stops a little earlier, so visitors and scheduled syncs cannot use up the
+     * requests that check the stock of a paying customer.
      */
-    public function isDailyCapReached(?array $config = null): bool
+    public function isDailyCapReached(?array $config = null, bool $forCheckout = false): bool
     {
         $config = $config ?? $this->getConfig();
         if (!$config['daily_request_cap_enabled'] || $config['daily_request_cap'] <= 0) {
             return false;
         }
         $usage = $this->getUsageStats($config);
-        return $usage['daily_requests'] >= $config['daily_request_cap'];
+        $reserve = $forCheckout ? 0 : (int) floor($config['daily_request_cap'] * self::CHECKOUT_CAP_RESERVE);
+
+        return $usage['daily_requests'] >= $config['daily_request_cap'] - $reserve;
+    }
+
+    protected function detailViewUsageKey(): string
+    {
+        return $this->tenantCachePrefix() . '_detail_view_requests_' . now()->format('Y-m-d');
+    }
+
+    protected function isDetailViewCapReached(array $config): bool
+    {
+        $cap = (int) ($config['detail_view_daily_cap'] ?? 0);
+
+        return $cap > 0 && (int) Cache::get($this->detailViewUsageKey(), 0) >= $cap;
+    }
+
+    protected function detailViewCheckedKey(int $productId, string $asin): string
+    {
+        return $this->tenantCachePrefix() . "_detail_view_checked_{$productId}_{$asin}";
+    }
+
+    /** Set before the supplier is asked, so a failed, empty or sold-out answer also waits. */
+    protected function markDetailViewChecked(int $productId, array $asins): void
+    {
+        foreach ($asins as $asin) {
+            Cache::put($this->detailViewCheckedKey($productId, $asin), true, now()->addMinutes(self::DETAIL_VIEW_RETRY_MINUTES));
+        }
     }
 
     /**
@@ -743,8 +789,7 @@ class AmazonSmartSyncService
                             'sync_mode' => 'auto_price_stock_12h',
                             'fallback_used' => true,
                         ]);
-                        $this->recordApiRequests(1);
-                        $summary['api_requests_made']++;
+                        $summary['api_requests_made'] += (int) ($fbRes['api_requests_made'] ?? 0);
                         $summary['total_checked']++;
                         $summary['price_stock_12h']['checked']++;
                         if (!empty($fbRes['success'])) {
@@ -1307,6 +1352,11 @@ class AmazonSmartSyncService
             return ['synced' => false, 'reason' => 'not_amazon_product'];
         }
 
+        // Shoppers trigger this sync: a product they cannot buy is never looked up or changed.
+        if ($product->status !== 'published') {
+            return ['synced' => false, 'reason' => 'not_published'];
+        }
+
         // Only call API if last sync is older than jit_stale_hours
         if (SyncClock::isFresh($product->amazon_synced_at, (int) $config['jit_stale_hours'])) {
             return [
@@ -1320,11 +1370,17 @@ class AmazonSmartSyncService
             ];
         }
 
-        if ($this->isDailyCapReached($config)) {
+        if ($this->isDailyCapReached($config, $trigger === 'checkout')) {
             return ['synced' => false, 'reason' => 'daily_cap_reached'];
         }
 
         $tenant = $this->tenantCachePrefix();
+
+        // A failed check leaves the product stale: without a pause every add to cart would ask again. Checkout always asks.
+        $failedKey = "{$tenant}_jit_failed_recent_{$product->id}";
+        if ($trigger !== 'checkout' && Cache::has($failedKey)) {
+            return ['synced' => false, 'reason' => 'recently_failed', 'product_id' => $product->id];
+        }
 
         // Prevent duplicate simultaneous API calls if multiple customers open the same stale product at once
         $lock = Cache::lock("{$tenant}_amazon_jit_sync_product_{$product->id}", 30);
@@ -1343,6 +1399,9 @@ class AmazonSmartSyncService
                 'trigger' => $trigger === 'view' ? 'detail_view' : "jit_{$trigger}",
             ]);
             $product->refresh();
+            if (($result['status'] ?? '') !== 'success') {
+                Cache::put($failedKey, true, now()->addMinutes(self::DETAIL_VIEW_RETRY_MINUTES));
+            }
 
             return [
                 'synced' => ($result['status'] ?? '') === 'success',
@@ -1371,6 +1430,16 @@ class AmazonSmartSyncService
      */
     public function syncSingleOnDetailView(Product $product, string $stage = 'full', array $excludeAsins = [], ?int $variantId = null): array
     {
+        $this->servingDetailView = true;
+        try {
+            return $this->runDetailViewSync($product, $stage, $excludeAsins, $variantId);
+        } finally {
+            $this->servingDetailView = false;
+        }
+    }
+
+    protected function runDetailViewSync(Product $product, string $stage, array $excludeAsins, ?int $variantId): array
+    {
         $config = $this->getConfig();
         $setting = SiteSetting::where('key', 'amazon_sync_on_product_view')->first();
         $enabled = $setting !== null
@@ -1385,7 +1454,7 @@ class AmazonSmartSyncService
             return ['synced' => false, 'reason' => 'not_amazon_product', 'stage' => $stage, 'has_remaining' => false];
         }
 
-        if ($this->isDailyCapReached($config)) {
+        if ($this->isDailyCapReached($config) || $this->isDetailViewCapReached($config)) {
             return ['synced' => false, 'reason' => 'daily_cap_reached', 'stage' => $stage, 'has_remaining' => false];
         }
 
@@ -1455,7 +1524,7 @@ class AmazonSmartSyncService
 
             if ($isBroken || $stage === 'full') {
                 if ($isBroken) {
-                    Cache::put("{$tenant}_detail_view_repair_cooldown_{$product->id}", true, now()->addMinutes(10));
+                    Cache::put("{$tenant}_detail_view_repair_cooldown_{$product->id}", true, now()->addMinutes(self::DETAIL_VIEW_RETRY_MINUTES));
                 }
 
                 $syncRes = $this->syncViaDirectImport($product, $config, $isBroken, 'detail_view');
@@ -1465,7 +1534,7 @@ class AmazonSmartSyncService
                 if ($syncRes['synced']) {
                     Cache::put("{$tenant}_detail_view_sync_recent_{$product->id}", true, now()->addHours(self::DETAIL_VIEW_COOLDOWN_HOURS));
                 } elseif (!$isBroken) {
-                    Cache::put("{$tenant}_detail_view_sync_recent_{$product->id}", true, 60);
+                    Cache::put("{$tenant}_detail_view_sync_recent_{$product->id}", true, now()->addMinutes(self::DETAIL_VIEW_RETRY_MINUTES));
                 }
 
                 return $syncRes;
@@ -1481,7 +1550,7 @@ class AmazonSmartSyncService
                     Cache::put("{$tenant}_detail_view_asin_recent_{$product->id}_{$sAsin}", true, now()->addHours($cooldownHours));
                 }
             } else {
-                Cache::put("{$tenant}_detail_view_primary_recent_{$product->id}", true, 60);
+                Cache::put("{$tenant}_detail_view_primary_recent_{$product->id}", true, now()->addMinutes(self::DETAIL_VIEW_RETRY_MINUTES));
             }
 
             return $syncRes;
@@ -1590,6 +1659,7 @@ class AmazonSmartSyncService
             $primaryError = "Primary provider '{$primary}' returned no data for ASIN {$asin}.";
         } catch (Exception $e) {
             $primaryError = $e->getMessage();
+            $totalApiCalls += $primary === 'direct_http' ? 0 : 1; // a failed request is paid for too
         }
 
         if ($secondary !== null) {
@@ -1610,6 +1680,7 @@ class AmazonSmartSyncService
                     ];
                 }
             } catch (Exception $e2) {
+                $totalApiCalls += $secondary === 'direct_http' ? 0 : 1;
                 Log::warning("Amazon detail-view sync secondary provider ({$secondary}) also failed for {$asin}: " . $e2->getMessage());
                 if (InventorySyncService::isDefinitiveSupplierRemoved($primaryError)
                     && InventorySyncService::isDefinitiveSupplierRemoved($e2->getMessage(), (int) $e2->getCode() ?: null)) {
@@ -1622,6 +1693,7 @@ class AmazonSmartSyncService
                         'primary_error' => $primaryError,
                     ];
                 }
+                $this->recordApiRequests($totalApiCalls);
                 throw new Exception("Primary ({$primary}) failed: {$primaryError}; Secondary ({$secondary}) failed: " . $e2->getMessage());
             }
         }
@@ -1776,6 +1848,7 @@ class AmazonSmartSyncService
     {
         return DB::transaction(function () use ($product, $asinDataMap, $config, $markSyncedAt) {
             $product->load('variants');
+            $product->refreshVisibility();
             $oldStock = (int) ($product->stock_quantity ?? 0);
             $oldPrice = (float) ($product->price ?? 0);
             $oldStatus = (string) $product->status;
@@ -1786,6 +1859,7 @@ class AmazonSmartSyncService
             $newStock = $oldStock;
             $newPrice = $oldPrice;
             $suppCost = 0.0;
+            $priceRule = null;
             $variantLogs = [];
 
             $titleResolver = app(AmazonVariantTitleResolver::class);
@@ -1799,7 +1873,9 @@ class AmazonSmartSyncService
                 $minAnyPrice = null;
                 $minVariantOriginalPrice = null;
                 $minAnyVariantOriginalPrice = null;
-                $minPositiveCost = null;
+                $minAnyCost = 0.0;
+                $minInStockCost = 0.0;
+                $priceRule = $this->startPriceRule($product, $asinDataMap, 0.0, $config);
 
                 foreach ($product->variants as $variant) {
                     $vAsin = strtoupper(trim((string) ($variant->amazon_asin ?: $parentAsin)));
@@ -1821,11 +1897,9 @@ class AmazonSmartSyncService
 
                         $vCost = (float) ($vInfo['price'] ?? 0);
                         if ($vCost > 0) {
-                            if ($minPositiveCost === null || $vCost < $minPositiveCost) {
-                                $minPositiveCost = $vCost;
-                            }
                             if (($config['markup_mode'] ?? 'product_field_or_preserve') !== 'cost_only_keep_price') {
                                 $vCalc = $this->calculateTargetRetailPrice($product, $vCost, $oldVarPrice, $config);
+                                $vCalc = $priceRule->check($oldVarPrice, $vCalc, $vCost, $vAsin);
                                 // Detect bogus fallback price copied from a larger sibling pack (e.g. Pack of 2 == Pack of 12 == $33.23 vs real $5.97)
                                 $hasSiblingWithSamePrice = $oldVarPrice > 0 && $product->variants->contains(
                                     fn($sv) => $sv->id !== $variant->id && abs((float) ($sv->price ?? 0) - $oldVarPrice) < 0.01
@@ -1850,6 +1924,7 @@ class AmazonSmartSyncService
                         $variant->stock = $newVarStock;
                         $variant->available_quantity = $newVarStock;
                         $variant->price = $newVarPrice;
+                        $priceRule->dropSaleBelowCost($variant, 'discount_price', $vCost, $vAsin);
                         if ($hasVariantAvailTextCol && !empty($vInfo['availability_text'])) {
                             $variant->availability_text = \Illuminate\Support\Str::limit(trim((string) $vInfo['availability_text']), 255, '');
                         }
@@ -1883,16 +1958,19 @@ class AmazonSmartSyncService
                     }
 
                     $totalStock += $newVarStock;
+                    $optionCost = (float) ($asinDataMap[$vAsin]['price'] ?? 0);
                     $effectiveVarPrice = ((float) ($variant->discount_price ?? 0) > 0)
                         ? (float) $variant->discount_price
                         : $newVarPrice;
                     if ($effectiveVarPrice > 0) {
                         if ($minAnyPrice === null || $effectiveVarPrice < $minAnyPrice) {
                             $minAnyPrice = $effectiveVarPrice;
+                            $minAnyCost = $optionCost;
                             $minAnyVariantOriginalPrice = max($newVarPrice, $effectiveVarPrice);
                         }
                         if ($newVarStock > 0 && ($minInStockPrice === null || $effectiveVarPrice < $minInStockPrice)) {
                             $minInStockPrice = $effectiveVarPrice;
+                            $minInStockCost = $optionCost;
                             $minVariantOriginalPrice = max($newVarPrice, $effectiveVarPrice);
                         }
                     }
@@ -1906,11 +1984,10 @@ class AmazonSmartSyncService
                         $priceChanged = true;
                     }
                 }
-                if ($minPositiveCost !== null && $minPositiveCost > 0) {
-                    $suppCost = $minPositiveCost;
-                }
+                $suppCost = $minInStockPrice !== null ? $minInStockCost : $minAnyCost;
             } elseif (isset($asinDataMap[$parentAsin])) {
                 $pInfo = $asinDataMap[$parentAsin];
+                $priceRule = $this->startPriceRule($product, [], (float) ($pInfo['price'] ?? 0), $config);
                 $newStock = max(0, (int) ($pInfo['stock'] ?? (!empty($pInfo['available']) ? $config['default_stock'] : 0)));
                 if ($newStock !== $oldStock) {
                     $stockChanged = true;
@@ -1918,6 +1995,7 @@ class AmazonSmartSyncService
                 $suppCost = (float) ($pInfo['price'] ?? 0);
                 if ($suppCost > 0 && ($config['markup_mode'] ?? 'product_field_or_preserve') !== 'cost_only_keep_price') {
                     $calcPrice = $this->calculateTargetRetailPrice($product, $suppCost, $oldPrice, $config);
+                    $calcPrice = $priceRule->check($oldPrice, $calcPrice, $suppCost, $parentAsin);
                     if ($oldPrice <= 0) {
                         $newPrice = $calcPrice;
                         $priceChanged = true;
@@ -1961,7 +2039,7 @@ class AmazonSmartSyncService
             $isOutOfStock = $newStock <= 0;
             $newStatus = $oldStatus;
             if ($supplierRemoved) {
-                $newStatus = 'draft';
+                $newStatus = $oldStatus === 'published' ? 'draft' : $oldStatus;
                 $newStock = 0;
                 if (Product::hasSupplierUnavailableColumns()
                     && ($oldStatus === 'published' || $wasSupplierUnavailable)) {
@@ -1970,15 +2048,11 @@ class AmazonSmartSyncService
                     $product->supplier_unavailable_reason = 'Amazon product page not found for ASIN ' . $parentAsin;
                 }
             } else {
+                $newStatus = $product->statusAfterSync(!$isOutOfStock, $config['stock_out_action'] === 'unpublish_product', (bool) $config['auto_restock_enabled'], $liveAsins !== []);
                 if ($wasSupplierUnavailable && $liveAsins !== [] && Product::hasSupplierUnavailableColumns()) {
                     $product->supplier_unavailable_at = null;
                     $product->supplier_unavailable_supplier = null;
                     $product->supplier_unavailable_reason = null;
-                }
-                if ($isOutOfStock) {
-                    $newStatus = ($config['stock_out_action'] === 'unpublish_product') ? 'draft' : 'published';
-                } elseif ($oldStatus === 'draft' && ($config['auto_restock_enabled'] || $wasSupplierUnavailable)) {
-                    $newStatus = 'published';
                 }
             }
 
@@ -2002,9 +2076,11 @@ class AmazonSmartSyncService
                     'original_price' => $product->original_price,
                 ]);
             }
+            $priceRule?->dropSaleBelowCost($product, 'sale_price', $suppCost, 'product');
             if ($suppCost > 0) {
                 $product->cost_per_item = $suppCost;
             }
+            $priceNotes = $priceRule?->finish() ?? [];
             $product->status = $newStatus;
             if ($markSyncedAt) {
                 $product->amazon_synced_at = SyncClock::nowForDb();
@@ -2016,8 +2092,9 @@ class AmazonSmartSyncService
                 'new_stock' => $newStock,
                 'old_price' => $oldPrice,
                 'new_price' => $newPrice,
-                'changes_detected' => $stockChanged || $priceChanged || ($oldStatus !== $newStatus),
+                'changes_detected' => $stockChanged || $priceChanged || $priceNotes !== [] || ($oldStatus !== $newStatus),
                 'variant_logs' => $variantLogs,
+                'price_notes' => $priceNotes,
                 'supplier_removed' => $supplierRemoved,
                 'unavailable' => $supplierRemoved && $newStatus === 'draft',
             ];
@@ -2063,7 +2140,11 @@ class AmazonSmartSyncService
             if ($asin === $leader) {
                 continue;
             }
-            if (!Cache::has("{$tenant}_detail_view_asin_recent_{$product->id}_{$asin}") && empty($syncedByAsin[$asin])) {
+            if (
+                !Cache::has("{$tenant}_detail_view_asin_recent_{$product->id}_{$asin}")
+                && !Cache::has($this->detailViewCheckedKey($product->id, $asin))
+                && empty($syncedByAsin[$asin])
+            ) {
                 $unsynced[] = $asin;
             }
         }
@@ -2093,11 +2174,12 @@ class AmazonSmartSyncService
 
         try {
             $asinDataMap = [];
+            $this->markDetailViewChecked($product->id, [$primaryAsin]);
 
             if ($this->hasCustomScraperApi($config) && $primaryAsin !== '') {
+                $this->recordApiRequests(1);
                 $batchMap = $this->fetchBatchViaCustomScraperApi([$primaryAsin], $config, false);
                 if (!empty($batchMap)) {
-                    $this->recordApiRequests(1);
                     $provider = 'custom_scraper_api';
                     $asinDataMap = $batchMap;
                 }
@@ -2175,6 +2257,7 @@ class AmazonSmartSyncService
                     'group_size' => count($syncedAsins),
                     'remaining_count' => $remainingAfter,
                     'variants' => $updateRes['variant_logs'],
+                    ...$updateRes['price_notes'],
                 ],
             ]);
 
@@ -2191,9 +2274,6 @@ class AmazonSmartSyncService
                 'error' => null,
             ];
         } catch (\Throwable $e) {
-            if (!empty($primaryAsin)) {
-                Cache::put("{$tenant}_detail_view_asin_recent_{$product->id}_{$primaryAsin}", true, now()->addMinutes(2));
-            }
             $this->logSyncError($product, $e->getMessage(), $provider, [
                 'trigger' => 'detail_view',
                 'stage' => 'primary',
@@ -2254,7 +2334,7 @@ class AmazonSmartSyncService
                 ->filter(fn($a) => strlen($a) === 10
                     && preg_match('/^[A-Z0-9]{10}$/', $a)
                     && !isset($excludedMap[$a])
-                    && !Cache::has("{$tenant}_detail_view_unavail_recent_{$product->id}_{$a}"))
+                    && !Cache::has($this->detailViewCheckedKey($product->id, $a)))
                 ->unique()
                 ->values()
                 ->all();
@@ -2275,10 +2355,11 @@ class AmazonSmartSyncService
             $stillRemaining = max(0, count($allUnavailableAsins) - count($groupAsins));
 
             $asinDataMap = [];
+            $this->markDetailViewChecked($product->id, $groupAsins);
             if ($this->hasCustomScraperApi($config)) {
                 $provider = 'custom_scraper_api';
-                $batchMap = $this->fetchBatchViaCustomScraperApi($groupAsins, $config, false);
                 $this->recordApiRequests(1);
+                $batchMap = $this->fetchBatchViaCustomScraperApi($groupAsins, $config, false);
                 if (!empty($batchMap)) {
                     $asinDataMap = $batchMap;
                 }
@@ -2299,11 +2380,6 @@ class AmazonSmartSyncService
                         ];
                     }
                 }
-            }
-
-            // Mark all checked ASINs with a short 5-min retry guard so rapid page reloads don't spam the API
-            foreach ($groupAsins as $cAsin) {
-                Cache::put("{$tenant}_detail_view_unavail_recent_{$product->id}_{$cAsin}", true, now()->addMinutes(5));
             }
 
             if (empty($asinDataMap)) {
@@ -2403,7 +2479,9 @@ class AmazonSmartSyncService
             $allUnsyncedRemaining = $product->variants
                 ->pluck('amazon_asin')
                 ->map(fn($a) => strtoupper(trim((string) $a)))
-                ->filter(fn($a) => strlen($a) === 10 && preg_match('/^[A-Z0-9]{10}$/', $a) && !isset($excludedMap[$a]) && !Cache::has("{$tenant}_detail_view_asin_recent_{$product->id}_{$a}"))
+                ->filter(fn($a) => strlen($a) === 10 && preg_match('/^[A-Z0-9]{10}$/', $a) && !isset($excludedMap[$a])
+                    && !Cache::has("{$tenant}_detail_view_asin_recent_{$product->id}_{$a}")
+                    && !Cache::has($this->detailViewCheckedKey($product->id, $a)))
                 ->unique()
                 ->values()
                 ->all();
@@ -2428,6 +2506,7 @@ class AmazonSmartSyncService
 
             $asinDataMap = [];
             $apiCalls = 0;
+            $this->markDetailViewChecked($product->id, $remainingAsins);
 
             if (in_array($provider, ['custom_scraper_api', 'paapi', 'keepa', 'brightdata_dataset'], true)) {
                 $maxBatch = match ($provider) {
@@ -2572,6 +2651,7 @@ class AmazonSmartSyncService
                     'stage' => 'remaining',
                     'requested_asins' => $remainingAsins,
                     'variants' => $updateRes['variant_logs'],
+                    ...$updateRes['price_notes'],
                 ],
             ]);
 
@@ -2672,6 +2752,7 @@ class AmazonSmartSyncService
         Cache::put($attemptKey, true, now()->addHours(6));
 
         $postalCode = trim((string) ($config['us_zip_code'] ?? '11372')) ?: '11372';
+        $this->recordApiRequests(1);
         $gallery = app(\Amazon\Services\AmazonCustomScraperService::class)->fetchVariantGalleryImages($vAsin, 'US', [
             'postal_code' => $postalCode,
             'limit' => 8,
@@ -2756,6 +2837,17 @@ class AmazonSmartSyncService
             ];
         }
 
+        // Also holds for sold-out options, which skip the longer waiting times above.
+        if (Cache::has($this->detailViewCheckedKey($product->id, $targetAsin))) {
+            return [
+                'synced' => false,
+                'fresh' => true,
+                'reason' => 'variant_recently_checked',
+                'stage' => 'variant',
+                'has_remaining' => false,
+            ];
+        }
+
         $lock = Cache::lock("{$tenant}_amazon_detail_variant_{$product->id}_{$targetAsin}", 30);
         if (!$lock->get()) {
             return [
@@ -2772,6 +2864,7 @@ class AmazonSmartSyncService
         try {
             $asinDataMap = [];
             $remainingAfter = 0;
+            $this->markDetailViewChecked($product->id, [$targetAsin]);
 
             // Group-leader batch sync: when clicking a variant outside already-synced groups,
             // sync the clicked variant + up to 9 unsynced siblings (group of 10) in ONE /products/price-stock call.
@@ -2779,9 +2872,11 @@ class AmazonSmartSyncService
                 $groupInfo = $this->resolveDetailViewVariantGroup($product, $targetAsin, $tenant, self::DETAIL_VIEW_VARIANT_GROUP_SIZE);
                 $groupAsins = $groupInfo['group_asins'];
                 $remainingAfter = $groupInfo['remaining_after'];
+                $this->recordApiRequests(1);
                 $batchMap = $this->fetchBatchViaCustomScraperApi($groupAsins, $config, false);
                 if (!empty($batchMap)) {
-                    $this->recordApiRequests(1);
+                    // Options without an answer keep their own check for when a shopper picks them.
+                    $this->markDetailViewChecked($product->id, array_keys(array_filter($batchMap)));
                     $provider = 'custom_scraper_api';
                     $asinDataMap = $batchMap;
                 }
@@ -2876,6 +2971,7 @@ class AmazonSmartSyncService
                     'stage' => 'variant',
                     'variant_id' => $variantId,
                     'variants' => $updateRes['variant_logs'],
+                    ...$updateRes['price_notes'],
                 ],
             ]);
 
@@ -2892,8 +2988,6 @@ class AmazonSmartSyncService
                 'error' => null,
             ];
         } catch (\Throwable $e) {
-            // Short 2-minute failure cooldown so page reloads don't hammer Bright Data repeatedly
-            Cache::put("{$tenant}_detail_view_asin_recent_{$product->id}_{$targetAsin}", true, now()->addMinutes(2));
             $this->logSyncError($product, $e->getMessage(), $provider, [
                 'trigger' => 'detail_view',
                 'stage' => 'variant',
@@ -2925,6 +3019,10 @@ class AmazonSmartSyncService
         $markupType = $inferred['type'] === 'fixed' ? 'fixed' : 'percentage';
         $pct = $markupType === 'percentage' ? (float) $inferred['value'] : 0.0;
         $fixed = $markupType === 'fixed' ? (float) $inferred['value'] : 0.0;
+        if ($inferred['inferred']) {
+            // No saved markup: the import works it out from the live cost of the option the price belongs to.
+            [$markupType, $pct, $fixed] = ['percentage', 0.0, 0.0];
+        }
 
         try {
             $product->loadMissing('variants');
@@ -2949,6 +3047,7 @@ class AmazonSmartSyncService
             $succeeded = false;
 
             foreach ($providerChain as $idx => $tryProvider) {
+                $this->recordApiRequests(1);
                 try {
                     if ($tryProvider === 'custom_scraper_api') {
                         app(\Amazon\Services\AmazonCustomScraperService::class)->fullResyncProduct(
@@ -2995,8 +3094,13 @@ class AmazonSmartSyncService
 
             $syncDurationMs = (int) round((microtime(true) - $syncStart) * 1000);
             $variantChanges = $importService->getLastSyncVariantChanges((int) $product->id);
-            $this->recordApiRequests(1);
             $product->refresh();
+            $product->status = $product->statusAfterSync(
+                (int) $product->stock_quantity > 0,
+                $config['stock_out_action'] === 'unpublish_product',
+                (bool) $config['auto_restock_enabled']
+            );
+            $product->save();
             $product->load(['variants', 'images']);
 
             $auditService = app(AmazonCatalogAuditService::class);
@@ -3660,12 +3764,21 @@ class AmazonSmartSyncService
         $url = !empty($product->amazon_url) ? (string) $product->amazon_url : "https://www.amazon.com/dp/{$asin}?th=1&psc=1";
         $apiCalls = 0;
 
+        if (!in_array($provider, ['custom_scraper_api', 'brightdata_lightweight', 'brightdata_dataset', 'paapi', 'keepa', 'direct_http'], true)) {
+            // A wrong setting is not the product's fault: no failure is counted for it.
+            $error = "Unknown Amazon sync provider '{$provider}'. Choose one in the Amazon sync settings.";
+            $this->logSyncError($product, $error, (string) $provider, $logMeta);
+
+            return ['status' => 'failed', 'product_id' => $product->id, 'asin' => $asin, 'name' => $product->name, 'api_requests_made' => 0, 'error' => $error];
+        }
+
         try {
             $data = null;
 
-            if (in_array($provider, ['paapi', 'keepa', 'brightdata_dataset'], true)) {
+            if (in_array($provider, ['custom_scraper_api', 'paapi', 'keepa', 'brightdata_dataset'], true)) {
                 @set_time_limit(600);
                 $maxBatch = match ($provider) {
+                    'custom_scraper_api' => 30,
                     'paapi' => 10,
                     'keepa' => 100,
                     'brightdata_dataset' => 25,
@@ -3688,6 +3801,7 @@ class AmazonSmartSyncService
                     $apiCalls++;
                     try {
                         $chunkRes = match ($provider) {
+                            'custom_scraper_api' => $this->fetchBatchViaCustomScraperApi($chunk, $config, true),
                             'paapi' => $this->fetchBatchViaPaApi($chunk, $config),
                             'keepa' => $this->fetchBatchViaKeepa($chunk, $config),
                             'brightdata_dataset' => $this->fetchBatchViaBrightDataDataset($chunk, $config),
@@ -3725,13 +3839,9 @@ class AmazonSmartSyncService
                     $data = $this->fetchViaDirectHttp($asin, $url, $config);
                 }
                 if (!$data) {
-                    $data = $this->fetchViaBrightDataLightweight($asin, $url, $config);
                     $apiCalls = 1;
+                    $data = $this->fetchViaBrightDataLightweight($asin, $url, $config);
                 }
-            }
-
-            if ($apiCalls > 0) {
-                $this->recordApiRequests($apiCalls);
             }
 
             if (!$data) {
@@ -3743,9 +3853,6 @@ class AmazonSmartSyncService
             $this->clearAsinFailure($asin);
             return $res;
         } catch (Exception $e) {
-            if ($apiCalls > 0) {
-                $this->recordApiRequests($apiCalls);
-            }
             if (InventorySyncService::isDefinitiveSupplierRemoved($e->getMessage(), (int) $e->getCode() ?: null)) {
                 $removed = app(InventorySyncService::class)->handleSupplierRemoved(
                     $product,
@@ -3769,6 +3876,8 @@ class AmazonSmartSyncService
                 'api_requests_made' => $apiCalls,
                 'error' => $e->getMessage(),
             ];
+        } finally {
+            $this->recordApiRequests($apiCalls);
         }
     }
 
@@ -4188,7 +4297,10 @@ class AmazonSmartSyncService
         if (!empty($config['force_us_location'])) {
             return "https://www.amazon.com/dp/{$asin}?th=1&psc=1&language=en_US&currency=USD";
         }
-        return !empty($existingUrl) ? $existingUrl : "https://www.amazon.com/dp/{$asin}?th=1&psc=1";
+        // A foreign page would give a price in another currency.
+        $sameCurrency = AmazonMarketplace::currencyForUrl($existingUrl) === AmazonMarketplace::storeCurrency();
+
+        return $sameCurrency ? $existingUrl : "https://www.amazon.com/dp/{$asin}?th=1&psc=1";
     }
 
     /**
@@ -5005,8 +5117,12 @@ class AmazonSmartSyncService
         $product = Product::where('id', $productId)->where('is_amazon_product', true)->firstOrFail();
 
         if (empty($markupType) || $markupType === 'auto') {
+            // "Auto" keeps the markup the product has now. With options the next sync works it out from one and the same option.
             $product->sync_markup_type = null;
             $product->sync_markup_value = null;
+            if ($product->variants()->count() === 0) {
+                SyncPriceRule::start($product)->finish();
+            }
         } else {
             $product->sync_markup_type = $markupType; // 'percentage' | 'fixed'
             $product->sync_markup_value = (float) ($markupValue ?? 0);
@@ -5037,24 +5153,24 @@ class AmazonSmartSyncService
         $cost = (float) ($product->cost_per_item ?? 0);
 
         if ($cost > 0 && $price > 0) {
-            $diff = round($price - $cost, 2);
-            if (abs($diff) < 0.005) {
-                return ['type' => 'percentage', 'value' => 0.0, 'inferred' => true];
-            }
+            [$type, $value] = SyncPriceRule::markupBetween($cost, $price);
 
-            $pct = round(($diff / $cost) * 100, 2);
-
-            $isCleanFixed = abs($diff * 2 - round($diff * 2)) < 0.001; // e.g. $5.00, $10.00, $12.50
-            $isCleanPct = abs($pct * 2 - round($pct * 2)) < 0.01;      // e.g. 15%, 20%, 25.5%
-
-            if ($isCleanFixed && !$isCleanPct) {
-                return ['type' => 'fixed', 'value' => $diff, 'inferred' => true];
-            }
-            return ['type' => 'percentage', 'value' => $pct, 'inferred' => true];
+            return ['type' => $type, 'value' => $value, 'inferred' => true];
         }
 
         // Never invent a default 20% markup during sync when markup/cost metadata is missing.
         return ['type' => 'percentage', 'value' => 0.0, 'inferred' => true];
+    }
+
+    /** With a markup mode that never changes prices there is no markup to work out. */
+    private function startPriceRule(Product $product, array $asinData, float $ownCost, array $config): SyncPriceRule
+    {
+        return SyncPriceRule::startForAmazon(
+            $product,
+            array_map(fn ($info) => (float) ($info['price'] ?? 0), $asinData),
+            $ownCost,
+            ($config['markup_mode'] ?? 'product_field_or_preserve') !== 'cost_only_keep_price'
+        );
     }
 
     /**
@@ -5084,6 +5200,7 @@ class AmazonSmartSyncService
     protected function applyProductUpdate(Product $product, array $data, array $config, string $provider, array $logMeta = []): array
     {
         return DB::transaction(function () use ($product, $data, $config, $provider, $logMeta) {
+            $product->refreshVisibility();
             $oldStock = (int) ($product->stock_quantity ?? 0);
             $oldPrice = (float) ($product->price ?? 0);
             $oldStatus = (string) $product->status;
@@ -5093,8 +5210,15 @@ class AmazonSmartSyncService
 
             $newPrice = $oldPrice;
             $priceChanged = false;
+            $priceRule = $this->startPriceRule(
+                $product,
+                $config['sync_variant_stock'] && is_array($data['variants'] ?? null) ? $data['variants'] : [],
+                $suppCost,
+                $config
+            );
             if ($suppCost > 0 && ($config['markup_mode'] ?? 'product_field_or_preserve') !== 'cost_only_keep_price') {
                 $calcPrice = $this->calculateTargetRetailPrice($product, $suppCost, $oldPrice, $config);
+                $calcPrice = $priceRule->check($oldPrice, $calcPrice, $suppCost, 'product');
                 if ($calcPrice > $oldPrice && $config['price_increase_action'] === 'auto_update_markup') {
                     $newPrice = $calcPrice;
                     $priceChanged = true;
@@ -5103,6 +5227,10 @@ class AmazonSmartSyncService
                     $priceChanged = true;
                 }
             }
+
+            $ownPriceChanged = $priceChanged;
+            $minInStockCost = 0.0;
+            $minAnyCost = 0.0;
 
             // Variant-level stock & price update (using zero-extra-cost parsed variants or batch variant data)
             $variantDataMap = is_array($data['variants'] ?? null) ? $data['variants'] : [];
@@ -5132,6 +5260,7 @@ class AmazonSmartSyncService
                     $oldVarPrice = (float) ($variant->price ?? 0);
                     $newVarStock = $oldVarStock;
                     $newVarPrice = $oldVarPrice;
+                    $vCost = 0.0;
 
                     if ($config['sync_variant_stock'] && isset($variantDataMap[$vAsin])) {
                         $vInfo = $variantDataMap[$vAsin];
@@ -5156,6 +5285,7 @@ class AmazonSmartSyncService
                         $vCost = (float) ($vInfo['price'] ?? 0);
                         if ($vCost > 0 && ($config['markup_mode'] ?? 'product_field_or_preserve') !== 'cost_only_keep_price') {
                             $vCalc = $this->calculateTargetRetailPrice($product, $vCost, $oldVarPrice, $config);
+                            $vCalc = $priceRule->check($oldVarPrice, $vCalc, $vCost, $vAsin);
                             if ($vCalc > $oldVarPrice && $config['price_increase_action'] === 'auto_update_markup') {
                                 $newVarPrice = $vCalc;
                                 $priceChanged = true;
@@ -5166,7 +5296,8 @@ class AmazonSmartSyncService
                         }
                     } elseif ($vAsin === $parentAsin || $product->variants->count() === 1) {
                         $newVarStock = $newStock;
-                        if ($priceChanged) {
+                        $vCost = $suppCost;
+                        if ($ownPriceChanged) {
                             $newVarPrice = $newPrice;
                         }
                     } elseif (!empty($data['explicitly_out_of_stock']) && empty($variantDataMap)) {
@@ -5176,6 +5307,8 @@ class AmazonSmartSyncService
                     $variant->stock = $newVarStock;
                     $variant->available_quantity = $newVarStock;
                     $variant->price = $newVarPrice;
+                    $priceRule->dropSaleBelowCost($variant, 'discount_price', $vCost, $vAsin);
+                    $optionCost = $vCost;
                     if ($hasVariantLastSyncedCol && (isset($variantDataMap[$vAsin]) || $vAsin === $parentAsin || $product->variants->count() === 1)) {
                         $variant->last_synced_at = SyncClock::nowForDb();
                     }
@@ -5187,10 +5320,12 @@ class AmazonSmartSyncService
                     if ($effectiveVarPrice > 0) {
                         if ($minAnyPrice === null || $effectiveVarPrice < $minAnyPrice) {
                             $minAnyPrice = $effectiveVarPrice;
+                            $minAnyCost = $optionCost;
                             $minAnyVariantOriginalPrice = max($newVarPrice, $effectiveVarPrice);
                         }
                         if ($newVarStock > 0 && ($minInStockPrice === null || $effectiveVarPrice < $minInStockPrice)) {
                             $minInStockPrice = $effectiveVarPrice;
+                            $minInStockCost = $optionCost;
                             $minVariantOriginalPrice = max($newVarPrice, $effectiveVarPrice);
                         }
                     }
@@ -5212,6 +5347,7 @@ class AmazonSmartSyncService
                     $newStock = $variantTotalStock;
                 }
 
+                $suppCost = $minInStockPrice !== null ? $minInStockCost : $minAnyCost;
                 $targetParentPrice = $minInStockPrice ?? $minAnyPrice;
                 if ($targetParentPrice !== null && abs($targetParentPrice - $newPrice) > 0.001) {
                     $newPrice = round($targetParentPrice, 2);
@@ -5235,7 +5371,7 @@ class AmazonSmartSyncService
 
             $newStatus = $oldStatus;
             if ($supplierRemoved) {
-                $newStatus = 'draft';
+                $newStatus = $oldStatus === 'published' ? 'draft' : $oldStatus;
                 $newStock = 0;
                 if (Product::hasSupplierUnavailableColumns()
                     && ($oldStatus === 'published' || $wasSupplierUnavailable)) {
@@ -5244,15 +5380,11 @@ class AmazonSmartSyncService
                     $product->supplier_unavailable_reason = 'Amazon product page not found for ASIN ' . $parentAsin;
                 }
             } else {
+                $newStatus = $product->statusAfterSync(!$isOutOfStock, $config['stock_out_action'] === 'unpublish_product', (bool) $config['auto_restock_enabled']);
                 if ($wasSupplierUnavailable && Product::hasSupplierUnavailableColumns()) {
                     $product->supplier_unavailable_at = null;
                     $product->supplier_unavailable_supplier = null;
                     $product->supplier_unavailable_reason = null;
-                }
-                if ($isOutOfStock) {
-                    $newStatus = ($config['stock_out_action'] === 'unpublish_product') ? 'draft' : 'published';
-                } elseif ($oldStatus === 'draft' && ($config['auto_restock_enabled'] || $wasSupplierUnavailable)) {
-                    $newStatus = 'published';
                 }
             }
 
@@ -5276,14 +5408,16 @@ class AmazonSmartSyncService
                     'original_price' => $product->original_price,
                 ]);
             }
+            $priceRule?->dropSaleBelowCost($product, 'sale_price', $suppCost, 'product');
             if ($suppCost > 0) {
                 $product->cost_per_item = $suppCost;
             }
+            $priceNotes = $priceRule?->finish() ?? [];
             $product->status = $newStatus;
             $product->amazon_synced_at = SyncClock::nowForDb();
             $product->save();
 
-            $changesDetected = $stockChanged || $priceChanged || ($oldStatus !== $newStatus);
+            $changesDetected = $stockChanged || $priceChanged || $priceNotes !== [] || ($oldStatus !== $newStatus);
 
             InventorySyncLog::create([
                 'product_id' => $product->id,
@@ -5305,7 +5439,7 @@ class AmazonSmartSyncService
                     'new_status' => $newStatus,
                     'supplier_cost' => $suppCost,
                     'variants' => $variantLogs,
-                ], $logMeta),
+                ], $priceNotes, $logMeta),
             ]);
 
             return [

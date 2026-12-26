@@ -9,7 +9,6 @@ use App\Models\SystemSetting;
 use CjDropshipping\Services\CjDropshippingService;
 use Walmart\Services\WalmartApiService;
 use Walmart\Services\WalmartProductService;
-use Illuminate\Http\Client\Pool;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Log;
@@ -772,32 +771,7 @@ class SupplierPriceCompareService
         }
 
         try {
-            $resp = Http::withHeaders([
-                    'User-Agent' => 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
-                    'Accept' => 'image/webp,image/jpeg,image/png,image/*;q=0.8',
-                ])
-                ->timeout(5)
-                ->get($url);
-
-            if (!$resp->successful()) {
-                return null;
-            }
-
-            $bytes = $resp->body();
-            if (strlen($bytes) < 100 || strlen($bytes) > 4 * 1024 * 1024) {
-                return null;
-            }
-
-            $mime = $resp->header('Content-Type') ?: 'image/jpeg';
-            $mime = explode(';', $mime)[0];
-            if (!str_starts_with($mime, 'image/')) {
-                $mime = 'image/jpeg';
-            }
-
-            return [
-                'bytes' => $bytes,
-                'mime' => $mime,
-            ];
+            return app(\App\Support\SafeRemoteImage::class)->fetch($url, 4 * 1024 * 1024, 5);
         } catch (\Throwable $e) {
             return null;
         }
@@ -880,7 +854,7 @@ class SupplierPriceCompareService
             // Fall through
         }
 
-        $envKey = env('GROQ_API_KEY');
+        $envKey = config('services.groq.key');
         return !empty($envKey) ? trim((string) $envKey) : null;
     }
 
@@ -899,7 +873,7 @@ class SupplierPriceCompareService
             // Fall through
         }
 
-        $envKey = env('OPENROUTER_API_KEY');
+        $envKey = config('services.openrouter.key');
         return !empty($envKey) ? trim((string) $envKey) : null;
     }
 
@@ -1717,19 +1691,7 @@ class SupplierPriceCompareService
         }
 
         try {
-            $responses = Http::pool(function (Pool $pool) use ($imageTasks) {
-                $reqs = [];
-                foreach ($imageTasks as $key => $imgUrl) {
-                    $reqs[] = $pool->as($key)
-                        ->withHeaders([
-                            'User-Agent' => 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
-                            'Accept' => 'image/webp,image/jpeg,image/png,image/*;q=0.8',
-                        ])
-                        ->timeout(5)
-                        ->get($imgUrl);
-                }
-                return $reqs;
-            });
+            $images = app(\App\Support\SafeRemoteImage::class)->fetchMany($imageTasks, 4 * 1024 * 1024, 5);
 
             $scoredAny = false;
             foreach ($suppliers as $supplierKey => &$bucket) {
@@ -1738,23 +1700,13 @@ class SupplierPriceCompareService
                 }
                 foreach ($bucket['items'] as $idx => &$item) {
                     $respKey = "{$supplierKey}:{$idx}";
-                    $resp = $responses[$respKey] ?? null;
-                    if (!$resp instanceof \Illuminate\Http\Client\Response || !$resp->successful()) {
+                    if (empty($images[$respKey])) {
                         continue;
                     }
 
-                    $bytes = $resp->body();
-                    if (strlen($bytes) < 100 || strlen($bytes) > 4 * 1024 * 1024) {
-                        continue;
-                    }
+                    $downloaded[$respKey] = $images[$respKey];
 
-                    $mime = explode(';', $resp->header('Content-Type') ?: 'image/jpeg')[0];
-                    if (!str_starts_with($mime, 'image/')) {
-                        $mime = 'image/jpeg';
-                    }
-                    $downloaded[$respKey] = ['bytes' => $bytes, 'mime' => $mime];
-
-                    $candSig = $this->extractImageSignature($bytes);
+                    $candSig = $this->extractImageSignature($images[$respKey]['bytes']);
                     if ($candSig === null) {
                         continue;
                     }

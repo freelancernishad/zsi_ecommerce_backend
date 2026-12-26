@@ -139,6 +139,8 @@ class MoneyOrderAdversarialTest extends TestCase
 
     public function test_money_tamper_client_totals_tax_shipping_discount_ignored(): void
     {
+        // More than ten tries in a row: the request limit has its own test.
+        $this->withoutMiddleware(\App\Http\Middleware\ThrottleRequestsPerRoute::class);
         $p = $this->makeProduct(['price' => 100, 'sale_price' => 80]);
         DB::table('taxes')->insert(['country' => 'US', 'state' => 'NY', 'tax_rate' => 10]);
         $r = $this->placeCod([
@@ -196,6 +198,8 @@ class MoneyOrderAdversarialTest extends TestCase
 
     public function test_boundary_items_quantity_variant_and_stock_aggregation(): void
     {
+        // More than ten tries in a row: the request limit has its own test.
+        $this->withoutMiddleware(\App\Http\Middleware\ThrottleRequestsPerRoute::class);
         $p = $this->makeProduct(['price' => 10, 'stock_quantity' => 5]);
         $draft = $this->makeProduct(['price' => 10, 'status' => 'draft']);
         $zero = $this->makeProduct(['price' => 0]);
@@ -273,9 +277,9 @@ class MoneyOrderAdversarialTest extends TestCase
         foreach (['short', str_repeat('a', 200), 'bad key with spaces!!'] as $badKey) {
             $this->placeCod(['items' => [['product_id' => $p->id, 'quantity' => 1]], 'idempotency_key' => $badKey])->assertStatus(422);
         }
-        // Transaction-id reuse across orders refused.
-        $this->placeCod(['items' => [['product_id' => $p->id, 'quantity' => 1]], 'transaction_id' => 'pi_reuse_me'])->assertOk();
+        // A Stripe payment belongs to an order that exists already, so a new order can never bring one.
         $this->placeCod(['items' => [['product_id' => $p->id, 'quantity' => 1]], 'transaction_id' => 'pi_reuse_me'])->assertStatus(422);
+        $this->assertSame(1, Order::count());
     }
 
     public function test_R1_issue69_guest_track_owner_idor_and_cancelled_status(): void
@@ -295,7 +299,7 @@ class MoneyOrderAdversarialTest extends TestCase
         // Guest wrong/no email, enumeration by numeric id, other logged-in user.
         $this->getJson('/api/user/orders/' . $order->order_number)->assertStatus(401);
         $this->getJson('/api/user/orders/' . $order->order_number . '?email=wrong@example.com')->assertStatus(401);
-        $this->getJson('/api/user/orders/' . $order->id)->assertStatus(401);
+        $this->getJson('/api/user/orders/' . $order->id)->assertStatus(404);
         $this->getJson('/api/user/orders/' . $order->id, $this->bearer($this->userToken($other)))->assertStatus(404);
         $this->getJson('/api/user/orders/' . $order->order_number, $this->bearer($this->userToken($other)))->assertStatus(404);
         // Owner sees full order; order list contains only own.

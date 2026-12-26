@@ -285,5 +285,20 @@ When testing on `localhost:8000` or local dev servers, pass the `X-Tenant-Domain
 * **Bismillah Fashion USA:**
   `X-Tenant-Domain: bismillahfashionusa.com`
 
+## Web folder on the server
 
+The web folder (document root) must be the `public` folder, never the project folder. Otherwise `.env`, logs and source code can be opened by anyone.
 
+* **Apache / cPanel:** set the document root of the API domain to `.../zsi_ecommerce_backend/public`. If that is not possible, keep the `.htaccess` file of the project folder; it blocks private files.
+* **nginx** does not read `.htaccess`, so the root must be `public`:
+  ```nginx
+  root /path/to/zsi_ecommerce_backend/public;
+  index index.php;
+  location / { try_files $uri $uri/ /index.php?$query_string; }
+  location ~ /\.(?!well-known) { deny all; }
+  ```
+
+Check your own server after every move or new server (it only asks for the status and downloads nothing):
+```bash
+php artisan server:check-web-folder https://api.goldenmarkstore.com https://api.everythingpet.org
+```

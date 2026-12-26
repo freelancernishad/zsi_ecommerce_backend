@@ -5,6 +5,7 @@ namespace App\Services;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Config;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Storage;
 
 class TenantDatabaseManager
 {
@@ -240,6 +241,75 @@ class TenantDatabaseManager
         }
 
         return false;
+    }
+
+    /**
+     * Run code in another store's database and always come back, also when the code fails.
+     * With $applySettings the store's own mail, storage and supplier settings are used too.
+     */
+    public static function runInDatabase(?string $database, callable $callback, bool $applySettings = false): mixed
+    {
+        $original = (string) Config::get('database.connections.mysql.database');
+        if (Config::get('tenants.original_default_database') === null) {
+            Config::set('tenants.original_default_database', $original);
+        }
+        $target = trim((string) $database);
+        if ($target === '' || $target === 'default') {
+            $target = $original;
+        }
+        $config = Config::all();
+
+        try {
+            if ($target !== $original) {
+                self::reconnectTo($target);
+            }
+            if (!self::switchByDomainOrDatabase(null, $target)) {
+                self::switchToDatabase($target);
+            }
+            if ($applySettings) {
+                TenantSettingsLoader::applyForCurrentTenant();
+                self::forgetStoreClients($config);
+            }
+
+            return $callback();
+        } finally {
+            $used = Config::all();
+            Config::set($config);
+            if ($target !== $original) {
+                self::reconnectTo($original);
+            }
+            if ($applySettings) {
+                self::forgetStoreClients($used);
+            }
+        }
+    }
+
+    /**
+     * Point the existing connection object at another database. The cache and the queue keep that
+     * object: after DB::purge() they would stay connected to the store that was left.
+     */
+    private static function reconnectTo(string $database): void
+    {
+        Config::set('database.connections.mysql.database', $database);
+        if (Config::get('database.default') === 'mysql') {
+            DB::reconnect('mysql')->setDatabaseName($database);
+        }
+    }
+
+    /**
+     * Mail and S3 clients keep the login data they were created with.
+     */
+    private static function forgetStoreClients(array $previousConfig): void
+    {
+        if (Config::get('filesystems.disks.s3') !== data_get($previousConfig, 'filesystems.disks.s3')) {
+            Storage::forgetDisk('s3');
+        }
+        if (Config::get('mail') !== ($previousConfig['mail'] ?? null) && app()->resolved('mail.manager')) {
+            $mail = app('mail.manager');
+            if (method_exists($mail, 'forgetMailers')) {
+                $mail->forgetMailers();
+            }
+        }
     }
 
     /**

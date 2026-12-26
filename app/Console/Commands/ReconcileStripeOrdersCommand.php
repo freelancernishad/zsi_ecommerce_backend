@@ -5,6 +5,7 @@ namespace App\Console\Commands;
 use App\Models\Order;
 use App\Models\SiteSetting;
 use App\Services\Gateways\StripeWebhookService;
+use App\Services\OrderPaymentClaim;
 use App\Services\TenantDatabaseManager;
 use App\Services\TenantSettingsLoader;
 use Illuminate\Console\Command;
@@ -46,7 +47,7 @@ class ReconcileStripeOrdersCommand extends Command
     {
         $secret = SiteSetting::where('key', 'stripe_secret_key')->value('value')
             ?: config('services.stripe.secret')
-            ?: env('STRIPE_SECRET');
+            ?: config('services.stripe.env_secret');
         if (!$secret) {
             $this->warn('Stripe secret not configured for this tenant — skipped.');
             return;
@@ -63,9 +64,16 @@ class ReconcileStripeOrdersCommand extends Command
         $intents = \Stripe\PaymentIntent::all([
             'created' => ['gte' => $since],
             'limit' => 100,
+            'expand' => ['data.latest_charge'],
         ]);
         foreach ($intents->autoPagingIterator() as $pi) {
             if ($pi->status !== 'succeeded' || !empty($pi->invoice)) {
+                continue;
+            }
+            // Money that was sent back in Stripe pays nothing and needs no second refund.
+            $charge = $pi->latest_charge ?? null;
+            if (is_object($charge) && (!empty($charge->refunded) || (int) ($charge->amount_refunded ?? 0) > 0)) {
+                $this->line("Skipped {$pi->id}: all or part of this payment was sent back in Stripe.");
                 continue;
             }
             $meta = isset($pi->metadata) ? (array) $pi->metadata->toArray() : [];
@@ -79,6 +87,10 @@ class ReconcileStripeOrdersCommand extends Command
             $order = null;
             if (!empty($meta['order_id'])) {
                 $order = Order::find($meta['order_id']);
+                // The same number can exist in another store: the order number must match too.
+                if ($order && !empty($meta['order_number']) && $meta['order_number'] !== $order->order_number) {
+                    $order = null;
+                }
             }
             if (!$order) {
                 $order = Order::where('transaction_id', $pi->id)->first();
@@ -97,6 +109,19 @@ class ReconcileStripeOrdersCommand extends Command
                 continue;
             }
             if ($order->payment_status === 'paid') {
+                if (OrderPaymentClaim::isDifferentPayment($order, [$pi->id])) {
+                    $this->warn("SECOND payment for paid order #{$order->id} ({$order->order_number}) pi={$pi->id}");
+                    if ($fix) {
+                        app(StripeWebhookService::class)->markOrderPaidFromStripe(
+                            ['order_id' => (string) $order->id, 'order_number' => $order->order_number],
+                            $pi->id,
+                            'reconciliation command',
+                            ['stripe_payment_intent_id' => $pi->id],
+                            (int) ($pi->amount_received ?? $pi->amount ?? 0),
+                            $pi->currency ?? null
+                        );
+                    }
+                }
                 continue;
             }
             $expectedCents = (int) round(((float) $order->total) * 100);

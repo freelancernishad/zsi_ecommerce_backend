@@ -84,22 +84,18 @@ class SecurityFixesTest extends TestCase
         Http::assertNothingSent();
     }
 
-    public function test_supplier_check_is_limited(): void
-    {
-        for ($i = 0; $i < 10; $i++) {
-            $this->postJson('/api/amazon-sync/jit-check')->assertStatus(400);
-        }
-        $this->postJson('/api/amazon-sync/jit-check')->assertStatus(429);
-    }
-
     public function test_page_discovery_is_limited_and_refuses_odd_paths(): void
     {
         if (!Schema::hasTable('page_seo_metas')) {
             (require database_path('migrations/2026_12_07_000001_create_page_seo_metas_table.php'))->up();
         }
+        // The storefront's own list of pages.
+        Http::fake(['*/api/internal/seo-routes' => Http::response(['routes' => [['path' => '/new-page'], ['path' => '/one-too-many']]])]);
         $discover = fn (string $path) => $this->postJson('/api/ecommerce/page-meta/discover', ['path' => $path]);
 
         $discover('/new-page')->assertOk()->assertJsonPath('data.registered', true);
+        $discover('/invented-page')->assertOk()->assertJsonPath('data.registered', false);
+        $this->assertFalse(PageSeoMeta::where('path', '/invented-page')->exists());
         $discover('/<script>')->assertStatus(422);
 
         $now = now();
@@ -107,7 +103,7 @@ class SecurityFixesTest extends TestCase
             'source_type' => 'auto_discovered', 'created_at' => $now, 'updated_at' => $now], range(1, 499)));
         $discover('/one-too-many')->assertOk()->assertJsonPath('data.registered', false);
 
-        for ($i = 0; $i < 57; $i++) {
+        for ($i = 0; $i < 56; $i++) {
             $discover('/new-page');
         }
         $discover('/new-page')->assertStatus(429);
@@ -154,12 +150,15 @@ class SecurityFixesTest extends TestCase
         }
         $owner = $this->makeUser();
         $id = DB::table('media_files')->insertGetId(['name' => 'private', 'original_url' => 'https://images.example/a.png', 'uploaded_by_user_id' => $owner->id]);
-        $url = "/api/media/{$id}";
+        $url = "/api/user/media/{$id}";
+        $adminUrl = "/api/admin/media/{$id}";
 
-        $this->getJson($url)->assertStatus(404)->assertDontSee($owner->email);
+        $this->getJson("/api/media/{$id}")->assertStatus(404)->assertDontSee($owner->email);
+        $this->getJson($url)->assertStatus(401)->assertDontSee($owner->email);
         $this->getJson($url, $this->bearer($this->userToken($this->makeUser())))->assertStatus(404);
         $this->getJson($url, $this->bearer($this->userToken($owner)))->assertOk();
-        $this->getJson($url, $this->bearer($this->adminToken($this->makeAdmin())))->assertOk();
+        $this->getJson($adminUrl, $this->bearer($this->userToken($owner)))->assertStatus(401);
+        $this->getJson($adminUrl, $this->bearer($this->adminToken($this->makeAdmin())))->assertOk();
     }
 
     public function test_opening_a_link_no_longer_changes_the_server(): void

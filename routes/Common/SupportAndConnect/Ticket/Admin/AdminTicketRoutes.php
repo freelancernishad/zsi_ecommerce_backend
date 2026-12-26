@@ -13,6 +13,7 @@ Route::prefix('admin')->group(function () {
         Route::get('/support/export', [AdminSupportTicketApiController::class, 'exportCsv']);
         Route::get('/support', [AdminSupportTicketApiController::class, 'index']);
         Route::get('/support/{ticket}', [AdminSupportTicketApiController::class, 'show']);
+        Route::get('/support/{ticket}/attachment/{reply?}', [AdminSupportTicketApiController::class, 'attachment']);
         Route::post('/support/{ticket}/reply', [AdminSupportTicketApiController::class, 'reply']);
         Route::patch('/support/{ticket}/status', [AdminSupportTicketApiController::class, 'updateStatus']);
 

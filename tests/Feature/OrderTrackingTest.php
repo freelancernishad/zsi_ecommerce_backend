@@ -254,8 +254,8 @@ class OrderTrackingTest extends TestCase
         $mailable = new OrderConfirmationMail($order);
         $html = $mailable->build()->render();
 
-        $this->assertSame('https://goldenmarkstore.com/track-order?order_number=ORD-TEST123456&email=customer%40example.com', $mailable->trackOrderUrl);
-        $this->assertStringContainsString('href="https://goldenmarkstore.com/track-order?order_number=ORD-TEST123456&amp;email=customer%40example.com"', $html);
+        $this->assertSame('https://goldenmarkstore.com/track-order?order_number=ORD-TEST123456#email=customer%40example.com', $mailable->trackOrderUrl);
+        $this->assertStringContainsString('href="https://goldenmarkstore.com/track-order?order_number=ORD-TEST123456#email=customer%40example.com"', $html);
         $this->assertStringContainsString('target="_blank"', $html);
         $this->assertStringContainsString('rel="noopener noreferrer"', $html);
         $this->assertStringContainsString('Track Your Order', $html);

@@ -7,6 +7,7 @@ use App\Models\ProductVariant;
 use App\Models\ProductImage;
 use App\Models\Category;
 use App\Support\SyncClock;
+use App\Support\SyncPriceRule;
 use Illuminate\Support\Str;
 use Illuminate\Support\Facades\DB;
 use Exception;
@@ -119,24 +120,13 @@ class AliExpressImportService
                 $resolvedMarkupType = (string) $existingProduct->sync_markup_type;
                 $resolvedMarkupValue = round((float) $existingProduct->sync_markup_value, 2);
             } elseif ($existingProduct && (float) ($existingProduct->cost_per_item ?? 0) > 0 && (float) ($existingProduct->price ?? 0) > 0) {
-                $baseCost = (float) $existingProduct->cost_per_item;
-                $basePrice = (float) $existingProduct->price;
-                $diff = round($basePrice - $baseCost, 2);
-                if (abs($diff) < 0.005) {
-                    $resolvedMarkupType = 'percentage';
-                    $resolvedMarkupValue = 0.0;
-                } else {
-                    $pct = round(($diff / $baseCost) * 100, 2);
-                    $isCleanFixed = abs($diff * 2 - round($diff * 2)) < 0.001;
-                    $isCleanPct = abs($pct * 2 - round($pct * 2)) < 0.01;
-                    if ($isCleanFixed && !$isCleanPct) {
-                        $resolvedMarkupType = 'fixed';
-                        $resolvedMarkupValue = $diff;
-                    } else {
-                        $resolvedMarkupType = 'percentage';
-                        $resolvedMarkupValue = $pct;
-                    }
-                }
+                SyncPriceRule::start($existingProduct, $existingProduct->variants()->get()->map(fn ($v) => [
+                    'price' => (float) $v->price,
+                    'effective' => (float) $v->discount_price > 0 ? (float) $v->discount_price : (float) $v->price,
+                    'cost' => (float) (collect($aliData['variants'] ?? [])->firstWhere('sku_id', $v->aliexpress_sku_id ?: '-')['cost_price'] ?? 0),
+                ])->all());
+                $resolvedMarkupType = (string) $existingProduct->sync_markup_type;
+                $resolvedMarkupValue = round((float) $existingProduct->sync_markup_value, 2);
             } else {
                 $resolvedMarkupType = 'percentage';
                 $dbDefault = \App\Models\SiteSetting::getValue('aliexpress_default_profit_margin', 20);
@@ -175,6 +165,9 @@ class AliExpressImportService
                 || $retailPrice <= 0;
             if ($isPlaceholder) {
                 $status = 'draft';
+            } elseif ($existingProduct?->status) {
+                // Importing again never publishes a product that an admin took offline.
+                $status = $existingProduct->status;
             }
             if ($isPlaceholder && $existingProduct
                 && !\App\Services\ProductDuplicateGuard::isPlaceholderName((string) $existingProduct->name)) {
@@ -261,6 +254,7 @@ class AliExpressImportService
             if ($existingProduct) {
                 $existingProduct->update($productData);
                 $product = $existingProduct;
+                SyncPriceRule::dropSaleAfterImport($product, 'aliexpress', (string) $productId);
             } else {
                 $product = Product::create($productData);
             }
@@ -296,8 +290,7 @@ class AliExpressImportService
             // Sync Product Variants
             $rawVariants = $aliData['variants'] ?? [];
             if (!empty($rawVariants)) {
-                ProductVariant::where('product_id', $product->id)->delete();
-
+                $rows = [];
                 foreach ($rawVariants as $index => $v) {
                     $rawVCost = $v['cost_price'] ?? null;
                     $vCostPrice = (is_numeric($rawVCost) && (float)$rawVCost > 0) ? (float)$rawVCost : $costPrice;
@@ -307,8 +300,8 @@ class AliExpressImportService
                     $attrs = is_array($v['attributes'] ?? null) ? $v['attributes'] : [];
 
                     $vStock = isset($v['stock']) ? max(0, (int)$v['stock']) : $defaultStock;
-                    ProductVariant::create([
-                        'product_id' => $product->id,
+                    $rows[] = [
+                        'generated_sku' => empty($v['sku_id']),
                         'combination_label' => $v['name'] ?? ('Option ' . ($index + 1)),
                         'sku' => $v['sku_id'] ?? ('ALI-' . $productId . '-' . ($index + 1)),
                         'price' => $vRetailPrice,
@@ -319,8 +312,9 @@ class AliExpressImportService
                         'image' => $v['image'] ?? null,
                         'aliexpress_sku_id' => $v['sku_id'] ?? null,
                         'aliexpress_variant_sku' => $v['sku_id'] ?? null,
-                    ]);
+                    ];
                 }
+                \App\Services\ImportedVariantWriter::save($product, $rows, 'aliexpress_sku_id');
             } else {
                 // Ensure default variant exists if none from supplier
                 if ($product->variants()->count() === 0) {
@@ -332,6 +326,9 @@ class AliExpressImportService
                         'stock' => $product->stock_quantity,
                         'available_quantity' => $product->stock_quantity,
                     ]);
+                } elseif ($product->variants()->count() === 1) {
+                    // One option only: it must follow the product, or its old price and stock win below.
+                    $product->variants()->first()->update(['price' => $retailPrice, 'stock' => $productStock, 'available_quantity' => $productStock]);
                 }
             }
 

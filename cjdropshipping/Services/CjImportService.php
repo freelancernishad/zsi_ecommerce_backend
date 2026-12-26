@@ -3,10 +3,10 @@
 namespace CjDropshipping\Services;
 
 use App\Models\Product;
-use App\Models\ProductVariant;
 use App\Models\ProductImage;
 use App\Models\Category;
 use App\Support\SyncClock;
+use App\Support\SyncPriceRule;
 use Illuminate\Support\Str;
 use Illuminate\Support\Facades\DB;
 use Exception;
@@ -99,24 +99,13 @@ class CjImportService
             $resolvedMarkupType = (string) $existing->sync_markup_type;
             $resolvedMarkupValue = round((float) $existing->sync_markup_value, 2);
         } elseif ($existing && (float) ($existing->cost_per_item ?? 0) > 0 && (float) ($existing->price ?? 0) > 0) {
-            $baseCost = (float) $existing->cost_per_item;
-            $basePrice = (float) $existing->price;
-            $diff = round($basePrice - $baseCost, 2);
-            if (abs($diff) < 0.005) {
-                $resolvedMarkupType = 'percentage';
-                $resolvedMarkupValue = 0.0;
-            } else {
-                $pct = round(($diff / $baseCost) * 100, 2);
-                $isCleanFixed = abs($diff * 2 - round($diff * 2)) < 0.001;
-                $isCleanPct = abs($pct * 2 - round($pct * 2)) < 0.01;
-                if ($isCleanFixed && !$isCleanPct) {
-                    $resolvedMarkupType = 'fixed';
-                    $resolvedMarkupValue = $diff;
-                } else {
-                    $resolvedMarkupType = 'percentage';
-                    $resolvedMarkupValue = $pct;
-                }
-            }
+            SyncPriceRule::start($existing, $existing->variants()->get()->map(fn ($v) => [
+                'price' => (float) $v->price,
+                'effective' => (float) $v->discount_price > 0 ? (float) $v->discount_price : (float) $v->price,
+                'cost' => $this->parsePrice(collect($cjData['variants'] ?? [])->firstWhere('vid', $v->cj_vid ?: '-')['variantSellPrice'] ?? 0),
+            ])->all());
+            $resolvedMarkupType = (string) $existing->sync_markup_type;
+            $resolvedMarkupValue = round((float) $existing->sync_markup_value, 2);
         } else {
             $resolvedMarkupType = 'percentage';
             $resolvedMarkupValue = 0.0;
@@ -224,6 +213,7 @@ class CjImportService
                     $product = Product::create($cjPayload);
                 }
             }
+            SyncPriceRule::dropSaleAfterImport($product, 'cjdropshipping', (string) $cjData['pid']);
 
             // Import Product Images with JSON & Array parsing
             $rawMainImg = $cjData['productImage'] ?? $cjData['bigImage'] ?? null;
@@ -252,17 +242,19 @@ class CjImportService
 
             // Import Variants
             if (isset($cjData['variants']) && is_array($cjData['variants'])) {
-                // Delete previous variants
-                $product->variants()->delete();
-
                 $productName = trim($cjData['productNameEn'] ?? $cjData['productName'] ?? '');
                 $rawKeys = $cjData['variantKeyEn'] ?? $cjData['productKeyEn'] ?? $cjData['variantKey'] ?? $cjData['productKey'] ?? null;
                 $keyNames = ($rawKeys && is_string($rawKeys))
                     ? array_values(array_filter(array_map('trim', preg_split('/[,;\/-]+/', $rawKeys))))
                     : [];
 
-                foreach ($cjData['variants'] as $v) {
-                    $variantCost = $this->parsePrice($v['variantSellPrice'] ?? 0);
+                $rows = [];
+                foreach ($cjData['variants'] as $n => $v) {
+                    // An option without its own price costs what the product costs; with no price at all it cannot be sold.
+                    $variantCost = $this->parsePrice($v['variantSellPrice'] ?? 0) ?: $costPrice;
+                    if ($variantCost <= 0) {
+                        continue;
+                    }
                     $variantPrice = ($resolvedMarkupType === 'fixed')
                         ? round(max(0.01, $variantCost + $resolvedMarkupValue), 2)
                         : round(max(0.01, $variantCost * (1 + ($resolvedMarkupValue / 100))), 2);
@@ -285,12 +277,12 @@ class CjImportService
                         $vImage = $parsedVarImgs[0] ?? trim($rawVarImg);
                     }
 
-                    ProductVariant::create([
-                        'product_id' => $product->id,
+                    $rows[] = [
+                        'generated_sku' => empty($v['variantSku']) && empty($v['vid']),
                         'combination_label' => $parsedAttr['combination_label'],
                         'price' => $variantPrice,
                         'discount_price' => null,
-                        'sku' => $v['variantSku'] ?? ($product->sku . '-' . ($v['vid'] ?? Str::random(4))),
+                        'sku' => $v['variantSku'] ?? ($product->sku . '-' . ($v['vid'] ?? ($n + 1))),
                         'stock' => $vStock,
                         'available_quantity' => $vStock,
                         'color' => $parsedAttr['color'],
@@ -299,7 +291,10 @@ class CjImportService
                         'cj_vid' => $v['vid'] ?? null,
                         'cj_variant_sku' => $v['variantSku'] ?? null,
                         'cj_weight' => (float) ($v['variantWeight'] ?? 0),
-                    ]);
+                    ];
+                }
+                if ($rows) {
+                    \App\Services\ImportedVariantWriter::save($product, $rows, 'cj_vid');
                 }
             }
 
@@ -553,8 +548,9 @@ class CjImportService
         }
 
         if (is_string($price)) {
-            $cleaned = preg_replace('/[^\d.]/', '', $price);
-            return (float) $cleaned;
+            // A range such as "2.10-5.30" counts with its highest price.
+            preg_match_all('/\d+(?:\.\d+)?/', str_replace(',', '', $price), $m);
+            return $m[0] ? (float) max(array_map('floatval', $m[0])) : 0.0;
         }
 
         return 0.0;

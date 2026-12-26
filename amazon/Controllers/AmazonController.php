@@ -3,6 +3,7 @@
 namespace Amazon\Controllers;
 
 use App\Http\Controllers\Controller;
+use App\Support\ImportBatchFile;
 use Amazon\Services\AmazonScraperService;
 use Amazon\Services\AmazonImportService;
 use Illuminate\Http\Request;
@@ -279,9 +280,9 @@ class AmazonController extends Controller
      */
     public function getBulkImportStatus($batchId)
     {
-        $filePath = "amazon_imports/{$batchId}.json";
+        $filePath = ImportBatchFile::path('amazon_imports', (string) $batchId);
 
-        if (!Storage::disk('local')->exists($filePath)) {
+        if ($filePath === null) {
             return response()->json([
                 'success' => false,
                 'message' => 'Batch file not found',
@@ -333,20 +334,23 @@ class AmazonController extends Controller
      */
     public function processBatch($batchId)
     {
+        $filePath = ImportBatchFile::path('amazon_imports', (string) $batchId);
+        if ($filePath === null) {
+            return response()->json([
+                'success' => false,
+                'message' => 'Batch file not found',
+            ], 404);
+        }
+
         try {
-            $filePath = "amazon_imports/{$batchId}.json";
-            if (Storage::disk('local')->exists($filePath)) {
-                $batchData = json_decode(Storage::disk('local')->get($filePath), true);
-                if ($batchData) {
-                    if (empty($batchData['database'])) {
-                        $batchData['database'] = config('database.connections.mysql.database');
-                    }
-                    $batchData['status'] = 'pending';
-                    unset($batchData['completed_at']);
-                    unset($batchData['result']);
-                    Storage::disk('local')->put($filePath, json_encode($batchData, JSON_PRETTY_PRINT));
-                }
+            $batchData = json_decode(Storage::disk('local')->get($filePath), true);
+            if (empty($batchData['database'])) {
+                $batchData['database'] = config('database.connections.mysql.database');
             }
+            $batchData['status'] = 'pending';
+            unset($batchData['completed_at']);
+            unset($batchData['result']);
+            Storage::disk('local')->put($filePath, json_encode($batchData, JSON_PRETTY_PRINT));
 
             $phpBinary = $this->getPhpCliBinary();
             $artisanPath = base_path('artisan');

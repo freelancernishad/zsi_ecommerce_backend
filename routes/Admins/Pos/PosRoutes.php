@@ -8,6 +8,7 @@ Route::prefix('admin/pos')->middleware(AuthenticateAdmin::class)->group(function
     Route::get('/scan', [PosController::class, 'scanBarcode']);
     Route::get('/products', [PosController::class, 'getProducts']);
     Route::post('/orders', [PosController::class, 'createOrder']);
+    Route::post('/tax-preview', [PosController::class, 'taxPreview']);
     Route::get('/shift-summary', [PosController::class, 'getShiftSummary']);
 });
 
@@ -16,5 +17,6 @@ Route::prefix('v1/admin/pos')->middleware(AuthenticateAdmin::class)->group(funct
     Route::get('/scan', [PosController::class, 'scanBarcode']);
     Route::get('/products', [PosController::class, 'getProducts']);
     Route::post('/orders', [PosController::class, 'createOrder']);
+    Route::post('/tax-preview', [PosController::class, 'taxPreview']);
     Route::get('/shift-summary', [PosController::class, 'getShiftSummary']);
 });

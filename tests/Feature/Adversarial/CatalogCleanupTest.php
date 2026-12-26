@@ -215,16 +215,15 @@ class CatalogCleanupTest extends TestCase
         }
     }
 
-    public function test_zsi_refuses_a_total_with_cents_instead_of_rounding(): void
+    public function test_zsi_gets_a_total_with_cents_unrounded(): void
     {
         SiteSetting::setValue('zsi_pay_enabled', '1', 'payments');
         SiteSetting::setValue('zsi_pay_api_secret', 'test', 'payments');
         SiteSetting::setValue('zsi_pay_api_key', 'test', 'payments');
-        Http::fake(['*' => Http::response([], 500)]);
+        Http::fake(['*' => Http::response(['data' => ['payment_url' => 'https://pay.example.test/1']])]);
         $order = $this->makeOrder(['total' => 18.49, 'payment_status' => 'pending', 'payment_method' => 'zsi_pay']);
         $res = $this->postJson('/api/payment/zsipay/checkout', ['order_id' => $order->id, 'order_number' => $order->order_number]);
-        $res->assertStatus(422);
-        $this->assertStringContainsString('whole-dollar', $res->json('message') ?? json_encode($res->json()));
-        Http::assertNothingSent();
+        $res->assertOk();
+        Http::assertSent(fn ($request) => $request['items'][0]['price'] === 18.49);
     }
 }

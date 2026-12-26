@@ -5,6 +5,7 @@ namespace App\Http\Controllers\Auth\User;
 use App\Models\User;
 use App\Mail\VerifyEmail;
 use App\Support\AuthCookie;
+use App\Support\LoginToken;
 use Illuminate\Http\Request;
 
 use App\Mail\OtpNotification;
@@ -80,7 +81,7 @@ public function register(RegisterRequest $request)
     $verify_url = null;
     if ($request->filled('verify_url')) {
         $branding = \App\Providers\AppServiceProvider::resolveEmailBranding();
-        $storeUrl = rtrim((string) ($branding['storeUrl'] ?? config('app.frontend_url', 'http://localhost:3000')), '/');
+        $storeUrl = rtrim((string) ($branding['storeUrl'] ?? (config('app.frontend_url') ?: 'http://localhost:3000')), '/');
         $verify_url = $storeUrl . \App\Support\SafeUrl::safePath((string) $request->verify_url);
         $plainVerifyToken = \Illuminate\Support\Str::random(60);
         $user->email_verification_hash = hash('sha256', $plainVerifyToken);
@@ -291,7 +292,7 @@ public function login(LoginRequest $request)
         unset($user->planSubscriptions); // Clean up response
         $user->email_verified = $user->hasVerifiedEmail();
 
-        return response()->json($user);
+        return LoginToken::renewCookie($request, response()->json($user), 'user');
     }
 
     /**
@@ -301,37 +302,26 @@ public function login(LoginRequest $request)
      */
     public function logout(Request $request)
     {
+        $token = $request->bearerToken() ?? $request->cookie('user_token');
+        $userId = Auth::id();
         try {
-            $token = JWTAuth::getToken();
-            if ($token) {
-                LogAction::record(
-                    userId: Auth::id(),
-                    action: 'logout',
-                    description: 'User Logout',
-                    metadata: [],
-                    category: 'Authentication',
-                    isSuccess: true
-                );
-                if (config('jwt.blacklist_enabled')) {
-                    JWTAuth::invalidate($token);
-                }
-                try {
-                    if (\Illuminate\Support\Facades\Schema::hasTable('token_blacklists')) {
-                        \App\Models\TokenBlacklist::firstOrCreate(['token' => (string) $token]);
-                    }
-                } catch (\Throwable $e) {
-                    // Ignore if token_blacklists table is unavailable
-                }
-            }
-        } catch (JWTException $e) {
-            // Already invalid/expired — still clear the cookie below.
+            LoginToken::end($token);
+        } catch (\Throwable $e) {
+            Log::error('Customer logout failed: ' . $e->getMessage());
+
+            return AuthCookie::detachAll(response()->json([
+                'success' => false,
+                'message' => 'You are signed out in this browser, but the login could not be ended on the server. Please try again.'
+            ], 500), 'user_token');
+        }
+        if ($userId) {
             LogAction::record(
-                userId: Auth::id() ?? null,
-                action: 'logout_failed',
-                description: 'Logout Failed',
-                metadata: ['error' => $e->getMessage()],
+                userId: $userId,
+                action: 'logout',
+                description: 'User Logout',
+                metadata: [],
                 category: 'Authentication',
-                isSuccess: false
+                isSuccess: true
             );
         }
 
@@ -413,8 +403,7 @@ public function login(LoginRequest $request)
             // Refresh-flow decode returns the payload even past exp
             // (signature is still verified); getPayload() would throw on
             // exactly the expired tokens refresh exists for.
-            $payload = JWTAuth::manager()->setRefreshFlow()
-                ->decode(new \Tymon\JWTAuth\Token($token));
+            $payload = LoginToken::decodeForRefresh($token);
             $currentDb = \App\Services\TenantDatabaseManager::currentDatabase();
             if ($payload->get('guard') !== 'user' || $payload->get('impersonation')
                 || !$payload->get('tenant_db') || ($currentDb && $payload->get('tenant_db') !== $currentDb)) {
@@ -432,7 +421,7 @@ public function login(LoginRequest $request)
                     'user_token'
                 );
             }
-            $newToken = JWTAuth::setToken($token)->refresh();
+            $newToken = LoginToken::refresh($token, 'user');
             return AuthCookie::attachFresh(
                 response()->json(['success' => true], 200),
                 'user_token',
@@ -566,6 +555,13 @@ public function login(LoginRequest $request)
      */
     private function sendOtp(User $user, Request $request, $context = 'Registration')
     {
+        if (!\App\Support\OtpLimiter::mayIssue('email_verification', $user->email)) {
+            return [
+                'emailSent' => false,
+                'emailMessage' => 'Too many codes were requested. Please use the last code or try again later.',
+            ];
+        }
+
         $otp = random_int(100000, 999999);
         $user->otp = Hash::make($otp);
         $user->otp_expires_at = now()->addMinutes(5);

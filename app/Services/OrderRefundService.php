@@ -15,7 +15,7 @@ class OrderRefundService {
         $amount = round(max(0.0, (float) $order->total - $already), 2);
         if ($amount <= 0) return [null, 0.0, false];
         if ($order->payment_gateway === 'stripe' && str_starts_with((string) $order->transaction_id, 'pi_')) {
-            $secret = \App\Models\SiteSetting::where('key','stripe_secret_key')->value('value') ?: config('services.stripe.secret') ?: env('STRIPE_SECRET');
+            $secret = \App\Models\SiteSetting::where('key','stripe_secret_key')->value('value') ?: config('services.stripe.secret') ?: config('services.stripe.env_secret');
             if (!$secret) throw new \DomainException('Stripe secret key is not configured; cannot cancel a paid order without refunding.');
             \Stripe\Stripe::setApiKey($secret);
             $refund = \Stripe\Refund::create(['payment_intent' => (string) $order->transaction_id, 'amount' => (int) round($amount*100)],

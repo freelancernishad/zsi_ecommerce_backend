@@ -9,6 +9,7 @@ use App\Models\ProductImage;
 use App\Models\ProductVariant;
 use App\Models\SiteSetting;
 use App\Support\SyncClock;
+use App\Support\SyncPriceRule;
 use Exception;
 use Illuminate\Database\QueryException;
 use Illuminate\Support\Facades\DB;
@@ -103,10 +104,10 @@ class AmazonDatasetImportService
             $response = Http::withHeaders([
                 'User-Agent' => 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
                 'Accept-Language' => 'en-US,en;q=0.9',
-            ])->withOptions(['allow_redirects' => ['track_redirects' => true]])->timeout(12)->get($trimmed);
+            ])->withOptions(['allow_redirects' => AmazonMarketplace::shareLinkRedirects()])->timeout(12)->get($trimmed);
 
             $effective = (string) ($response->effectiveUri() ?: '');
-            if ($effective !== '' && str_contains(strtolower($effective), 'amazon.')) {
+            if (AmazonMarketplace::hostFromUrl($effective) !== null) {
                 return $effective;
             }
         } catch (Exception $e) {
@@ -1055,7 +1056,7 @@ class AmazonDatasetImportService
         $title = trim((string) ($rec['title'] ?? $rec['product_name'] ?? ''));
         $brand = trim((string) ($rec['brand'] ?? ''));
         $url = trim((string) ($rec['url'] ?? "https://www.amazon.com/dp/{$asin}"));
-        $currency = trim((string) ($rec['currency'] ?? 'USD')) ?: 'USD';
+        $currency = AmazonMarketplace::currencyCode($rec['currency'] ?? null) ?? AmazonMarketplace::currencyForUrl($url) ?? 'USD';
 
         // Delivery messages (can be array of strings or single string)
         $deliveryMessages = [];
@@ -1658,6 +1659,10 @@ class AmazonDatasetImportService
             throw new Exception('Missing Amazon ASIN for product persistence.');
         }
 
+        AmazonMarketplace::assertStoreCurrency(
+            AmazonMarketplace::currencyCode($item['currency'] ?? null) ?? AmazonMarketplace::currencyForUrl($item['url'] ?? null) ?? 'USD'
+        );
+
         $costPrice = (float) ($item['price'] ?? 0.0);
         if ($costPrice <= 0 && !empty($item['lowest_other_seller_price'])) {
             $costPrice = (float) $item['lowest_other_seller_price'];
@@ -1679,13 +1684,21 @@ class AmazonDatasetImportService
         // Without a chosen margin, importing again keeps the markup saved on the product, also 0 or below.
         $saved = Product::where('amazon_asin', $asin)->first();
         $given = $markupType === 'fixed' ? $fixedMarkupAmount : $profitMarginPercent;
+        $priceRule = null;
+        if ($saved) {
+            $costs = [];
+            foreach ((array) ($item['variants'] ?? []) as $v) {
+                $costs[strtoupper(trim((string) ($v['asin'] ?? $asin)))] = (float) ($v['price'] ?? 0) ?: (float) ($v['lowest_other_seller_price'] ?? 0);
+            }
+            $priceRule = SyncPriceRule::startForAmazon($saved, $costs, $costPrice, $given == 0);
+        }
         if ($given == 0 && $saved && $saved->sync_markup_value !== null) {
             $markupType = $saved->sync_markup_type === 'fixed' ? 'fixed' : 'percentage';
             $fixedMarkupAmount = $markupType === 'fixed' ? (float) $saved->sync_markup_value : 0.0;
             $profitMarginPercent = $markupType === 'fixed' ? 0.0 : (float) $saved->sync_markup_value;
         }
         // A new product without a margin gets the default one, as in AmazonImportService.
-        if ($given == 0 && !$saved) {
+        if ($given == 0 && $saved?->sync_markup_value === null) {
             $markupType = 'percentage';
             $default = \App\Models\SiteSetting::getValue('default_markup_percent', 20);
             $profitMarginPercent = is_numeric($default) && (float) $default > 0 ? (float) $default : 20.0;
@@ -1694,6 +1707,10 @@ class AmazonDatasetImportService
         $salePrice = ($markupType === 'fixed')
             ? round(max(0.01, $costPrice + $fixedMarkupAmount), 2)
             : round(max(0.01, $costPrice * (1 + ($profitMarginPercent / 100))), 2);
+
+        if ($priceRule && empty($item['variants'])) {
+            $salePrice = $priceRule->check((float) $saved->price, $salePrice, $costPrice, $asin);
+        }
 
         $listCost = (float) ($item['list_price'] ?? 0.0);
         if ($listCost > $costPrice) {
@@ -1716,7 +1733,8 @@ class AmazonDatasetImportService
             $categoryId,
             $defaultStock,
             $status,
-            $creds
+            $creds,
+            $priceRule
         ) {
             $sanitizedMainTitle = app(\App\Services\AmazonVariantTitleResolver::class)
                 ->sanitizeAmazonTitle((string) ($item['title'] ?? ''));
@@ -1806,7 +1824,8 @@ class AmazonDatasetImportService
                 'stock_quantity' => $realProductStock,
                 'category_id' => $targetCategoryId,
                 'brand_id' => $brandId,
-                'status' => $status,
+                // Importing again never publishes a product that an admin took offline.
+                'status' => $existingAmazonProduct?->status ?: $status,
                 'rating' => $rating,
                 'review_count' => $reviewCount,
                 'imported_rating' => $rating,
@@ -2048,6 +2067,9 @@ class AmazonDatasetImportService
                     }
 
                     if ($matched) {
+                        if ($priceRule && $vCost > 0) {
+                            $payload['price'] = $priceRule->check((float) $matched->price, $vPrice, $vCost, (string) $vAsin);
+                        }
                         if ($rawProductTitle === null && !empty($matched->title) && strcasecmp((string) $matched->title, (string) $product->name) !== 0) {
                             $existingResolved = $titleResolver->resolve(
                                 (string) $matched->title,
@@ -2084,6 +2106,7 @@ class AmazonDatasetImportService
             }
 
             $product->syncLowestVariantPrice();
+            AmazonImportService::finishPriceRule($product, $priceRule);
 
             return $product;
         });

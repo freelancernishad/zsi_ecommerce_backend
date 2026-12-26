@@ -5,6 +5,7 @@ namespace App\Services;
 use App\Models\AllowedOrigin;
 use App\Models\SiteSetting;
 use App\Models\SystemSetting;
+use App\Support\SettingKeys;
 use Illuminate\Database\QueryException;
 use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\Cache;
@@ -76,11 +77,11 @@ class TenantSettingsLoader
             });
 
             foreach ($settings as $key => $value) {
-                // Never let a DB settings row overwrite CORS configuration.
-                if (is_string($key) && str_starts_with($key, 'cors.')) {
-                    continue;
+                // Fixed list only: a saved row must never reach the store choice, login,
+                // database or any other internal configuration.
+                if (SettingKeys::mayChangeConfig((string) $key)) {
+                    Config::set($key, $value);
                 }
-                Config::set($key, $value);
             }
 
             $siteEmailSettings = collect();
@@ -97,7 +98,6 @@ class TenantSettingsLoader
             if ($settings->isNotEmpty()) {
                 self::configureStripeSettings($settings);
                 self::configureAwsSettings($settings);
-                self::configureJwtSettings($settings);
                 self::configureTwilioSettings($settings);
             }
         } catch (QueryException $e) {
@@ -284,22 +284,6 @@ class TenantSettingsLoader
 
         if ($settings->has('AWS_FILE_LOAD_BASE')) {
             Config::set('filesystems.disks.s3.url', $settings->get('AWS_FILE_LOAD_BASE'));
-        }
-    }
-
-    /**
-     * Configure JWT settings dynamically.
-     */
-    protected static function configureJwtSettings(Collection $settings): void
-    {
-        if ($settings->has('JWT_TTL')) {
-            Config::set('jwt.ttl', (int) $settings->get('JWT_TTL'));
-        }
-        if ($settings->has('JWT_REFRESH_TTL')) {
-            Config::set('jwt.refresh_ttl', (int) $settings->get('JWT_REFRESH_TTL'));
-        }
-        if ($settings->has('JWT_BLACKLIST_ENABLED')) {
-            Config::set('jwt.blacklist_enabled', filter_var($settings->get('JWT_BLACKLIST_ENABLED'), FILTER_VALIDATE_BOOLEAN));
         }
     }
 

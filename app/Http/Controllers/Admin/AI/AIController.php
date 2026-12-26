@@ -51,14 +51,20 @@ class AIController extends Controller
 
         // 2. Marketing Soul
         $heroData = \App\Models\SiteSetting::getValue('home_hero');
-        $marketingFocus = is_array($heroData) ? "CURRENT CAMPAIGN: {$heroData['title']} - {$heroData['subtitle']} ({$heroData['discount']} OFF)" : "";
+        // The home page keeps a list of slides; older stores still have one banner.
+        $slide = is_array($heroData) ? ($heroData['slides'][0] ?? $heroData) : [];
+        $slide = array_filter(is_array($slide) ? $slide : [], fn ($v) => is_scalar($v) && $v !== '');
+        $marketingFocus = isset($slide['title'])
+            ? "CURRENT CAMPAIGN: {$slide['title']}" . (isset($slide['subtitle']) ? " - {$slide['subtitle']}" : '')
+                . (isset($slide['discount']) ? " ({$slide['discount']} OFF)" : '')
+            : '';
 
         // 3. Brands & Partners
         $brands = \App\Models\SiteSetting::getValue('home_brands');
         $brandList = is_array($brands) ? implode(', ', array_column($brands, 'name')) : 'Exclusive Premium Brands';
 
         // 4. RICH Product & Category Details (WITH PRICES)
-        $categories = \App\Models\Category::where('status', 'published')
+        $categories = \App\Models\Category::where('status', 'active')
             ->limit(6)
             ->get(['name', 'description'])
             ->map(fn($c) => "- CATEGORY: {$c->name}. Focus: " . strip_tags(\Illuminate\Support\Str::limit($c->description, 120)))

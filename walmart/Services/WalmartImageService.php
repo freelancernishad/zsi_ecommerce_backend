@@ -4,7 +4,6 @@ namespace Walmart\Services;
 
 use App\Models\Product;
 use App\Models\ProductImage;
-use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Storage;
 use Illuminate\Support\Str;
@@ -123,28 +122,18 @@ class WalmartImageService
     protected function downloadAndStoreImage(string $url, int $productId, int $index): ?string
     {
         try {
-            $validatedUrl = WalmartHelper::validateExternalApiBaseUrl($url);
-            $response = Http::timeout(10)->get($validatedUrl);
-            if (!$response->successful()) {
+            $image = app(\App\Support\SafeRemoteImage::class)->fetch($url, 5 * 1024 * 1024, 10);
+            if ($image === null) {
                 return null;
             }
 
-            $bytes = $response->body();
-            if (strlen($bytes) < 100 || strlen($bytes) > 5 * 1024 * 1024) {
-                return null;
-            }
-
-            $mime = strtolower(explode(';', (string) ($response->header('Content-Type') ?: ''))[0]);
-            $ext = match ($mime) {
+            $bytes = $image['bytes'];
+            $ext = match ($image['mime']) {
                 'image/png' => 'png',
                 'image/webp' => 'webp',
                 'image/gif' => 'gif',
                 default => 'jpg',
             };
-
-            if (!str_starts_with($mime, 'image/')) {
-                return null;
-            }
 
             $relativePath = "products/walmart/{$productId}/img_{$index}_" . Str::random(8) . ".{$ext}";
             Storage::disk('public')->put($relativePath, $bytes);

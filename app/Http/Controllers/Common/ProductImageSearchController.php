@@ -60,6 +60,13 @@ class ProductImageSearchController extends Controller
             ], 422);
         }
 
+        if (!SafeRemoteImage::fitsPixelLimit($bytes)) {
+            return response()->json([
+                'success' => false,
+                'message' => 'This picture is too large. Please use a picture with less than 25 megapixels.',
+            ], 422);
+        }
+
         try {
             $limit = (int) ($validated['limit'] ?? 16);
             $result = $this->imageSearchService->searchByImage($bytes, $mimeType, $limit);

@@ -7,7 +7,7 @@ use App\Models\Product;
 use App\Models\ProductImageSignature;
 use App\Models\SiteSetting;
 use App\Models\SystemSetting;
-use Illuminate\Http\Client\Pool;
+use App\Support\SafeRemoteImage;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Log;
@@ -572,33 +572,16 @@ class ProductImageSearchService
 
             foreach (array_chunk($remoteQueue, max(1, $batchSize)) as $chunk) {
                 try {
-                    $responses = Http::pool(function (Pool $pool) use ($chunk) {
-                        $reqs = [];
-                        foreach ($chunk as $item) {
-                            $reqs[] = $pool->as((string) $item['product_id'])
-                                ->withOptions([
-                                    'curl' => [CURLOPT_IPRESOLVE => CURL_IPRESOLVE_V4],
-                                ])
-                                ->withHeaders([
-                                    'User-Agent' => 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
-                                    'Accept' => 'image/webp,image/jpeg,image/png,image/*;q=0.8',
-                                ])
-                                ->timeout(7)
-                                ->get($item['url']);
-                        }
-                        return $reqs;
-                    });
+                    $images = app(SafeRemoteImage::class)->fetchMany(array_column($chunk, 'url', 'product_id'), 10 * 1024 * 1024);
 
                     foreach ($chunk as $item) {
                         $pid = $item['product_id'];
-                        $resp = $responses[(string) $pid] ?? null;
-                        if (!$resp instanceof \Illuminate\Http\Client\Response || !$resp->successful()) {
+                        if (empty($images[$pid])) {
                             $failed++;
                             continue;
                         }
 
-                        $bytes = $resp->body();
-                        $sig = $this->extractImageSignature($bytes);
+                        $sig = $this->extractImageSignature($images[$pid]['bytes']);
                         if ($sig === null) {
                             $failed++;
                             continue;
@@ -780,6 +763,10 @@ class ProductImageSearchService
     public function extractImageSignature(string $bytes): ?array
     {
         if (strlen($bytes) < 100 || !extension_loaded('gd') || !function_exists('imagecreatefromstring')) {
+            return null;
+        }
+
+        if (!SafeRemoteImage::fitsPixelLimit($bytes)) {
             return null;
         }
 
@@ -1253,7 +1240,7 @@ class ProductImageSearchService
         $groqKey = $this->getGroqApiKey();
         $openRouterKey = $this->getOpenRouterApiKey();
 
-        if (!$geminiKey && !$groqKey && !$openRouterKey) {
+        if ((!$geminiKey && !$groqKey && !$openRouterKey) || !$this->takeFromAiBudget()) {
             return null;
         }
 
@@ -1363,6 +1350,10 @@ class ProductImageSearchService
         $cachedScores = Cache::get($cacheKey);
 
         if (!is_array($cachedScores)) {
+            if (!$this->takeFromAiBudget()) {
+                return ['ranked' => $ranked, 'reranked' => false];
+            }
+
             $loaded = [];
             $remoteQueue = [];
 
@@ -1385,30 +1376,11 @@ class ProductImageSearchService
 
             if (!empty($remoteQueue)) {
                 try {
-                    $responses = Http::pool(function (Pool $pool) use ($remoteQueue) {
-                        $reqs = [];
-                        foreach ($remoteQueue as $item) {
-                            $reqs[] = $pool->as((string) $item['num'])
-                                ->withOptions([
-                                    'curl' => [CURLOPT_IPRESOLVE => CURL_IPRESOLVE_V4],
-                                ])
-                                ->withHeaders([
-                                    'User-Agent' => 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
-                                    'Accept' => 'image/webp,image/jpeg,image/png,image/*;q=0.8',
-                                ])
-                                ->timeout(5)
-                                ->get($item['url']);
-                        }
-                        return $reqs;
-                    });
+                    $images = app(SafeRemoteImage::class)->fetchMany(array_column($remoteQueue, 'url', 'num'), 10 * 1024 * 1024, 5);
 
                     foreach ($remoteQueue as $item) {
-                        $resp = $responses[(string) $item['num']] ?? null;
-                        if ($resp instanceof \Illuminate\Http\Client\Response && $resp->successful()) {
-                            $bytes = $resp->body();
-                            if (strlen($bytes) > 100) {
-                                $loaded[$item['num']] = ['num' => $item['num'], 'id' => $item['id'], 'bytes' => $bytes];
-                            }
+                        if (!empty($images[$item['num']])) {
+                            $loaded[$item['num']] = ['num' => $item['num'], 'id' => $item['id'], 'bytes' => $images[$item['num']]['bytes']];
                         }
                     }
                 } catch (\Throwable $e) {
@@ -1573,7 +1545,7 @@ class ProductImageSearchService
 
         $items = [];
         foreach (array_slice($loadedCandidates, 0, 8) as $cand) {
-            $gd = @imagecreatefromstring($cand['bytes']);
+            $gd = SafeRemoteImage::fitsPixelLimit($cand['bytes']) ? @imagecreatefromstring($cand['bytes']) : false;
             if ($gd !== false) {
                 $items[] = ['num' => $cand['num'], 'gd' => $gd];
             }
@@ -1645,6 +1617,23 @@ class ProductImageSearchService
         imagedestroy($canvas);
 
         return is_string($out) && strlen($out) > 100 ? $out : null;
+    }
+
+    /**
+     * Count one AI request of this store. False once the daily number is used up;
+     * the search then works with the stored picture signatures only.
+     */
+    protected function takeFromAiBudget(): bool
+    {
+        $limit = (int) config('services.image_search.ai_daily_limit', 500);
+        if ($limit <= 0) {
+            return false;
+        }
+
+        $key = 'store_image_search_ai_budget:' . $this->getTenantDbKey() . ':' . now()->toDateString();
+        Cache::add($key, 0, now()->addDay());
+
+        return (int) Cache::increment($key) <= $limit;
     }
 
     protected function callGeminiVision(string $apiKey, string $prompt, array $images, int $maxOutputTokens = 384): ?array
@@ -1796,7 +1785,7 @@ class ProductImageSearchService
         } catch (\Throwable $e) {
             // Fall through
         }
-        $envKey = env('GROQ_API_KEY');
+        $envKey = config('services.groq.key');
         return !empty($envKey) ? trim((string) $envKey) : null;
     }
 
@@ -1814,7 +1803,7 @@ class ProductImageSearchService
         } catch (\Throwable $e) {
             // Fall through
         }
-        $envKey = env('OPENROUTER_API_KEY');
+        $envKey = config('services.openrouter.key');
         return !empty($envKey) ? trim((string) $envKey) : null;
     }
 

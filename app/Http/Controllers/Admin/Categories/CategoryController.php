@@ -4,6 +4,7 @@ namespace App\Http\Controllers\Admin\Categories;
 
 use App\Http\Controllers\Controller;
 use App\Models\Category;
+use App\Services\HtmlSanitizer;
 use Illuminate\Http\Request;
 use Illuminate\Support\Str;
 
@@ -11,7 +12,7 @@ class CategoryController extends Controller
 {
     public function index(Request $request)
     {
-        $perPage = $request->get('per_page', 20);
+        $perPage = max(1, min(200, (int) $request->get('per_page', 20)));
         $parentId = $request->get('parent_id');
         $showOnHome = $request->get('show_on_home');
         
@@ -92,27 +93,13 @@ class CategoryController extends Controller
 
     public function store(Request $request)
     {
-        $request->validate([
-            'name' => 'required|string|max:255',
-            'description' => 'nullable|string|max:5000',
-            'parent_id' => 'nullable|integer|exists:categories,id',
-            'home_order' => 'nullable|integer|min:0',
-            'status' => 'required|in:active,inactive',
-            'show_on_home' => 'nullable|boolean',
-        ]);
-
-        $imagePath = null;
-        if ($request->hasFile('image')) {
-            $fileUploadService = app(\App\Services\FileSystem\FileUploadService::class);
-            $imagePath = $fileUploadService->uploadFileToS3($request->file('image'), 'categories/images');
-        } elseif (is_string($request->image)) {
-            $imagePath = $request->image;
-        }
+        $request->validate($this->rules($request));
+        $imagePath = $this->imageFrom($request);
 
         $category = Category::create([
             'name' => $request->name,
             'slug' => $this->generateUniqueSlug($request->name, $request->parent_id),
-            'description' => $request->description,
+            'description' => HtmlSanitizer::clean($request->description) ?: null,
             'image' => $imagePath,
             'parent_id' => $request->parent_id,
             'status' => $request->status,
@@ -157,19 +144,20 @@ class CategoryController extends Controller
     {
         $category = Category::findOrFail($id);
         
-        $request->validate([
-            'name' => 'sometimes|required|string|max:255',
-            'parent_id' => 'nullable|exists:categories,id',
-            'status' => 'sometimes|required|in:active,inactive',
-            'show_on_home' => 'sometimes|nullable|boolean',
-            'home_order' => 'sometimes|nullable|integer',
-        ]);
+        $request->validate($this->rules($request, $category));
 
         if ($request->has('name')) {
             $category->slug = $this->generateUniqueSlug($request->name, $request->get('parent_id', $category->parent_id), $category->id);
         }
 
-        $category->update($request->only(['name', 'description', 'image', 'parent_id', 'status', 'show_on_home', 'home_order']));
+        $data = $request->only(['name', 'description', 'parent_id', 'status', 'show_on_home', 'home_order']);
+        if (array_key_exists('description', $data)) {
+            $data['description'] = HtmlSanitizer::clean($data['description']) ?: null;
+        }
+        if ($request->has('image')) {
+            $data['image'] = $this->imageFrom($request);
+        }
+        $category->update($data);
 
         app(\App\Services\FrontendRevalidateService::class)->revalidate('categories');
         return response()->json([
@@ -228,15 +216,57 @@ class CategoryController extends Controller
         return response()->json(['status' => 'success', 'message' => 'Category and its subcategories deleted successfully']);
     }
 
-    private function getAllDescendantIds($parentId)
+    /** Rules for a new category, or for changing $category. */
+    private function rules(Request $request, ?Category $category = null): array
     {
-        $ids = [];
-        $childrenIds = Category::where('parent_id', $parentId)->pluck('id')->toArray();
-        foreach ($childrenIds as $childId) {
-            $ids[] = (int) $childId;
-            $ids = array_merge($ids, $this->getAllDescendantIds($childId));
+        $needed = $category ? 'sometimes|required' : 'required';
+
+        return [
+            'name' => $needed . '|string|max:255',
+            'description' => 'nullable|string|max:20000',
+            'parent_id' => ['nullable', 'integer', 'exists:categories,id', function ($attribute, $value, $fail) use ($category) {
+                if ($category && ((int) $value === (int) $category->id
+                    || in_array((int) $value, $this->getAllDescendantIds($category->id), true))) {
+                    $fail('A category cannot be placed under itself or under one of its own subcategories.');
+                }
+            }],
+            'home_order' => 'nullable|integer|min:0',
+            'status' => $needed . '|in:active,inactive',
+            'show_on_home' => 'nullable|boolean',
+            'image' => $request->hasFile('image')
+                ? 'image|mimes:jpg,jpeg,png,webp,gif|max:4096'
+                : ['nullable', 'string', 'max:2048', function ($attribute, $value, $fail) use ($category) {
+                    // An address, a path in our storage, or a short emoji.
+                    $ok = $value === $category?->image
+                        || mb_strlen($value) < 4
+                        || (preg_match('#^https?://#i', $value) && filter_var($value, FILTER_VALIDATE_URL))
+                        || preg_match('#^/?[A-Za-z0-9][\w./ %()-]*$#', $value);
+                    if (!$ok) {
+                        $fail('The image must be an uploaded picture or a web address.');
+                    }
+                }],
+        ];
+    }
+
+    private function imageFrom(Request $request): ?string
+    {
+        return $request->hasFile('image')
+            ? app(\App\Services\FileSystem\FileUploadService::class)->uploadFileToS3($request->file('image'), 'categories/images')
+            : $request->input('image');
+    }
+
+    /** All levels below the category. Safe when old data holds a circle (A under B, B under A). */
+    private function getAllDescendantIds($parentId): array
+    {
+        $found = [];
+        $level = [(int) $parentId];
+        while ($level) {
+            $level = Category::whereIn('parent_id', $level)->pluck('id')->map(fn ($id) => (int) $id)->all();
+            $level = array_values(array_diff($level, $found, [(int) $parentId]));
+            $found = array_merge($found, $level);
         }
-        return $ids;
+
+        return $found;
     }
 
     private function generateUniqueSlug($name, $parentId = null, $ignoreId = null)

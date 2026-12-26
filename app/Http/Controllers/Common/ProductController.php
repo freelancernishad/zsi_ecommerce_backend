@@ -8,10 +8,14 @@ use App\Services\RecommendationService;
 use App\Support\SyncClock;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Cache;
+use Illuminate\Support\Facades\RateLimiter;
 use Illuminate\Support\Facades\DB;
 
 class ProductController extends Controller
 {
+    /** Live supplier checks one visitor can start per hour by opening products. */
+    private const LIVE_CHECKS_PER_HOUR = 120;
+
     /**
      * Detail-page visibility: published products, plus supplier-removed
      * products (auto-unpublished with a stamp) which render an
@@ -93,6 +97,22 @@ class ProductController extends Controller
         ]);
     }
 
+    /**
+     * The text search reads long texts of every product, so it is limited per visitor.
+     * The limit is high because the storefront server searches for many shoppers from one address.
+     */
+    private function searchText(Request $request): string
+    {
+        $text = $request->has('q') ? mb_substr(trim((string) $request->q), 0, 100) : '';
+        if ($text !== '') {
+            $key = 'catalog-search:' . \App\Services\TenantDatabaseManager::currentDatabase() . ':' . $request->ip();
+            abort_if(\Illuminate\Support\Facades\RateLimiter::tooManyAttempts($key, 300), 429, 'Too many searches. Please try again in a minute.');
+            \Illuminate\Support\Facades\RateLimiter::hit($key, 60);
+        }
+
+        return $text;
+    }
+
     public function index(Request $request)
     {
         $query = Product::with([
@@ -106,7 +126,7 @@ class ProductController extends Controller
             ->where('status', 'published');
 
         // Variant-aware search by product name/description AND variant title/options/SKU
-        $rawSearchQuery = $request->has('q') ? trim((string) $request->q) : '';
+        $rawSearchQuery = $this->searchText($request);
         if ($rawSearchQuery !== '') {
             $searchTerm = $this->likePattern($rawSearchQuery);
             $tokens = array_values(array_filter(
@@ -205,12 +225,9 @@ class ProductController extends Controller
 
         if ($request->boolean('in_stock')) {
             $query->where(function ($q) {
-                $q->where('stock_quantity', '>', 0)
-                  ->orWhere('continue_selling', true)
-                  ->orWhereHas('variants', function ($vq) {
-                      $vq->where('available_quantity', '>', 0)
-                         ->orWhere('stock', '>', 0);
-                  });
+                $q->where('continue_selling', true)
+                  ->orWhereHas('variants', fn ($vq) => $vq->where('available_quantity', '>', 0))
+                  ->orWhere(fn ($pq) => $pq->where('stock_quantity', '>', 0)->doesntHave('variants'));
             });
         }
 
@@ -493,7 +510,7 @@ class ProductController extends Controller
         ->where('status', 'published')
         ->select('id', 'name', 'slug', 'sku', 'price', 'original_price', 'category_id', 'rating', 'variant_options', 'continue_selling');
 
-        $rawSearchQuery = $request->has('q') ? trim((string) $request->q) : '';
+        $rawSearchQuery = $this->searchText($request);
         if ($rawSearchQuery !== '') {
             $searchTerm = $this->likePattern($rawSearchQuery);
             $tokens = array_values(array_filter(
@@ -806,7 +823,7 @@ class ProductController extends Controller
             ]);
         }
 
-        $product = $this->detailVisibleQuery(['images', 'category.parent.parent.parent', 'brand', 'variants', 'reviews' => fn ($q) => $q->where('status', 'active')->with('user:id,name')])
+        $product = $this->detailVisibleQuery(['images', 'category.parent.parent.parent', 'brand', 'variants', 'reviews' => fn ($q) => $q->where('status', 'active')->with('user:id,name')->latest()->limit(50)])
             ->findOrFail($productStub->id);
 
         $this->hideSupplierFields($product);
@@ -823,7 +840,7 @@ class ProductController extends Controller
 
     public function show($idOrSlug)
     {
-        $product = $this->findDetailProduct($idOrSlug, ['images', 'category.parent.parent.parent', 'brand', 'variants', 'reviews' => fn ($q) => $q->where('status', 'active')->with('user:id,name')]);
+        $product = $this->findDetailProduct($idOrSlug, ['images', 'category.parent.parent.parent', 'brand', 'variants', 'reviews' => fn ($q) => $q->where('status', 'active')->with('user:id,name')->latest()->limit(50)]);
         if (!$product) {
             abort(404);
         }
@@ -839,6 +856,28 @@ class ProductController extends Controller
     }
 
     /**
+     * Each live check costs the store money, so one visitor gets a fixed number per
+     * hour. Over the limit the page simply shows the saved price and stock.
+     */
+    private function syncForVisitor(Request $request, Product $product, string $stage, array $excludeAsins = [], ?int $variantId = null): array
+    {
+        $key = 'view-sync:' . (\App\Services\TenantDatabaseManager::currentDatabase() ?: 'default') . ':' . $request->ip();
+        if (RateLimiter::tooManyAttempts($key, self::LIVE_CHECKS_PER_HOUR)) {
+            return ['synced' => false, 'reason' => 'visitor_limit_reached', 'stage' => $stage, 'has_remaining' => false];
+        }
+
+        $result = app(\App\Services\InventorySyncService::class)->syncProductOnDetailView($product, $stage, $excludeAsins, $variantId);
+
+        // Every answer given without asking the supplier carries a reason, except these.
+        $reason = $result['reason'] ?? null;
+        if ($reason === null || in_array($reason, ['unavailable_batch_empty', 'unavailable_sync_error', 'variant_gallery_populated'], true)) {
+            RateLimiter::hit($key, 3600);
+        }
+
+        return $result;
+    }
+
+    /**
      * Lightweight endpoint for Quick View / "+ Option" modal:
      * triggers primary JIT sync (if applicable) and returns only variant & pricing data.
      */
@@ -851,7 +890,7 @@ class ProductController extends Controller
 
         $synced = false;
         try {
-            $syncResult = app(\App\Services\InventorySyncService::class)->syncProductOnDetailView($product, 'primary');
+            $syncResult = $this->syncForVisitor($request, $product, 'primary');
             if (!empty($syncResult['synced'])) {
                 $synced = true;
             }
@@ -989,12 +1028,12 @@ class ProductController extends Controller
         $variantId = $request->filled('variant_id') ? (int) $request->input('variant_id') : null;
 
         try {
-            $syncResult = app(\App\Services\InventorySyncService::class)->syncProductOnDetailView($product, $stage, $excludeAsins, $variantId);
+            $syncResult = $this->syncForVisitor($request, $product, $stage, $excludeAsins, $variantId);
             $product->refresh();
             $unavailable = $product->isSupplierUnavailable() || !empty($syncResult['unavailable']);
 
             if (!empty($syncResult['synced']) || $unavailable) {
-                $product->load(['images', 'category.parent.parent.parent', 'brand', 'variants', 'reviews' => fn ($q) => $q->where('status', 'active')->with('user:id,name')]);
+                $product->load(['images', 'category.parent.parent.parent', 'brand', 'variants', 'reviews' => fn ($q) => $q->where('status', 'active')->with('user:id,name')->latest()->limit(50)]);
                 $this->hideSupplierFields($product);
                 $this->decorateUnavailable($product);
 

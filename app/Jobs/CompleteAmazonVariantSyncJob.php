@@ -2,13 +2,13 @@
 
 namespace App\Jobs;
 
+use App\Jobs\Middleware\RunInStoreDatabase;
 use App\Services\AmazonVariantSyncJobService;
 use Illuminate\Bus\Queueable;
 use Illuminate\Contracts\Queue\ShouldQueue;
 use Illuminate\Foundation\Bus\Dispatchable;
 use Illuminate\Queue\InteractsWithQueue;
 use Illuminate\Queue\SerializesModels;
-use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
 
 /**
@@ -27,17 +27,13 @@ class CompleteAmazonVariantSyncJob implements ShouldQueue
         public ?string $tenantDb = null,
     ) {}
 
+    public function middleware(): array
+    {
+        return [new RunInStoreDatabase($this->tenantDb)];
+    }
+
     public function handle(AmazonVariantSyncJobService $jobService): void
     {
-        if ($this->tenantDb && $this->tenantDb !== 'default') {
-            $currentDb = (string) config('database.connections.mysql.database');
-            if ($currentDb !== $this->tenantDb) {
-                config(['database.connections.mysql.database' => $this->tenantDb]);
-                DB::purge('mysql');
-                DB::reconnect('mysql');
-            }
-        }
-
         try {
             $state = $jobService->processNextBatch($this->productId, $this->tenantDb, 12, 35.0);
             if ($state && !empty($state['pending_variant_ids']) && in_array($state['status'] ?? '', ['queued', 'running'], true)) {

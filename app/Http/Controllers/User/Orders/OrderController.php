@@ -3,7 +3,6 @@
 namespace App\Http\Controllers\User\Orders;
 
 use App\Http\Controllers\Controller;
-use App\Models\Cart;
 use App\Models\Order;
 use App\Models\OrderItem;
 use App\Models\Product;
@@ -106,22 +105,18 @@ class OrderController extends Controller
         $user = auth('api')->user() ?? Auth::user();
         $relations = ['items.product.images', 'items.product.category.parent.parent.parent', 'items.variant', 'shippingAddress', 'statusHistories'];
 
-        // 1. Numeric ID: owner, or guest with matching order email (success page).
+        // 1. Running number: only the signed-in owner. Guests need the long order number.
         if (ctype_digit($cleanId)) {
             $order = Order::with($relations)->where('id', (int) $cleanId)->first();
             if (!$order) return response()->json(['status' => 'error', 'message' => 'Order not found'], 404);
-            $providedEmail = strtolower(trim((string) $request->query('email', '')));
-            $orderEmail = strtolower(trim((string) ($order->shipping_email ?? '')));
-            $isOwner = $user && ((int) $order->user_id === (int) $user->id);
-            if ($isOwner) return response()->json(['status' => 'success', 'data' => $order]);
-            if ($providedEmail !== '' && $orderEmail !== '' && hash_equals($orderEmail, $providedEmail)) {
-                return response()->json(['status' => 'success', 'data' => $this->guestOrderSummary($order)]);
+            if ($user && (int) $order->user_id === (int) $user->id) {
+                return response()->json(['status' => 'success', 'data' => $order]);
             }
-            return response()->json(['status' => 'error', 'message' => $user ? 'Order not found' : 'Unauthorized. Please provide the order email to track this order.'], $user ? 404 : 401);
+            return response()->json(['status' => 'error', 'message' => 'Order not found'], 404);
         }
 
         // 2. Lookup by order_number or gateway transaction/session IDs:
-        // Require either ownership by the authenticated user OR a matching email query param.
+        // Require either ownership by the authenticated user OR the order number with its email.
         $lowerId = strtolower($cleanId);
         $order = Order::with($relations)->where(function ($q) use ($cleanId, $lowerId) {
             $q->whereRaw('LOWER(order_number) = ?', [$lowerId])
@@ -134,7 +129,9 @@ class OrderController extends Controller
             return response()->json(['status' => 'error', 'message' => 'Order not found'], 404);
         }
 
-        $providedEmail = strtolower(trim((string) $request->query('email', '')));
+        // The header keeps the address out of server logs; the query is for older clients.
+        $providedEmail = $request->header('X-Order-Email') ?: $request->query('email', '');
+        $providedEmail = is_string($providedEmail) ? strtolower(trim($providedEmail)) : '';
         $orderEmail = strtolower(trim((string) ($order->shipping_email ?? '')));
         $userEmail = ($user && (!method_exists($user, 'hasVerifiedEmail') || $user->hasVerifiedEmail()))
             ? strtolower(trim((string) ($user->email ?? '')))
@@ -144,7 +141,7 @@ class OrderController extends Controller
             ((int) $order->user_id === (int) $user->id) ||
             ($userEmail !== '' && $orderEmail !== '' && $userEmail === $orderEmail)
         );
-        $emailMatches = $providedEmail !== '' && $orderEmail !== '' && hash_equals($orderEmail, $providedEmail);
+        $emailMatches = strtolower((string) $order->order_number) === $lowerId && $providedEmail !== '' && $orderEmail !== '' && hash_equals($orderEmail, $providedEmail);
 
         if (!$isOwner && !$emailMatches) {
             return response()->json([
@@ -178,6 +175,15 @@ class OrderController extends Controller
             ]);
         }
 
+        // The order has one street field: the apartment number goes behind the street.
+        $line2 = $request->input('address_data.addressLine2');
+        if (is_string($line2) && is_string($request->input('address_data.addressLine1'))) {
+            $request->validate(['address_data.addressLine2' => 'nullable|string|max:255']);
+            $request->merge(['address_data' => array_merge($request->address_data, [
+                'addressLine1' => \App\Support\StreetAddress::join($request->input('address_data.addressLine1'), $line2),
+            ])]);
+        }
+
         $request->validate([
             'items' => 'required|array|max:100',
             'items.*.product_id' => 'required|exists:products,id',
@@ -189,6 +195,7 @@ class OrderController extends Controller
             'address_data.phone' => 'required_without:shipping_address_id|required_with:address_data|string|max:32',
             'address_data.country' => 'required_without:shipping_address_id|required_with:address_data|string|max:80',
             'address_data.addressLine1' => 'required_without:shipping_address_id|required_with:address_data|string|max:255',
+            'address_data.addressLine2' => 'nullable|string|max:255',
             'address_data.city' => 'required_without:shipping_address_id|required_with:address_data|string|max:120',
             'address_data.state' => 'required_without:shipping_address_id|required_with:address_data|string|max:120',
             'address_data.postalCode' => 'required_without:shipping_address_id|required_with:address_data|string|max:20',
@@ -206,6 +213,7 @@ class OrderController extends Controller
             'coupon_type' => 'nullable|string',
             'coupon_value' => 'nullable|numeric',
             'total' => 'nullable|numeric',
+            'expected_total' => 'nullable|numeric|min:0',
             'tax' => 'nullable|numeric|min:0',
             'tax_rate' => 'nullable|numeric|min:0|max:100',
             'shipping_cost' => 'nullable|numeric|min:0',
@@ -275,7 +283,7 @@ class OrderController extends Controller
                 if (!$sameOwner || !hash_equals((string) $existingOrder->idempotency_payload_hash, $idempotencyHash)) {
                     return response()->json([
                         'status' => 'error',
-                        'message' => 'This Idempotency-Key was already used with a different request.',
+                        'message' => 'Your order details have changed since the last try. Please reload the page and place the order again.',
                     ], 409);
                 }
                 return response()->json([
@@ -284,8 +292,10 @@ class OrderController extends Controller
                     'order_id' => $existingOrder->id,
                     'order_number' => $existingOrder->order_number,
                     'total' => (float) $existingOrder->total,
+                    'payment_fee' => (float) $existingOrder->payment_fee,
                     'payment_status' => $existingOrder->payment_status,
                     'idempotent_replay' => true,
+                    'is_closed' => \App\Services\OrderPaymentClaim::isClosed($existingOrder),
                 ]);
             }
         }
@@ -304,22 +314,25 @@ class OrderController extends Controller
             }
         }
 
-        // Reject reuse of an already-recorded transaction_id
-        if ($request->filled('transaction_id')) {
-            $existingTxOrder = Order::where('transaction_id', (string) $request->transaction_id)->exists();
-            if ($existingTxOrder) {
-                return response()->json([
-                    'status' => 'error',
-                    'message' => 'This payment transaction has already been used for another order.',
-                ], 422);
-            }
+        // A Stripe payment is always made for an order that exists already, so no
+        // Stripe payment can belong to a new order. It is confirmed through
+        // confirm-payment or the webhook; a number sent here is never saved.
+        $sentTransactionId = trim((string) $request->input('transaction_id', ''));
+        if ($sentTransactionId !== ''
+            && ($request->input('payment_gateway') === 'stripe' || preg_match('/^(pi|cs|ch|py)_/', $sentTransactionId))) {
+            return response()->json([
+                'status' => 'error',
+                'message' => 'This payment belongs to another order. Please place the order first and then pay for it.',
+            ], 422);
         }
 
         // Just-in-Time (JIT) Supplier Sync on Checkout BEFORE opening DB transaction / taking order
         // (Amazon, CJ Dropshipping, AliExpress: only calls API if sync is stale; prevents overselling)
         $itemProductIds = collect($request->items)->pluck('product_id')->filter()->unique()->values()->toArray();
         if (!empty($itemProductIds)) {
+            // Hidden products are left out here and refused below, without naming them.
             $dropshipItems = Product::whereIn('id', $itemProductIds)
+                ->where('status', 'published')
                 ->where(function ($q) {
                     $q->where(function ($sub) {
                         $sub->where('is_amazon_product', true)->whereNotNull('amazon_asin');
@@ -477,7 +490,7 @@ class OrderController extends Controller
                         throw new \Illuminate\Database\Eloquent\ModelNotFoundException('Product not found.');
                     }
                     if ($product->status !== 'published') {
-                        throw new \DomainException("Product '{$product->name}' is not available for purchase.");
+                        throw new \DomainException('An item in your cart is not available for purchase. Please remove it and try again.');
                     }
                     $quantity = (int) $item['quantity'];
 
@@ -674,50 +687,22 @@ class OrderController extends Controller
                     }
                 }
 
-                $serverTotal = max(0.0, round($taxableBase + $shippingCost + $taxAmount, 2));
+                // The Cash on Delivery fee from the payment settings.
+                $paymentFee = in_array($requestedMethod, ['cod', 'cash_on_delivery', 'cash'], true)
+                    ? max(0.0, round((float) \App\Models\SiteSetting::where('group', 'payments')->where('key', 'cod_extra_fee')->value('value'), 2))
+                    : 0.0;
+
+                $serverTotal = max(0.0, round($taxableBase + $shippingCost + $taxAmount + $paymentFee, 2));
+
+                $expectedTotal = $request->input('expected_total');
+                if ($expectedTotal !== null && abs(round((float) $expectedTotal * 100) - round($serverTotal * 100)) > 1) {
+                    throw new \App\Exceptions\OrderTotalChangedException($serverTotal);
+                }
 
                 $paymentGateway = $request->input('payment_gateway') ?: (in_array($request->payment_method, ['card', 'stripe_checkout', 'google_pay', 'apple_pay', 'link', 'us_bank_account', 'amazon_pay'], true) ? 'stripe' : null);
 
-                // Never blindly trust client-supplied payment_status='paid' without gateway verification.
+                // A new order is always unpaid; only a verified payment changes that.
                 $paymentStatus = 'pending';
-                if ($paymentGateway === 'stripe' && !empty($request->transaction_id)) {
-                    $txId = (string) $request->transaction_id;
-                    if (app()->runningUnitTests()) {
-                        $requestedPaymentStatus = $request->input('payment_status');
-                        $paymentStatus = in_array($requestedPaymentStatus, ['pending', 'processing', 'paid'], true)
-                            ? $requestedPaymentStatus
-                            : 'paid';
-                    } elseif (str_starts_with($txId, 'pi_')) {
-                        $stripeSecret = \App\Models\SiteSetting::where('key', 'stripe_secret_key')->value('value')
-                            ?: config('services.stripe.secret')
-                            ?: env('STRIPE_SECRET');
-                        if ($stripeSecret) {
-                            \Stripe\Stripe::setApiKey($stripeSecret);
-                            $pi = \Stripe\PaymentIntent::retrieve($txId);
-                            $expectedCents = (int) round($serverTotal * 100);
-                            if ((int) ($pi->amount ?? 0) < max(0, $expectedCents - 1)
-                                || strtolower((string) ($pi->currency ?? 'usd')) !== 'usd') {
-                                throw new \DomainException('Paid Stripe amount does not match the order total.');
-                            }
-                            // A PI minted for another account must not pay
-                            // this order even if the amount matches.
-                            $piMetaUser = $pi->metadata->user_id ?? null;
-                            if ($piMetaUser !== null && $piMetaUser !== ''
-                                && (!$user || (string) $piMetaUser !== (string) $user->id)) {
-                                throw new \DomainException('This payment does not belong to your account.');
-                            }
-                            if ($user && !empty($user->stripe_id) && !empty($pi->customer)
-                                && (string) $pi->customer !== (string) $user->stripe_id) {
-                                throw new \DomainException('This payment does not belong to your account.');
-                            }
-                            if ($pi->status === 'succeeded') {
-                                $paymentStatus = 'paid';
-                            } elseif ($pi->status === 'processing') {
-                                $paymentStatus = 'processing';
-                            }
-                        }
-                    }
-                }
 
                 // M7: never attach a guest order to an account by email match.
                 // The verified owner can still see it after login via the
@@ -730,10 +715,9 @@ class OrderController extends Controller
                     $paymentDetails = ['customer_timezone' => $customerTimezone];
                 }
 
-                // H1/H4: stock is deducted now only for paid or COD orders;
-                // unpaid gateway orders deduct on webhook confirmation.
-                $shouldDeductStock = $paymentStatus === 'paid'
-                    || in_array($requestedMethod, ['cod', 'cash_on_delivery', 'cash'], true);
+                // H1/H4: stock is deducted now only for COD orders;
+                // gateway orders deduct when the payment is confirmed.
+                $shouldDeductStock = in_array($requestedMethod, ['cod', 'cash_on_delivery', 'cash'], true);
 
                 $order = Order::create([
                     'order_number' => 'ORD-' . strtoupper(Str::random(10)),
@@ -750,6 +734,7 @@ class OrderController extends Controller
                     'tax_rate' => $taxRate,
                     'tax_details' => $taxDetails,
                     'shipping_cost' => $shippingCost,
+                    'payment_fee' => $paymentFee,
                     'total' => $serverTotal,
                     'status' => 'pending',
                     'payment_method' => $request->payment_method,
@@ -757,7 +742,6 @@ class OrderController extends Controller
                     'payment_gateway' => $paymentGateway,
                     'payment_status' => $paymentStatus,
                     'stock_deducted' => $shouldDeductStock,
-                    'transaction_id' => $request->transaction_id,
                     'payment_details' => $paymentDetails,
                     'shipping_method' => $shippingMethodName,
                     'shipping_address_id' => $address ? $address->id : null,
@@ -802,6 +786,9 @@ class OrderController extends Controller
                             }
                         }
                     }
+                    if ($aggregateVariantQty) {
+                        Product::refreshStockTotals($lockedVariants->pluck('product_id'));
+                    }
                     foreach ($aggregateProductQty as $productId => $aggQty) {
                         $productModel = $lockedProducts->get((int) $productId);
                         if ($productModel && $productModel->continue_selling) {
@@ -827,19 +814,15 @@ class OrderController extends Controller
                     ]);
                 }
 
-                // Clear user's cart only for confirmed/COD orders; gateway pending orders clear on paid (#13)
-                $isConfirmedInTx = in_array($paymentStatus, ['paid', 'processing'], true)
-                    || in_array(strtolower((string) ($request->payment_method ?? '')), ['cod', 'cash_on_delivery', 'cash'], true);
-                if ($user && $isConfirmedInTx) {
-                    Cart::where('user_id', $user->id)->delete();
+                // Gateway orders leave the cart alone until they are paid (#13).
+                if ($shouldDeductStock) {
+                    \App\Services\OrderCartService::removeOrderedItems($order);
                 }
 
                 return $order;
             });
 
-            $isConfirmed = in_array($order->payment_status, ['paid', 'processing'], true)
-                || $order->payment_method === 'cod';
-            if ($isConfirmed) {
+            if (in_array($requestedMethod, ['cod', 'cash_on_delivery', 'cash'], true)) {
                 app(\App\Services\OrderEmailService::class)->sendOrderConfirmation($order);
             }
 
@@ -849,6 +832,7 @@ class OrderController extends Controller
                 'order_id' => $order->id,
                 'order_number' => $order->order_number,
                 'total' => (float) $order->total,
+                'payment_fee' => (float) $order->payment_fee,
                 'payment_status' => $order->payment_status,
             ]);
         } catch (\Illuminate\Database\QueryException $e) {
@@ -863,8 +847,10 @@ class OrderController extends Controller
                         'order_id' => $winner->id,
                         'order_number' => $winner->order_number,
                         'total' => (float) $winner->total,
+                        'payment_fee' => (float) $winner->payment_fee,
                         'payment_status' => $winner->payment_status,
                         'idempotent_replay' => true,
+                        'is_closed' => \App\Services\OrderPaymentClaim::isClosed($winner),
                     ]);
                 }
             }
@@ -873,6 +859,12 @@ class OrderController extends Controller
                 'status' => 'error',
                 'message' => 'Unable to place order. Please try again.'
             ], 500);
+        } catch (\App\Exceptions\OrderTotalChangedException $e) {
+            return response()->json([
+                'status' => 'error',
+                'message' => $e->getMessage(),
+                'data' => ['code' => 'total_changed', 'total' => $e->total],
+            ], 409);
         } catch (\DomainException $e) {
             return response()->json([
                 'status' => 'error',
@@ -901,14 +893,20 @@ class OrderController extends Controller
     public function confirmPayment(Request $request, $id)
     {
         $request->validate([
-            'transaction_id' => 'required|string',
+            'transaction_id' => 'required|string|max:255',
+            'order_number' => 'nullable|string|max:100',
             'payment_method' => 'nullable|string|max:100',
             'payment_method_name' => 'nullable|string|max:150',
         ]);
 
-        $order = Order::findOrFail($id);
+        // The order number is the proof for everybody except the signed-in owner,
+        // and the answer is the same for a wrong number and an unknown order.
+        $order = Order::find($id);
         $user = auth('api')->user() ?? Auth::user();
-        if ($user && $order->user_id && (int) $order->user_id !== (int) $user->id) {
+        $isOwner = $order && $user && $order->user_id && (int) $order->user_id === (int) $user->id;
+        $belongsToOther = $order && $user && $order->user_id && !$isOwner;
+        $knowsNumber = $order && hash_equals((string) $order->order_number, trim((string) $request->input('order_number', '')));
+        if (!$order || $belongsToOther || (!$isOwner && !$knowsNumber)) {
             return response()->json(['status' => 'error', 'message' => 'Order not found'], 404);
         }
         if ($order->payment_status === 'paid') {
@@ -916,7 +914,6 @@ class OrderController extends Controller
                 'status' => 'success',
                 'data' => [
                     'order_id' => $order->id,
-                    'order_number' => $order->order_number,
                     'payment_status' => 'paid',
                 ],
             ]);
@@ -937,46 +934,24 @@ class OrderController extends Controller
         }
         $stripeSecret = \App\Models\SiteSetting::where('key', 'stripe_secret_key')->value('value')
             ?: config('services.stripe.secret')
-            ?: env('STRIPE_SECRET');
+            ?: config('services.stripe.env_secret');
         if (!$stripeSecret) {
             return response()->json(['status' => 'error', 'message' => 'Payment gateway not configured'], 422);
         }
 
         \Stripe\Stripe::setApiKey($stripeSecret);
-        $pi = \Stripe\PaymentIntent::retrieve($txId);
-
-        $metaOrderId = $pi->metadata->order_id ?? null;
-        if ((string) $metaOrderId !== (string) $order->id) {
-            return response()->json(['status' => 'error', 'message' => 'Payment does not belong to this order'], 422);
-        }
-        $expectedCents = (int) round(((float) $order->total) * 100);
-        if ((int) ($pi->amount ?? 0) < max(0, $expectedCents - 1)
-            || strtolower((string) ($pi->currency ?? 'usd')) !== 'usd') {
-            return response()->json(['status' => 'error', 'message' => 'Paid amount does not match the order total'], 422);
-        }
-        if ($pi->status === 'succeeded' && (int) ($pi->amount_received ?? $pi->amount ?? 0) < max(0, $expectedCents - 1)) {
-            return response()->json(['status' => 'error', 'message' => 'Paid amount does not match the order total'], 422);
-        }
-
-        if ($pi->status === 'succeeded') {
-            app(\App\Services\Gateways\StripeWebhookService::class)->markOrderPaidFromStripe(
-                ['order_id' => (string) $order->id, 'order_number' => $order->order_number],
-                $txId,
-                'confirm-payment endpoint',
-                ['stripe_payment_intent_id' => $txId],
-                (int) ($pi->amount_received ?? $pi->amount ?? 0),
-                $pi->currency ?? null
-            );
-        } elseif ($pi->status === 'processing') {
-            Order::whereKey($order->id)->where('payment_status', 'pending')->update([
-                'payment_status' => 'processing',
-                'transaction_id' => $txId,
+        try {
+            $payments = app(\App\Services\Gateways\StripeOrderPayment::class);
+            $problem = $payments->settle($order, $payments->retrieve($txId), 'confirm-payment endpoint');
+        } catch (\Stripe\Exception\ApiErrorException $e) {
+            \Illuminate\Support\Facades\Log::warning('confirm-payment: Stripe did not return the payment', [
+                'order_id' => $order->id,
+                'error' => $e->getMessage(),
             ]);
-        } else {
-            return response()->json([
-                'status' => 'error',
-                'message' => 'Payment not completed (status: ' . $pi->status . ')',
-            ], 422);
+            $problem = 'This payment could not be checked. Please try again in a moment.';
+        }
+        if ($problem !== null) {
+            return response()->json(['status' => 'error', 'message' => $problem], 422);
         }
 
         // Only a verified payment may relabel the order's payment method;
@@ -994,7 +969,6 @@ class OrderController extends Controller
             'status' => 'success',
             'data' => [
                 'order_id' => $order->id,
-                'order_number' => $order->order_number,
                 'payment_status' => $order->payment_status,
             ],
         ]);

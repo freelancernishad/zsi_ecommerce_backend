@@ -158,7 +158,7 @@ class BlogCategoryController extends Controller
     public function list()
     {
         $categories = BlogCategory::withCount([
-            'blogs as posts_count' => fn ($q) => $q->where('status', 'published'),
+            'blogs as posts_count' => fn ($q) => $q->live(),
         ])
             ->orderBy('id', 'asc')
             ->get();

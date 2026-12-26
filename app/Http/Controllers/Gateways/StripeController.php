@@ -2,11 +2,17 @@
 
 namespace App\Http\Controllers\Gateways;
 
+use App\Exceptions\OrderPaymentStartedException;
 use App\Http\Controllers\Controller;
+use App\Services\Gateways\StripeOrderPayment;
+use App\Services\OrderPaymentClaim;
 use App\Services\Gateways\StripeService;
 use App\Services\TenantDatabaseManager;
+use App\Support\PublicError;
+use Illuminate\Contracts\Cache\LockTimeoutException;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Auth;
+use App\Models\Plan\Plan;
 use App\Models\UserPaymentMethod;
 
 class StripeController extends Controller
@@ -48,14 +54,20 @@ class StripeController extends Controller
         }
         // 'failed' = the last card was declined; the customer may try again.
         if (!in_array($order->payment_status, ['pending', 'unpaid', 'failed'], true)) {
-            return [null, response()->json(['error' => 'Order is not awaiting payment.'], 409)];
+            return [null, response()->json([
+                'error' => 'Order is not awaiting payment.',
+                'data' => ['code' => OrderPaymentClaim::closedCode($order)],
+            ], 409)];
         }
         // Cancelled/returned/refunded orders and COD orders (paid on
         // delivery) must never get a fresh Stripe charge.
         $orderState = strtolower((string) ($order->delivery_status ?: $order->status));
         if (in_array($orderState, ['cancelled', 'canceled', 'returned', 'refunded'], true)
             || in_array(strtolower((string) $order->status), ['cancelled', 'canceled', 'returned', 'refunded'], true)) {
-            return [null, response()->json(['error' => 'Order is not awaiting payment.'], 409)];
+            return [null, response()->json([
+                'error' => 'Order is not awaiting payment.',
+                'data' => ['code' => OrderPaymentClaim::closedCode($order)],
+            ], 409)];
         }
         if (in_array(strtolower((string) $order->payment_method), ['cod', 'cash_on_delivery', 'cash'], true)) {
             return [null, response()->json(['error' => 'This order is cash on delivery.'], 409)];
@@ -110,15 +122,15 @@ class StripeController extends Controller
         }
         $metadata = array_merge($metadata, TenantDatabaseManager::metadataForCurrentTenant($request));
 
-        // Coupon discount is already inside the order total; a Stripe
-        // promotion code must not reduce amount_total below the order total.
-        $extraParams = ['allow_promotion_codes' => false];
-
         try {
-            $session = $this->stripeService->createCheckoutSession($user, $items, $successUrl, $cancelUrl, $saveCard, $metadata, $extraParams);
+            $session = app(StripeOrderPayment::class)->checkoutSession($order, $user, $items, $successUrl, $cancelUrl, $saveCard, $metadata);
             return response()->json(['id' => $session->id, 'url' => $session->url]);
+        } catch (OrderPaymentStartedException $e) {
+            return $this->paymentAlreadyStarted($order, $e);
+        } catch (LockTimeoutException) {
+            return $this->paymentBusy();
         } catch (\Exception $e) {
-            return response()->json(['error' => $e->getMessage()], 400);
+            return response()->json(['error' => PublicError::text($e, 'The payment could not be started. Please try again.')], 400);
         }
     }
 
@@ -128,30 +140,26 @@ class StripeController extends Controller
     public function subscribe(Request $request)
     {
         $user = Auth::user();
-        $priceId = $request->input('price_id');
+        $request->validate(['plan_id' => 'required|integer|exists:plans,id']);
+        $plan = Plan::findOrFail($request->input('plan_id'));
         $successUrl = \App\Support\SafeUrl::orFallback($request->input('success_url'), url('/success'), $request);
         $cancelUrl = \App\Support\SafeUrl::orFallback($request->input('cancel_url'), url('/cancel'), $request);
 
-        $metadata = TenantDatabaseManager::metadataForCurrentTenant($request);
+        $metadata = ['plan_id' => $plan->id] + TenantDatabaseManager::metadataForCurrentTenant($request);
 
         try {
-            if ($priceId) {
-                $session = $this->stripeService->createSubscriptionSession($user, $priceId, $successUrl, $cancelUrl, $metadata);
-            } else {
-                // If no price_id, use custom dynamic price parameters
-                $priceData = [
-                    'amount' => $request->input('amount'),
-                    'currency' => $request->input('currency', 'usd'),
-                    'interval' => $request->input('interval', 'month'), // day, week, month, year
-                    'interval_count' => $request->input('interval_count', 1),
-                    'product_name' => $request->input('product_name', 'Subscription Plan'),
-                    'duration_in_months' => $request->input('duration_in_months'), // e.g. 8 for 8 months
-                ];
-                $session = $this->stripeService->createCustomSubscriptionSession($user, $priceData, $successUrl, $cancelUrl, $metadata);
-            }
+            // Price, name and duration come from the plan, never from the browser (as in PlanSubscriptionController).
+            $priceData = [
+                'amount' => (int) round($plan->discounted_price * 100),
+                'currency' => 'usd',
+                'interval' => 'month',
+                'interval_count' => (int) $plan->duration ?: 1,
+                'product_name' => $plan->name,
+            ];
+            $session = $this->stripeService->createCustomSubscriptionSession($user, $priceData, $successUrl, $cancelUrl, $metadata);
             return response()->json(['id' => $session->id, 'url' => $session->url]);
         } catch (\Exception $e) {
-            return response()->json(['error' => $e->getMessage()], 400);
+            return response()->json(['error' => PublicError::text($e, 'The subscription could not be started. Please try again.')], 400);
         }
     }
 
@@ -171,7 +179,7 @@ class StripeController extends Controller
             $this->stripeService->cancelSubscription($subscriptionId);
             return response()->json(['message' => 'Subscription canceled successfully']);
         } catch (\Exception $e) {
-            return response()->json(['error' => $e->getMessage()], 400);
+            return response()->json(['error' => PublicError::text($e, 'The subscription could not be canceled. Please try again.')], 400);
         }
     }
 
@@ -192,7 +200,6 @@ class StripeController extends Controller
         if ($amount < 50) {
             return response()->json(['error' => 'Order total is below the minimum chargeable amount.'], 422);
         }
-        $currency = 'usd';
         $metadata = [
             'order_id' => (string) $order->id,
             'order_number' => (string) $order->order_number,
@@ -208,23 +215,51 @@ class StripeController extends Controller
         $paymentMethodId = $request->input('payment_method_id');
 
         try {
-            $intent = $this->stripeService->createPaymentIntent($user, $amount, $currency, $metadata, $saveCard, $paymentMethodId);
+            $intent = app(StripeOrderPayment::class)->intent($order, $user, $amount, $metadata, $saveCard, $paymentMethodId);
             return response()->json([
                 'client_secret' => $intent->client_secret,
                 'payment_intent_id' => $intent->id,
                 'success_url' => $successUrl
             ]);
+        } catch (OrderPaymentStartedException $e) {
+            return $this->paymentAlreadyStarted($order, $e);
+        } catch (LockTimeoutException) {
+            return $this->paymentBusy();
         } catch (\Exception $e) {
             if ($paymentMethodId && (str_contains($e->getMessage(), 'No such payment_method') || str_contains($e->getMessage(), 'resource_missing'))) {
                 UserPaymentMethod::where('stripe_payment_method_id', $paymentMethodId)
-                    ->where('user_id', $user->id)
+                    ->where('user_id', $user?->id)
                     ->delete();
                 return response()->json([
                     'error' => 'The selected saved card is no longer valid for this Stripe account. Please re-enter your card details.'
                 ], 400);
             }
-            return response()->json(['error' => $e->getMessage()], 400);
+            return response()->json(['error' => PublicError::text($e, 'The payment could not be started. Please try again.')], 400);
         }
+    }
+
+    /** The customer paid already (maybe in another tab): book that payment and do not charge again. */
+    private function paymentAlreadyStarted(\App\Models\Order $order, OrderPaymentStartedException $e)
+    {
+        if ($e->paymentIntentId) {
+            try {
+                $payments = app(StripeOrderPayment::class);
+                $payments->settle($order, $payments->retrieve($e->paymentIntentId), 'payment found before a new one was started');
+            } catch (\Throwable $error) {
+                \Illuminate\Support\Facades\Log::warning('Could not book the payment that was found', ['order_id' => $order->id, 'error' => $error->getMessage()]);
+            }
+        }
+
+        return response()->json([
+            'message' => $e->getMessage(),
+            'error' => $e->getMessage(),
+            'data' => ['code' => $e->reason],
+        ], 409);
+    }
+
+    private function paymentBusy()
+    {
+        return response()->json(['error' => 'A payment for this order is being prepared. Please try again in a moment.'], 409);
     }
 
     public function updatePaymentIntent(Request $request)
@@ -253,7 +288,7 @@ class StripeController extends Controller
             }
             return response()->json(['success' => true]);
         } catch (\Exception $e) {
-            return response()->json(['error' => $e->getMessage()], 400);
+            return response()->json(['error' => PublicError::text($e, 'The payment could not be changed. Please try again.')], 400);
         }
     }
 
@@ -269,7 +304,7 @@ class StripeController extends Controller
             $intent = $this->stripeService->createSetupIntent($user);
             return response()->json(['client_secret' => $intent->client_secret]);
         } catch (\Exception $e) {
-            return response()->json(['error' => $e->getMessage()], 400);
+            return response()->json(['error' => PublicError::text($e, 'The card could not be saved. Please try again.')], 400);
         }
     }
 
@@ -293,7 +328,7 @@ class StripeController extends Controller
         } catch (\DomainException $e) {
             return response()->json(['error' => 'Not allowed'], 403);
         } catch (\Exception $e) {
-            return response()->json(['error' => $e->getMessage()], 400);
+            return response()->json(['error' => PublicError::text($e, 'The card could not be saved. Please try again.')], 400);
         }
     }
 
@@ -357,7 +392,7 @@ class StripeController extends Controller
                 
             return response()->json(['data' => array_values($validCards)]);
         } catch (\Exception $e) {
-            return response()->json(['error' => $e->getMessage()], 400);
+            return response()->json(['error' => PublicError::text($e, 'Your cards could not be loaded. Please try again.')], 400);
         }
     }
 
@@ -394,7 +429,7 @@ class StripeController extends Controller
 
             return response()->json(['message' => 'Card deleted successfully']);
         } catch (\Exception $e) {
-            return response()->json(['error' => $e->getMessage()], 400);
+            return response()->json(['error' => PublicError::text($e, 'The card could not be deleted. Please try again.')], 400);
         }
     }
 
@@ -452,7 +487,7 @@ class StripeController extends Controller
 
             return response()->json(['message' => 'Default payment method updated successfully']);
         } catch (\Exception $e) {
-            return response()->json(['error' => $e->getMessage()], 400);
+            return response()->json(['error' => PublicError::text($e, 'The default card could not be changed. Please try again.')], 400);
         }
     }
 
@@ -479,7 +514,7 @@ class StripeController extends Controller
             $details = $this->stripeService->retrieveSessionPaymentDetails($sessionId);
             return response()->json(['data' => $details]);
         } catch (\Exception $e) {
-            return response()->json(['error' => $e->getMessage()], 400);
+            return response()->json(['error' => PublicError::text($e, 'The payment details could not be loaded. Please try again.')], 400);
         }
     }
 
@@ -497,6 +532,7 @@ class StripeController extends Controller
             'address_data.postalCode' => 'nullable|string|max:20',
             'address_data.zip_code' => 'nullable|string|max:20',
             'address_data.addressLine1' => 'nullable|string|max:255',
+            'address_data.addressLine2' => 'nullable|string|max:255',
             'address_data.street_address' => 'nullable|string|max:255',
             'items' => 'nullable|array|max:100',
             'items.*.product_id' => 'nullable|integer',
@@ -504,6 +540,10 @@ class StripeController extends Controller
             'items.*.quantity' => 'nullable|integer|min:1|max:1000',
         ]);
         $addressData = $validated['address_data'] ?? [];
+        if (!empty($addressData['addressLine1'])) {
+            // Same street text as the order gets, so both ask for the same tax.
+            $addressData['addressLine1'] = \App\Support\StreetAddress::join($addressData['addressLine1'], $addressData['addressLine2'] ?? null);
+        }
         $amount = (float) ($validated['amount'] ?? 0);
         $lineItems = $validated['items'] ?? [];
 
@@ -521,7 +561,7 @@ class StripeController extends Controller
             return response()->json([
                 'success' => false,
                 'tax_amount' => 0,
-                'error' => $e->getMessage()
+                'error' => PublicError::text($e, 'The tax could not be calculated. Please try again.')
             ], 400);
         }
     }

@@ -6,6 +6,7 @@ use Illuminate\Http\Request;
 use App\Helpers\NotificationHelper;
 use Illuminate\Support\Facades\Log;
 use App\Http\Controllers\Controller;
+use Illuminate\Support\Facades\RateLimiter;
 use Illuminate\Support\Facades\Validator;
 use App\Models\SupportAndConnect\Contacts\ContactMessage;
 use App\Http\Requests\Common\SupportAndConnect\ContactMessageSendRequest;
@@ -30,7 +31,7 @@ class ContactMessageController extends Controller
         try {
             $admin = (object) [
                 'name' => 'Admin',
-                'email' => env('ADMIN_EMAIL') ?: config('mail.from.address') ?: 'admin@example.com',
+                'email' => config('mail.admin_address') ?: config('mail.from.address') ?: 'admin@example.com',
             ];
             NotificationHelper::sendUserNotification(
                 $admin,
@@ -70,7 +71,7 @@ class ContactMessageController extends Controller
 
             $admin = (object) [
                 'name' => 'Admin',
-                'email' => env('ADMIN_EMAIL') ?: config('mail.from.address') ?: 'admin@example.com',
+                'email' => config('mail.admin_address') ?: config('mail.from.address') ?: 'admin@example.com',
             ];
 
             // Send to Admin
@@ -89,20 +90,21 @@ class ContactMessageController extends Controller
                 ]
             );
 
-            // Send to User
-            NotificationHelper::sendUserNotification(
-                $user,
-                "Dear {$user->name}, we have received your message and will contact you soon.",
-                'Contact Form Received',
-                'ContactMessage',
-                $message->id,
-                'emails.SupportAndConnect.user_received',
-                [
-                    'name' => $user->name,
-                    'email' => $user->email,
-                    'subject' => $message->subject,
-                    'user_message' => $message->message, // must be string
-                ]
+            // Confirmation to the visitor. Anybody can type any address here, so the mail holds nothing the
+            // visitor wrote (it could carry advertising), and one address gets only a few of them a day.
+            RateLimiter::attempt(
+                'contact-confirmation:' . sha1(strtolower(trim((string) $user->email))),
+                3,
+                fn () => NotificationHelper::sendUserNotification(
+                    (object) ['name' => 'Customer', 'email' => $user->email],
+                    'We have received your message and will contact you soon.',
+                    'Contact Form Received',
+                    'ContactMessage',
+                    $message->id,
+                    'emails.SupportAndConnect.user_received',
+                    []
+                ) ?? true,
+                86400
             );
 
 

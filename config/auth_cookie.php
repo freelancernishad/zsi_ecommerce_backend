@@ -13,9 +13,12 @@ return [
     'same_site' => env('AUTH_COOKIE_SAME_SITE', 'lax'),
 
     // Cookie lifetimes in minutes. Defaults preserve today's behaviour:
-    // customer 30 days (matches JWT_TTL default), admin 7 days.
+    // customer 30 days (matches JWT_REFRESH_TTL), admin 7 days. After that a new login is needed.
     'user_minutes' => (int) env('AUTH_COOKIE_USER_MINUTES', 43200),
     'admin_minutes' => (int) env('AUTH_COOKIE_ADMIN_MINUTES', 10080),
+
+    // How long an admin login works without using the panel. It is renewed while the panel is used.
+    'admin_token_minutes' => (int) env('JWT_ADMIN_TTL', 720),
 
     // Admin impersonation (one-time code exchange into HttpOnly cookie).
     'impersonation_enabled' => filter_var(env('IMPERSONATION_ENABLED', true), FILTER_VALIDATE_BOOLEAN),

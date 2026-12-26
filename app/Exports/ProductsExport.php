@@ -568,7 +568,7 @@ class ProductsExport extends DefaultValueBinder implements FromQuery, WithHeadin
                 // 1. Row 1: Main Title Header Banner
                 // ------------------------------------------------------------
                 $sheet->mergeCells("A1:{$lastColLetter}1");
-                $sheet->setCellValue('A1', 'GoldenMark — Product Catalog Export');
+                $sheet->setCellValue('A1', \App\Services\PageSeoSyncService::resolveTenantBranding()['storeName'] . ' — Product Catalog Export');
                 $sheet->getRowDimension(1)->setRowHeight(34);
                 $sheet->getStyle("A1:{$lastColLetter}1")->applyFromArray([
                     'font' => [

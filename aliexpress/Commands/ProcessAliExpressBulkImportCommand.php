@@ -46,12 +46,16 @@ class ProcessAliExpressBulkImportCommand extends Command
             return Command::FAILURE;
         }
 
-        if (!empty($batchData['database'])) {
-            config(['database.connections.mysql.database' => $batchData['database']]);
-            \Illuminate\Support\Facades\DB::purge('mysql');
-            \Illuminate\Support\Facades\DB::reconnect('mysql');
-        }
+        // The scheduler works for all stores in one process: always go back to the store it came from.
+        return \App\Services\TenantDatabaseManager::runInDatabase(
+            $batchData['database'] ?? null,
+            fn () => $this->processBatch((string) $batchId, $filePath, $batchData),
+            true
+        );
+    }
 
+    private function processBatch(string $batchId, string $filePath, array $batchData): int
+    {
         app(AliExpressService::class)->loadSettings();
         $importService = app(AliExpressImportService::class);
 

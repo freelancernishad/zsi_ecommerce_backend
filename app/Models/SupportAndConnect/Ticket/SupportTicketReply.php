@@ -4,13 +4,12 @@ namespace App\Models\SupportAndConnect\Ticket;
 
 use App\Models\Admin;
 use App\Models\User;
-use App\Services\FileSystem\FileUploadService;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Factories\HasFactory;
 
 class SupportTicketReply extends Model
 {
-    use HasFactory;
+    use HasFactory, HasPrivateAttachment;
 
     protected $fillable = [
         'support_ticket_id',
@@ -55,18 +54,9 @@ class SupportTicketReply extends Model
     }
 
 
-    /**
-     * Save the attachment for the reply.
-     *
-     * @param \Illuminate\Http\UploadedFile $file
-     * @return string File path of the uploaded attachment
-     */
-    public function saveAttachment($file)
+    /** Customers must not see the account details of the staff member who answered. */
+    public function hideStaff(): self
     {
-        $filePath = (new FileUploadService())->uploadFileToS3($file, 'attachments/replies'); // Define the S3 directory
-        $this->attachment = $filePath;
-        $this->save();
-
-        return $filePath;
+        return $this->setRelation('admin', $this->admin_id ? (new Admin)->forceFill(['name' => 'Support team']) : null);
     }
 }

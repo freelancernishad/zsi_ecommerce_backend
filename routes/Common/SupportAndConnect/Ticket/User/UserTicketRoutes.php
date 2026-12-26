@@ -14,6 +14,7 @@ Route::prefix('user')->group(function () {
         Route::get('/support', [SupportTicketApiController::class, 'index']);
         Route::post('/support', [SupportTicketApiController::class, 'store']);
         Route::get('/support/{ticket}', [SupportTicketApiController::class, 'show']);
+        Route::get('/support/{ticket}/attachment/{reply?}', [SupportTicketApiController::class, 'attachment']);
         Route::post('/support/{ticket}/reply', [AdminSupportTicketApiController::class, 'reply']);
 
 

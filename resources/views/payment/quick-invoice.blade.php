@@ -403,7 +403,7 @@
 
                 <div class="thanks-msg">
                     Thank you for your business!<br>
-                    <span style="font-size: 11px; font-weight: 500; color: #64748b;">GoldenMark Store Official Documentation</span>
+                    <span style="font-size: 11px; font-weight: 500; color: #64748b;">{{ \App\Services\PageSeoSyncService::resolveTenantBranding()['storeName'] }} Official Documentation</span>
                 </div>
             </div>
 

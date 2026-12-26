@@ -22,15 +22,36 @@ class AmazonSyncSettingsController extends Controller
         $this->manualJobService = $manualJobService;
     }
 
+    /** Keys that are saved but never sent back to a browser. */
+    private const SECRET_KEYS = ['paapi_access_key', 'paapi_secret_key', 'keepa_api_key'];
+
+    /** The answer only says whether a key is saved: has_<key> true or false. */
+    private function withoutSecrets(array $config): array
+    {
+        foreach (self::SECRET_KEYS as $key) {
+            $config['has_' . $key] = trim((string) ($config[$key] ?? '')) !== '';
+            unset($config[$key]);
+        }
+
+        return $config;
+    }
+
     /**
      * Get Amazon Smart Sync settings, usage analytics, tier breakdown, and cron instructions.
      */
     public function status()
     {
         try {
+            $status = $this->smartSyncService->getSystemStatus();
+            $status['config'] = $this->withoutSecrets($status['config']);
+            // Server paths are only for the person who sets up the cron job.
+            if (!auth('admin')->user()?->hasRole('super_admin')) {
+                $status['server_environment'] = null;
+            }
+
             return response()->json([
                 'success' => true,
-                'data' => $this->smartSyncService->getSystemStatus(),
+                'data' => $status,
             ]);
         } catch (Exception $e) {
             return response()->json([
@@ -95,6 +116,7 @@ class AmazonSyncSettingsController extends Controller
             // Phase 4 Guardrails & Pricing
             'daily_request_cap_enabled' => 'nullable|in:0,1,true,false',
             'daily_request_cap' => 'nullable|integer|min:0|max:1000000',
+            'detail_view_daily_cap' => 'nullable|integer|min:0|max:1000000',
             'monthly_budget_usd' => 'nullable|numeric|min:0|max:10000',
             'estimated_cost_per_1k_requests' => 'nullable|numeric|min:0|max:100',
 
@@ -105,7 +127,24 @@ class AmazonSyncSettingsController extends Controller
             'auto_restock_enabled' => 'nullable|in:0,1,true,false',
             'price_increase_action' => 'nullable|string|in:auto_update_markup,keep_current_price',
             'price_decrease_action' => 'nullable|string|in:keep_higher_margin,update_lower_price',
+
+            'clear_secrets' => 'nullable|array',
+            'clear_secrets.*' => 'string|in:' . implode(',', self::SECRET_KEYS),
         ]);
+
+        // The page cannot show a saved key, so an empty field means "keep the old one".
+        // A key is only removed when it is named in clear_secrets.
+        $clearSecrets = $validated['clear_secrets'] ?? [];
+        unset($validated['clear_secrets']);
+        foreach (self::SECRET_KEYS as $key) {
+            if (trim((string) ($validated[$key] ?? '')) !== '') {
+                continue;
+            }
+            unset($validated[$key]);
+            if (in_array($key, $clearSecrets, true)) {
+                $validated[$key] = '';
+            }
+        }
 
         // Normalize booleans to '1' / '0' for SiteSetting consistency
         $boolKeys = [
@@ -127,7 +166,7 @@ class AmazonSyncSettingsController extends Controller
             return response()->json([
                 'success' => true,
                 'message' => 'Amazon Sync settings saved successfully!',
-                'data' => $updated,
+                'data' => $this->withoutSecrets($updated),
             ]);
         } catch (Exception $e) {
             return response()->json([
@@ -474,34 +513,5 @@ class AmazonSyncSettingsController extends Controller
                 'message' => 'Failed to load sync history: ' . $e->getMessage(),
             ], 500);
         }
-    }
-
-    /**
-     * On-Demand Just-in-Time (JIT) sync endpoint for storefront product view / add-to-cart / checkout.
-     */
-    public function jitCheck(Request $request)
-    {
-        $trigger = (string) $request->input('trigger', 'checkout');
-        $productIds = $request->input('product_ids');
-        if (!is_array($productIds) && $request->filled('product_id')) {
-            $productIds = [(int) $request->input('product_id')];
-        }
-
-        if (empty($productIds)) {
-            return response()->json([
-                'success' => false,
-                'message' => 'product_id or product_ids is required.',
-            ], 400);
-        }
-
-        $results = [];
-        foreach (array_slice($productIds, 0, 10) as $pid) {
-            $results[] = $this->smartSyncService->jitSyncProduct((int) $pid, $trigger);
-        }
-
-        return response()->json([
-            'success' => true,
-            'data' => $results,
-        ]);
     }
 }

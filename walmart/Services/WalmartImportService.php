@@ -202,6 +202,7 @@ class WalmartImportService
 
                     $existingProduct->update($updatePayload);
                     $product = $existingProduct;
+                    \App\Support\SyncPriceRule::dropSaleAfterImport($product, 'walmart', (string) $dto->productId);
                 } else {
                     \App\Services\ProductDuplicateGuard::assertNotDuplicate((string) $dto->title, 'walmart_item_id', $dto->productId);
                     if (\App\Services\ProductDuplicateGuard::isPlaceholderName($dto->title) || $retailPrice <= 0) $requestedStatus = 'draft';

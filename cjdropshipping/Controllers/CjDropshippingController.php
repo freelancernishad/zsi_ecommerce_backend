@@ -3,6 +3,8 @@
 namespace CjDropshipping\Controllers;
 
 use App\Http\Controllers\Controller;
+use App\Support\CountryCode;
+use App\Support\ImportBatchFile;
 use CjDropshipping\Services\CjDropshippingService;
 use CjDropshipping\Services\CjImportService;
 use App\Models\Order;
@@ -11,6 +13,7 @@ use Exception;
 
 use Illuminate\Support\Facades\Storage;
 use Illuminate\Support\Facades\Artisan;
+use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Log;
 use CjDropshipping\Jobs\ProcessCjBulkImportJob;
 
@@ -217,9 +220,9 @@ class CjDropshippingController extends Controller
      */
     public function getBulkImportStatus($batchId)
     {
-        $filePath = "cj_imports/{$batchId}.json";
+        $filePath = ImportBatchFile::path('cj_imports', (string) $batchId);
 
-        if (!Storage::disk('local')->exists($filePath)) {
+        if ($filePath === null) {
             return response()->json([
                 'success' => false,
                 'message' => 'Batch file not found',
@@ -271,20 +274,23 @@ class CjDropshippingController extends Controller
      */
     public function processBatch($batchId)
     {
+        $filePath = ImportBatchFile::path('cj_imports', (string) $batchId);
+        if ($filePath === null) {
+            return response()->json([
+                'success' => false,
+                'message' => 'Batch file not found',
+            ], 404);
+        }
+
         try {
-            $filePath = "cj_imports/{$batchId}.json";
-            if (Storage::disk('local')->exists($filePath)) {
-                $batchData = json_decode(Storage::disk('local')->get($filePath), true);
-                if ($batchData) {
-                    if (empty($batchData['database'])) {
-                        $batchData['database'] = config('database.connections.mysql.database');
-                    }
-                    $batchData['status'] = 'pending';
-                    unset($batchData['completed_at']);
-                    unset($batchData['result']);
-                    Storage::disk('local')->put($filePath, json_encode($batchData, JSON_PRETTY_PRINT));
-                }
+            $batchData = json_decode(Storage::disk('local')->get($filePath), true);
+            if (empty($batchData['database'])) {
+                $batchData['database'] = config('database.connections.mysql.database');
             }
+            $batchData['status'] = 'pending';
+            unset($batchData['completed_at']);
+            unset($batchData['result']);
+            Storage::disk('local')->put($filePath, json_encode($batchData, JSON_PRETTY_PRINT));
 
             $phpBinary = $this->getPhpCliBinary();
             $artisanPath = base_path('artisan');
@@ -406,9 +412,24 @@ class CjDropshippingController extends Controller
     }
 
     /**
-     * Fulfill an order with CJ Dropshipping.
+     * Fulfill an order with CJ Dropshipping. One request at a time per order, so a double click cannot send it twice.
      */
-    public function fulfillOrder($orderId)
+    public function fulfillOrder(Request $request, $orderId)
+    {
+        $request->validate(['logistic_name' => 'nullable|string|max:100']);
+        $lock = Cache::lock('cj-fulfill-order-' . \App\Services\TenantDatabaseManager::currentDatabase() . '-' . (int) $orderId, 180);
+        if (!$lock->get()) {
+            return response()->json(['success' => false, 'message' => 'This order is being sent to CJ Dropshipping right now.'], 409);
+        }
+
+        try {
+            return $this->sendOrderToCj($orderId, trim((string) $request->input('logistic_name')));
+        } finally {
+            $lock->release();
+        }
+    }
+
+    private function sendOrderToCj($orderId, string $logisticName)
     {
         $order = Order::with(['items.product', 'items.variant'])->findOrFail($orderId);
         if (!empty($order->cj_order_id)) {
@@ -421,10 +442,18 @@ class CjDropshippingController extends Controller
         }
 
         $cjItems = [];
+        $skippedItems = [];
         foreach ($order->items as $item) {
             if ($item->variant && $item->variant->cj_vid) {
                 $cjItems[] = [
                     'vid' => $item->variant->cj_vid,
+                    'quantity' => $item->quantity,
+                ];
+            } else {
+                $skippedItems[] = [
+                    'order_item_id' => $item->id,
+                    'product_id' => $item->product_id,
+                    'name' => $item->product?->name,
                     'quantity' => $item->quantity,
                 ];
             }
@@ -437,10 +466,20 @@ class CjDropshippingController extends Controller
             ], 400);
         }
 
+        $countryCode = CountryCode::fromName($order->shipping_country);
+        if (!$countryCode) {
+            return response()->json([
+                'success' => false,
+                'message' => "The country '{$order->shipping_country}' of this order is not known. Please correct the shipping address first.",
+            ], 422);
+        }
+
         $orderPayload = [
             'orderNumber' => $order->order_number,
             'shippingZip' => $order->shipping_zip_code ?? '',
-            'shippingCountryCode' => $order->shipping_country ?? 'US',
+            'shippingCountryCode' => $countryCode,
+            'shippingCountry' => $order->shipping_country,
+            'shippingProvince' => $order->shipping_state ?? '',
             'shippingCity' => $order->shipping_city ?? '',
             'shippingAddress' => $order->shipping_street_address ?? '',
             'shippingCustomerName' => trim(($order->shipping_first_name ?? '') . ' ' . ($order->shipping_last_name ?? '')),
@@ -449,7 +488,21 @@ class CjDropshippingController extends Controller
         ];
 
         try {
-            $cjResponse = $this->cjService->createOrder($orderPayload);
+            if ($logisticName === '') {
+                // CJ needs one of its own shipping methods; without a choice the cheapest one is used.
+                $logisticName = (string) (collect($this->cjService->shippingOptions($countryCode, $cjItems))
+                    ->filter(fn ($option) => !empty($option['logisticName']))
+                    ->sortBy(fn ($option) => (float) ($option['logisticPrice'] ?? PHP_INT_MAX))
+                    ->first()['logisticName'] ?? '');
+            }
+            if ($logisticName === '') {
+                return response()->json([
+                    'success' => false,
+                    'message' => "CJ Dropshipping has no shipping method to {$order->shipping_country} for these items.",
+                ], 422);
+            }
+
+            $cjResponse = $this->cjService->createOrder($orderPayload + ['logisticName' => $logisticName]);
 
             if (isset($cjResponse['code']) && $cjResponse['code'] === 200) {
                 $order->update([
@@ -462,8 +515,10 @@ class CjDropshippingController extends Controller
 
                 return response()->json([
                     'success' => true,
-                    'message' => 'Order submitted to CJ Dropshipping successfully!',
-                    'data' => $cjResponse['data'] ?? [],
+                    'message' => $skippedItems
+                        ? 'Order submitted to CJ Dropshipping, but ' . count($skippedItems) . ' item(s) are not linked to CJ and were not sent.'
+                        : 'Order submitted to CJ Dropshipping successfully!',
+                    'data' => (array) ($cjResponse['data'] ?? []) + ['logistic_name' => $logisticName, 'skipped_items' => $skippedItems],
                 ]);
             }
 

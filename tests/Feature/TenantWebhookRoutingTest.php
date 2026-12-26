@@ -92,6 +92,17 @@ class TenantWebhookRoutingTest extends TestCase
             $table->timestamps();
         });
 
+        Schema::dropIfExists('products');
+        Schema::create('products', function (Blueprint $table) {
+            $table->id();
+            $table->string('name')->nullable();
+            $table->integer('stock_quantity')->default(10);
+            $table->boolean('continue_selling')->default(true);
+            $table->softDeletes();
+            $table->timestamps();
+        });
+        \Illuminate\Support\Facades\DB::table('products')->insert([['id' => 1, 'name' => 'A'], ['id' => 10, 'name' => 'B']]);
+
         Schema::create('order_status_histories', function (Blueprint $table) {
             $table->id();
             $table->unsignedBigInteger('order_id');
@@ -282,6 +293,8 @@ class TenantWebhookRoutingTest extends TestCase
             'product_id' => 1,
             'quantity' => 2,
         ]);
+        Cart::create(['user_id' => 42, 'product_id' => 555, 'quantity' => 1]); // not ordered, must stay
+        \Illuminate\Support\Facades\DB::table('order_items')->insert(['order_id' => $targetOrder->id, 'product_id' => 1, 'quantity' => 2]);
 
         $payload = [
             'type' => 'payment.succeeded',
@@ -315,7 +328,7 @@ class TenantWebhookRoutingTest extends TestCase
         $this->assertSame('processing', $targetOrder->status);
         $this->assertSame('trk_zsi_12345', $targetOrder->transaction_id);
         $this->assertSame('trk_zsi_12345', $targetOrder->payment_details['zsi_pay_tracking_id'] ?? null);
-        $this->assertSame(0, Cart::where('user_id', 42)->count());
+        $this->assertSame([555], Cart::where('user_id', 42)->pluck('product_id')->map(fn ($id) => (int) $id)->all());
         $this->assertSame(1, OrderStatusHistory::where('order_id', $targetOrder->id)->count());
         $this->assertSame(
             'Payment succeeded via ZSI Pay.',
@@ -355,6 +368,8 @@ class TenantWebhookRoutingTest extends TestCase
             'product_id' => 10,
             'quantity' => 1,
         ]);
+        Cart::create(['user_id' => 99, 'product_id' => 555, 'quantity' => 1]); // not ordered, must stay
+        \Illuminate\Support\Facades\DB::table('order_items')->insert(['order_id' => $order->id, 'product_id' => 10, 'quantity' => 1]);
 
         $eventPayload = json_encode([
             'id' => 'evt_test_stripe_1',
@@ -399,7 +414,7 @@ class TenantWebhookRoutingTest extends TestCase
         $this->assertSame('paid', $order->payment_status);
         $this->assertSame('processing', $order->status);
         $this->assertSame('pi_test_tenant_777', $order->transaction_id);
-        $this->assertSame(0, Cart::where('user_id', 99)->count());
+        $this->assertSame([555], Cart::where('user_id', 99)->pluck('product_id')->map(fn ($id) => (int) $id)->all());
         $this->assertSame(1, OrderStatusHistory::where('order_id', $order->id)->count());
     }
 

@@ -8,6 +8,7 @@ use App\Models\ProductVariant;
 use App\Models\ProductImage;
 use App\Models\Category;
 use App\Support\SyncClock;
+use App\Support\SyncPriceRule;
 use Illuminate\Support\Str;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
@@ -134,6 +135,9 @@ class AmazonImportService
         }
         $affiliateTag = $siteSettings['amazon_affiliate_tag'] ?? '';
 
+        // Refuse a foreign link before paying for the page.
+        AmazonMarketplace::assertStoreCurrency(AmazonMarketplace::currencyForUrl($asinOrUrl));
+
         if (empty($knownVariantAsins)) {
             $lookupAsin = $this->scraperService->extractAsin($asinOrUrl);
             if ($lookupAsin !== '') {
@@ -242,6 +246,13 @@ class AmazonImportService
             throw new Exception("Product details not found or title empty for Amazon item: {$asinOrUrl}");
         }
 
+        AmazonMarketplace::assertStoreCurrency(
+            AmazonMarketplace::currencyCode($amazonData['currency'] ?? null)
+                ?? AmazonMarketplace::currencyForUrl($amazonData['url'] ?? null)
+                ?? AmazonMarketplace::currencyForUrl($asinOrUrl)
+                ?? 'USD'
+        );
+
         $sanitizedMainTitle = app(\App\Services\AmazonVariantTitleResolver::class)
             ->sanitizeAmazonTitle((string) $amazonData['title']);
         if ($sanitizedMainTitle !== '') {
@@ -269,13 +280,21 @@ class AmazonImportService
             $existingAmazonProduct = Product::where('amazon_asin', $asin)->first();
             // No margin chosen: keep the one saved on the product.
             $given = $markupType === 'fixed' ? $fixedMarkupAmount : $profitMarginPercent;
+            $priceRule = null;
+            if ($existingAmazonProduct) {
+                $costs = [];
+                foreach ((array) ($amazonData['variants'] ?? []) as $v) {
+                    $costs[strtoupper(trim((string) ($v['asin'] ?? $asin)))] = (float) ($v['price'] ?? 0);
+                }
+                $priceRule = SyncPriceRule::startForAmazon($existingAmazonProduct, $costs, $costPrice, $given == 0);
+            }
             if ($given == 0 && $existingAmazonProduct && $existingAmazonProduct->sync_markup_value !== null) {
                 $markupType = $existingAmazonProduct->sync_markup_type === 'fixed' ? 'fixed' : 'percentage';
                 $fixedMarkupAmount = $markupType === 'fixed' ? (float) $existingAmazonProduct->sync_markup_value : 0.0;
                 $profitMarginPercent = $markupType === 'fixed' ? 0.0 : (float) $existingAmazonProduct->sync_markup_value;
             }
             // The default margin is only for new products. A re-sync keeps the markup saved on the product, also 0 or below.
-            if (!$existingAmazonProduct && (($markupType === 'fixed' && $fixedMarkupAmount <= 0) || ($markupType !== 'fixed' && $profitMarginPercent <= 0))) {
+            if ($existingAmazonProduct?->sync_markup_value === null && (($markupType === 'fixed' && $fixedMarkupAmount <= 0) || ($markupType !== 'fixed' && $profitMarginPercent <= 0))) {
                 $markupType = 'percentage'; $db = \App\Models\SiteSetting::getValue('default_markup_percent', 20);
                 $profitMarginPercent = is_numeric($db) && (float) $db > 0 ? (float) $db : 20.0;
             }
@@ -283,6 +302,10 @@ class AmazonImportService
                 $salePrice = round(max(0.01, $costPrice + $fixedMarkupAmount), 2);
             } else {
                 $salePrice = round(max(0.01, $costPrice * (1 + ($profitMarginPercent / 100))), 2);
+            }
+
+            if ($priceRule && empty($amazonData['variants'])) {
+                $salePrice = $priceRule->check((float) $existingAmazonProduct->price, $salePrice, $costPrice, (string) $asin);
             }
 
             $listCost = (float) ($amazonData['list_price'] ?? 0.0);
@@ -428,7 +451,8 @@ class AmazonImportService
                 'stock_quantity' => $realProductStock,
                 'category_id' => $targetCategoryId,
                 'brand_id' => $brandId,
-                'status' => in_array($status, ['published', 'draft']) ? $status : 'published',
+                // Importing again never publishes a product that an admin took offline.
+                'status' => $existingAmazonProduct?->status ?: (in_array($status, ['published', 'draft']) ? $status : 'published'),
                 'rating' => $rating,
                 'review_count' => $reviewCount,
                 'imported_rating' => $rating,
@@ -735,7 +759,7 @@ class AmazonImportService
                         }
                     }
                     if ($hasVariantAplusCol && !empty($v['aplus_description']) && is_string($v['aplus_description'])) {
-                        $payload['aplus_description'] = trim((string) $v['aplus_description']);
+                        $payload['aplus_description'] = trim(\App\Services\HtmlSanitizer::clean($v['aplus_description']));
                     }
                     if ($hasVariantRatingCol && isset($v['rating']) && is_numeric($v['rating']) && (float) $v['rating'] > 0) {
                         $payload['rating'] = round((float) $v['rating'], 2);
@@ -820,6 +844,8 @@ class AmazonImportService
                                 ];
                                 continue;
                             }
+                        } elseif ($priceRule) {
+                            $payload['price'] = $priceRule->check((float) $matched->price, $vPrice, $vCost, (string) $vAsin);
                         }
                         if ($rawProductTitle === null && !empty($matched->title) && strcasecmp((string) $matched->title, (string) $product->name) !== 0) {
                             $existingResolved = $titleResolver->resolve(
@@ -923,9 +949,28 @@ class AmazonImportService
             }
 
             $product->syncLowestVariantPrice();
+            self::finishPriceRule($product, $priceRule);
 
             return $product;
         });
+    }
+
+    /** After an import on top of an existing product: no sale below cost, and no guessed markup that raised a price too far. */
+    public static function finishPriceRule(Product $product, ?SyncPriceRule $priceRule): void
+    {
+        if (!$priceRule) {
+            return;
+        }
+        $priceRule->dropSaleBelowCost($product, 'sale_price', (float) $product->cost_per_item, 'product');
+        $priceNotes = $priceRule->finish();
+        if (!empty($priceNotes['price_rise_needs_admin'])) {
+            $product->sync_markup_type = null;
+            $product->sync_markup_value = null;
+        }
+        $product->save();
+        if ($priceNotes !== []) {
+            SyncPriceRule::logImportNotes($product, 'amazon', (string) $product->amazon_asin, $priceNotes);
+        }
     }
 
     /**
@@ -1111,7 +1156,9 @@ class AmazonImportService
 
     protected function matchExistingBrandFromTitlePrefix(string $title): ?int
     {
-        static $cachedBrands = null;
+        static $brandsByStore = [];
+        $store = (string) config('database.connections.mysql.database', 'default');
+        $cachedBrands = $brandsByStore[$store] ?? null;
         if ($cachedBrands === null) {
             try {
                 $cachedBrands = Brand::query()
@@ -1124,6 +1171,7 @@ class AmazonImportService
             } catch (\Throwable) {
                 $cachedBrands = [];
             }
+            $brandsByStore[$store] = $cachedBrands;
         }
 
         foreach ($cachedBrands as $brand) {

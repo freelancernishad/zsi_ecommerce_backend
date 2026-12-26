@@ -408,7 +408,12 @@ class StripeWebhookService
         $transitioned = false;
         $amountMismatch = null;
         $blockedCancelled = false;
-        DB::transaction(function () use ($order, $transactionId, $eventType, $extraDetails, $paidAmountCents, $paidCurrency, &$transitioned, &$amountMismatch, &$blockedCancelled) {
+        $usedByOrder = null;
+        $gatewayIds = array_values(array_filter([
+            $extraDetails['stripe_payment_intent_id'] ?? null,
+            $extraDetails['stripe_session_id'] ?? null,
+        ]));
+        DB::transaction(function () use ($order, $transactionId, $eventType, $extraDetails, $gatewayIds, $paidAmountCents, $paidCurrency, &$transitioned, &$amountMismatch, &$blockedCancelled, &$usedByOrder) {
             $locked = \App\Models\Order::whereKey($order->id)->lockForUpdate()->first();
             if (!$locked) {
                 return;
@@ -420,6 +425,15 @@ class StripeWebhookService
             $orderState = strtolower((string) ($locked->delivery_status ?: $locked->status));
             if (in_array($orderState, ['cancelled', 'refunded'], true)
                 || in_array(strtolower((string) $locked->payment_status), ['refunded', 'partially_refunded'], true)) {
+                // The payment that paid this order before it was cancelled is handled by
+                // the cancel/refund itself; a repeated message must not ask for it again.
+                $wasPaidBefore = in_array(strtolower((string) $locked->payment_status), ['paid', 'refunded', 'partially_refunded'], true);
+                if ($wasPaidBefore && $transactionId) {
+                    \App\Services\OrderPaymentClaim::handlePaymentForPaidOrder($locked, [$transactionId, ...$gatewayIds],
+                        $paidAmountCents !== null ? $paidAmountCents / 100 : (float) $locked->total, $paidCurrency, 'stripe');
+                    $blockedCancelled = true;
+                    return;
+                }
                 $details = is_array($locked->payment_details) ? $locked->payment_details : [];
                 if (empty($details['refund_needed']) && !\App\Services\OrderRefundService::isSettled($details, $transactionId)) {
                     $details['refund_needed'] = [
@@ -431,6 +445,9 @@ class StripeWebhookService
                         'flagged_at' => now()->toIso8601String(),
                     ];
                     $locked->update(['payment_details' => $details]);
+                } elseif ($transactionId) {
+                    \App\Services\OrderPaymentClaim::flagAnotherLatePayment($locked, [$transactionId, ...$gatewayIds],
+                        $paidAmountCents !== null ? $paidAmountCents / 100 : (float) $locked->total, $paidCurrency, 'stripe');
                 }
                 $blockedCancelled = true;
                 return;
@@ -440,6 +457,16 @@ class StripeWebhookService
                 if (!$locked->stock_deducted && !$locked->restocked_at) {
                     app(\App\Services\OrderStockService::class)->deductOnce($locked);
                 }
+                if ($transactionId) {
+                    \App\Services\OrderPaymentClaim::handlePaymentForPaidOrder($locked, [$transactionId, ...$gatewayIds],
+                        $paidAmountCents !== null ? $paidAmountCents / 100 : (float) $locked->total, $paidCurrency, 'stripe');
+                }
+                return;
+            }
+
+            // One payment pays one order, whatever the message says.
+            $usedByOrder = \App\Services\OrderPaymentClaim::usedByOther($locked, [$transactionId, ...$gatewayIds]);
+            if ($usedByOrder) {
                 return;
             }
             $expectedCents = (int) round(((float) $locked->total) * 100);
@@ -485,6 +512,17 @@ class StripeWebhookService
             return;
         }
 
+        if ($usedByOrder) {
+            Log::error('Stripe payment is already saved on another order: order NOT marked paid', [
+                'order_id' => $order->id,
+                'order_number' => $order->order_number,
+                'other_order_id' => $usedByOrder->id,
+                'transaction_id' => $transactionId,
+                'event' => $eventType,
+            ]);
+            return;
+        }
+
         if ($amountMismatch !== null) {
             // Ack the webhook (handleWebhook still returns 200): retrying the
             // same event cannot change the paid amount. Order stays unpaid
@@ -509,18 +547,11 @@ class StripeWebhookService
             }
         }
 
-        // The ONLY cart-clear in the Stripe flow: reached only when the
+        // The ONLY cart change in the Stripe flow (ordered items only): reached only when the
         // amount check passed and this call transitioned the order to paid
         // ($transitioned). Mismatch/unpaid/duplicate deliveries return above
         // and never touch the cart. Guest orders (no user_id) skip this.
-        if ($order->user_id) {
-            try {
-                \App\Models\Cart::where('user_id', $order->user_id)->delete();
-                Log::info("Backend Cart cleared for user_id {$order->user_id} after amount-verified Stripe payment ({$eventType}).");
-            } catch (\Exception $e) {
-                Log::warning("Failed to clear cart in Stripe webhook: " . $e->getMessage());
-            }
-        }
+        \App\Services\OrderCartService::removeOrderedItems($order);
 
         Log::info("Order #{$order->id} ({$order->order_number}) marked as PAID via Stripe Webhook ({$eventType}) in DB '" . TenantDatabaseManager::currentDatabase() . "'.");
 

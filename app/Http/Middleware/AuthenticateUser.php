@@ -2,8 +2,8 @@
 
 namespace App\Http\Middleware;
 
-// use App\Models\TokenBlacklist; // Import your TokenBlacklist model
 use App\Support\AuthCookie;
+use App\Support\LoginToken;
 use Closure;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Auth;
@@ -19,30 +19,14 @@ class AuthenticateUser
      */
     public function handle(Request $request, Closure $next)
     {
-        // Get the Bearer token from the Authorization header
-        $token = $request->bearerToken();
-
-        // Check if the token is blacklisted
-        if ($token) {
-            try {
-                if (\Illuminate\Support\Facades\Schema::hasTable('token_blacklists') && \App\Models\TokenBlacklist::where('token', $token)->exists()) {
-                    $response = response()->json(['message' => 'Token has been revoked'], 401);
-                    return $request->cookie('user_token')
-                        ? AuthCookie::detachAll($response, 'user_token')
-                        : $response;
-                }
-            } catch (\Throwable $e) {
-                // Ignore if token_blacklists table is unavailable
-            }
-        }
-
         // Check if the user is authenticated (supports both 'user' and 'api' JWT guards)
         $user = Auth::guard('user')->user() ?? Auth::guard('api')->user();
         if (!$user) {
             $response = response()->json([], 401);
             // Stale/expired/duplicate cookie: expire every variant
             // server-side so the browser stops replaying it at login.
-            return $request->cookie('user_token')
+            // Kept when the shop can still renew it (POST /auth/user/refresh).
+            return $request->cookie('user_token') && !LoginToken::canRefresh($request->cookie('user_token'), 'user')
                 ? AuthCookie::detachAll($response, 'user_token')
                 : $response;
         }

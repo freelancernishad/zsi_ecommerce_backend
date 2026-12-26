@@ -48,6 +48,11 @@ class MediaFileResource extends JsonResource
             $uploader = null;
         }
 
+        // Names and email addresses of uploaders are for the staff only.
+        if ($uploader && !auth()->guard('admin')->check()) {
+            $uploader = null;
+        }
+
         return [
             'id' => $this->id,
             'name' => $this->name,

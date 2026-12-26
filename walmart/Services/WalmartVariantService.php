@@ -4,6 +4,7 @@ namespace Walmart\Services;
 
 use App\Models\Product;
 use App\Models\ProductVariant;
+use App\Support\SyncPriceRule;
 use App\Services\ProductVariantSyncService;
 use Walmart\DTOs\WalmartProductDTO;
 use Walmart\Helpers\WalmartHelper;
@@ -45,6 +46,7 @@ class WalmartVariantService
 
             if ($existingDefault) {
                 $existingDefault->update($payload);
+                SyncPriceRule::dropSaleAfterImport($product, 'walmart', (string) $dto->productId, $existingDefault, (float) $product->cost_per_item);
             } elseif ($product->variants()->count() === 0) {
                 ProductVariant::create(array_merge(['product_id' => $product->id], $payload));
             }
@@ -123,6 +125,7 @@ class WalmartVariantService
 
             if ($existing) {
                 $existing->update($payload);
+                SyncPriceRule::dropSaleAfterImport($product, 'walmart', (string) $dto->productId, $existing, (float) $variantDto->price);
                 $keptVariantIds[] = $existing->id;
             } else {
                 $created = ProductVariant::create(array_merge(['product_id' => $product->id], $payload));

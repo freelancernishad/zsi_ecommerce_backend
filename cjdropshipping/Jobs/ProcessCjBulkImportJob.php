@@ -2,8 +2,8 @@
 
 namespace CjDropshipping\Jobs;
 
+use App\Jobs\Middleware\RunInStoreDatabase;
 use App\Services\TenantDatabaseManager;
-use App\Services\TenantSettingsLoader;
 use Illuminate\Bus\Queueable;
 use Illuminate\Contracts\Queue\ShouldQueue;
 use Illuminate\Foundation\Bus\Dispatchable;
@@ -47,16 +47,16 @@ class ProcessCjBulkImportJob implements ShouldQueue
         $this->tenantDatabase = $tenantDatabase ?: TenantDatabaseManager::currentDatabase();
     }
 
+    public function middleware(): array
+    {
+        return [new RunInStoreDatabase($this->tenantDatabase)];
+    }
+
     /**
      * Execute the job.
      */
     public function handle(): void
     {
-        if ($this->tenantDatabase) {
-            TenantDatabaseManager::switchByDomainOrDatabase(null, $this->tenantDatabase);
-            TenantSettingsLoader::applyForCurrentTenant();
-        }
-
         $cjImportService = app(CjImportService::class);
         $count = count($this->cjProductIds);
         Log::info("Starting background CJ bulk import job for {$count} products.");

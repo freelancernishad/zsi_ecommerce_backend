@@ -3,6 +3,7 @@
 namespace App\Http\Controllers\Admin\Products;
 
 use App\Http\Controllers\Controller;
+use App\Models\Product;
 use App\Models\ProductVariant;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
@@ -106,8 +107,9 @@ class InventoryController extends Controller
         ]);
 
         $variant = ProductVariant::findOrFail($id);
-        $variant->available_quantity = $request->quantity;
+        $variant->available_quantity = (int) $request->quantity;
         $variant->save();
+        Product::refreshStockTotals([$variant->product_id]);
 
         return response()->json([
             'Message' => 'Inventory updated successfully',
@@ -132,6 +134,7 @@ class InventoryController extends Controller
         $qty = (int) $request->input('quantity');
 
         DB::transaction(function () use ($ids, $action, $qty) {
+            $productIds = [];
             foreach ($ids as $id) {
                 $variant = ProductVariant::find($id);
                 if (!$variant) continue;
@@ -144,7 +147,9 @@ class InventoryController extends Controller
                     $variant->available_quantity = max(0, $variant->available_quantity - $qty);
                 }
                 $variant->save();
+                $productIds[] = $variant->product_id;
             }
+            Product::refreshStockTotals($productIds);
         });
 
         return response()->json([
@@ -201,15 +206,17 @@ class InventoryController extends Controller
 
         $updatedCount = 0;
         $errors = 0;
+        $productIds = [];
 
         while (($row = fgetcsv($handle)) !== false) {
             if (empty($row) || count($row) < 4) continue;
 
             $variantId = trim($row[0] ?? '');
             $sku = trim($row[3] ?? '');
-            $stock = isset($row[5]) ? (int) trim($row[5]) : null;
+            $stock = trim($row[5] ?? '');
 
-            if ($stock === null) continue;
+            // An empty or unreadable cell means "leave it", not "sold out".
+            if (!is_numeric($stock)) continue;
 
             $variant = null;
             if (is_numeric($variantId)) {
@@ -220,14 +227,16 @@ class InventoryController extends Controller
             }
 
             if ($variant) {
-                $variant->available_quantity = max(0, $stock);
+                $variant->available_quantity = max(0, (int) $stock);
                 $variant->save();
+                $productIds[] = $variant->product_id;
                 $updatedCount++;
             } else {
                 $errors++;
             }
         }
         fclose($handle);
+        Product::refreshStockTotals($productIds);
 
         return response()->json([
             'Message' => "CSV Processed! Updated {$updatedCount} inventory items.",

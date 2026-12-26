@@ -21,7 +21,7 @@ class QuickPaymentController extends Controller
     {
         return SiteSetting::where('key', 'stripe_secret_key')->value('value')
             ?: config('services.stripe.secret')
-            ?: env('STRIPE_SECRET');
+            ?: config('services.stripe.env_secret');
     }
 
     /**
@@ -29,7 +29,8 @@ class QuickPaymentController extends Controller
      */
     public static function receiptToken($payment): string
     {
-        return hash_hmac('sha256', 'qp:' . $payment->id, (string) config('app.key'));
+        // All stores share the application key, so the store is part of the signed text.
+        return hash_hmac('sha256', 'qp:' . \App\Services\TenantDatabaseManager::currentDatabase() . ':' . $payment->id, (string) config('app.key'));
     }
     private function minimalData($payment, bool $withReceipt = false): array
     {
@@ -249,7 +250,7 @@ class QuickPaymentController extends Controller
         $secretKey = $this->getStripeSecretKey();
         $webhookSecret = SiteSetting::where('key', 'stripe_webhook_secret')->value('value')
             ?: config('services.stripe.webhook')
-            ?: env('STRIPE_WEBHOOK_SECRET');
+            ?: config('services.stripe.env_webhook');
 
         if ($secretKey) {
             Stripe::setApiKey($secretKey);
@@ -433,12 +434,15 @@ class QuickPaymentController extends Controller
 
     private function authorizeInvoiceAccess(QuickPayment $payment): void
     {
-        if (auth('admin')->check()) {
+        // Staff of this store only: a login of another store has the other store in its token.
+        if (auth('admin')->check()
+            && auth('admin')->user()->hasRole('admin', 'super_admin')
+            && auth('admin')->payload()->get('tenant_db') === \App\Services\TenantDatabaseManager::currentDatabase()) {
             return;
         }
 
         $providedToken = (string) request()->query('token', '');
-        $expectedToken = hash_hmac('sha256', 'qp:' . $payment->id, (string) config('app.key'));
+        $expectedToken = self::receiptToken($payment);
 
         if ($providedToken === '' || !hash_equals($expectedToken, $providedToken)) {
             abort(401, 'Unauthorized invoice access.');

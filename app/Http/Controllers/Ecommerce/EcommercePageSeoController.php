@@ -5,6 +5,7 @@ namespace App\Http\Controllers\Ecommerce;
 use App\Http\Controllers\Controller;
 use App\Models\PageSeoMeta;
 use App\Services\PageSeoSyncService;
+use App\Services\TenantDatabaseManager;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Schema;
@@ -18,8 +19,8 @@ class EcommercePageSeoController extends Controller
      */
     public function showByPath(Request $request)
     {
-        $rawPath = (string) $request->query('path', '/');
-        $path = PageSeoMeta::normalizePath($rawPath);
+        $rawPath = $request->query('path', '/');
+        $path = PageSeoMeta::normalizePath(is_string($rawPath) ? $rawPath : '/');
 
         try {
             if (!Schema::hasTable('page_seo_metas')) {
@@ -30,13 +31,16 @@ class EcommercePageSeoController extends Controller
             }
 
             $cacheKey = PageSeoMeta::cacheKeyForPath($path);
-            $record = Cache::remember($cacheKey, 300, function () use ($path) {
-                $row = PageSeoMeta::where('path', $path)
+            $record = Cache::get($cacheKey);
+            if (!$record) {
+                $record = PageSeoMeta::where('path', $path)
                     ->where('is_active', true)
-                    ->first();
-
-                return $row ? $row->toArray() : null;
-            });
+                    ->first()?->toArray();
+                // Unknown paths are not saved: anybody can ask for any path here.
+                if ($record) {
+                    Cache::put($cacheKey, $record, 300);
+                }
+            }
 
             return response()->json([
                 'success' => true,
@@ -89,7 +93,10 @@ class EcommercePageSeoController extends Controller
                 return response()->json(['success' => true, 'registered' => false]);
             }
 
-            // This endpoint is public: stop invented paths from filling the table.
+            // This endpoint is public: only pages that the storefront really has are saved.
+            if (!in_array($path, $this->storefrontPaths(), true)) {
+                return response()->json(['success' => true, 'registered' => false]);
+            }
             if (PageSeoMeta::where('source_type', 'auto_discovered')->count() >= self::MAX_AUTO_DISCOVERED) {
                 return response()->json(['success' => true, 'registered' => false]);
             }
@@ -117,5 +124,22 @@ class EcommercePageSeoController extends Controller
         } catch (\Throwable $e) {
             return response()->json(['success' => true, 'registered' => false]);
         }
+    }
+
+    /** Paths of the built-in pages and of the storefront's own page list (asked at most every 10 minutes). */
+    private function storefrontPaths(): array
+    {
+        return Cache::remember('storefront_paths:' . TenantDatabaseManager::currentDatabase(), 600, function () {
+            $branding = PageSeoSyncService::resolveTenantBranding();
+            $routes = array_merge(
+                array_column(PageSeoSyncService::getDefaultStaticPages(''), 'path'),
+                array_map(fn ($route) => is_array($route) ? ($route['path'] ?? null) : $route, PageSeoSyncService::fetchStorefrontRoutes($branding['storeUrl']))
+            );
+
+            return array_values(array_unique(array_map(
+                fn ($path) => PageSeoMeta::normalizePath($path),
+                array_filter($routes, 'is_string')
+            )));
+        });
     }
 }

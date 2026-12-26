@@ -97,6 +97,7 @@ class Product extends Model
 
     protected $hidden = [
         'supplier_sync_attempted_at',
+        'sync_hidden_at',
         'cost_per_item',
         'sync_markup_type',
         'sync_markup_value',
@@ -185,6 +186,19 @@ class Product extends Model
             'rating' => $combinedRating,
             'review_count' => $totalCount,
         ]);
+    }
+
+    /** The stock of a product with options is the sum of its options. Call this after every change of an option's stock. */
+    public static function refreshStockTotals(iterable $productIds): void
+    {
+        $totals = ProductVariant::whereIn('product_id', collect($productIds)->filter()->unique()->values())
+            ->groupBy('product_id')
+            ->selectRaw('product_id, SUM(CASE WHEN available_quantity > 0 THEN available_quantity ELSE 0 END) as total')
+            ->pluck('total', 'product_id');
+
+        foreach ($totals as $productId => $total) {
+            static::query()->whereKey($productId)->toBase()->update(['stock_quantity' => (int) $total]);
+        }
     }
 
     /**
@@ -283,6 +297,56 @@ class Product extends Model
         } catch (\Throwable $e) {
             return false;
         }
+    }
+
+    /** Whether the stamp of a sync that hid the product exists (pre-migration safety). */
+    public static function hasSyncHiddenColumn(): bool
+    {
+        try {
+            return \Illuminate\Support\Facades\Schema::hasColumn('products', 'sync_hidden_at');
+        } catch (\Throwable $e) {
+            return false;
+        }
+    }
+
+    /**
+     * Read the status and its stamps again. A sync loads its products first and then waits for the supplier,
+     * sometimes for minutes; an admin may have hidden or archived the product in the meantime.
+     */
+    public function refreshVisibility(): void
+    {
+        $columns = array_merge(['status'],
+            self::hasSupplierUnavailableColumns() ? ['supplier_unavailable_at'] : [],
+            self::hasSyncHiddenColumn() ? ['sync_hidden_at'] : []);
+        $row = static::withTrashed()->whereKey($this->getKey())->toBase()->first($columns);
+        foreach ((array) $row as $column => $value) {
+            $this->attributes[$column] = $value;
+            $this->syncOriginalAttribute($column);
+        }
+    }
+
+    /**
+     * Visibility after a supplier sync. A sync only publishes what a sync has hidden;
+     * a draft or archived product of an admin stays as it is. Call it before the unavailable stamp is cleared.
+     */
+    public function statusAfterSync(bool $inStock, bool $hideWhenSoldOut, bool $autoRestock, bool $mayPublish = true): string
+    {
+        $this->refreshVisibility();
+        $status = (string) $this->status;
+        $wasUnavailable = !empty($this->supplier_unavailable_at);
+
+        if (!$inStock && $hideWhenSoldOut) {
+            if (($status === 'published' || ($status === 'draft' && $wasUnavailable)) && self::hasSyncHiddenColumn()) {
+                $this->sync_hidden_at = now();
+            }
+            return $status === 'published' ? 'draft' : $status;
+        }
+        if ($status === 'draft' && $mayPublish
+            && ($wasUnavailable || ($inStock && $autoRestock && !empty($this->sync_hidden_at)))) {
+            return 'published';
+        }
+
+        return $status;
     }
 
     /** Whether the sync-attempt column exists (pre-migration safety). */
@@ -393,6 +457,16 @@ class Product extends Model
         // clears it, so a later stock-out draft cannot resurrect a stale
         // unavailable page.
         static::saving(function ($product) {
+            // Whoever changes the status decides: an older stamp of a sync no longer counts.
+            if ($product->isDirty('status') && !empty($product->sync_hidden_at) && !$product->isDirty('sync_hidden_at')) {
+                $product->sync_hidden_at = null;
+            }
+            if ($product->exists && $product->isDirty('status')
+                && !empty($product->supplier_unavailable_at) && !$product->isDirty('supplier_unavailable_at')) {
+                $product->supplier_unavailable_at = null;
+                $product->supplier_unavailable_supplier = null;
+                $product->supplier_unavailable_reason = null;
+            }
             if ($product->status === 'published'
                 && !empty($product->supplier_unavailable_at)
                 && self::hasSupplierUnavailableColumns()) {

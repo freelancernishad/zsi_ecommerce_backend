@@ -98,6 +98,7 @@ trait AdversarialHarness
             $t->text('size_guide')->nullable(); $t->text('shipping_policy')->nullable(); $t->text('return_policy')->nullable();
             $t->timestamp('supplier_unavailable_at')->nullable();
             $t->timestamp('supplier_sync_attempted_at')->nullable();
+            $t->timestamp('sync_hidden_at')->nullable();
             $t->string('supplier_unavailable_supplier',32)->nullable();
             $t->string('supplier_unavailable_reason')->nullable();
             foreach (['amazon','cj','aliexpress','walmart','alibaba'] as $s) { $t->timestamp("{$s}_synced_at")->nullable(); }
@@ -168,7 +169,7 @@ trait AdversarialHarness
             $t->decimal('original_subtotal',12,2)->default(0); $t->decimal('subtotal',12,2)->default(0); $t->decimal('discount',12,2)->default(0);
             $t->string('coupon_code')->nullable(); $t->string('coupon_type')->nullable(); $t->decimal('coupon_value',12,2)->nullable();
             $t->decimal('tax',12,2)->default(0); $t->decimal('tax_rate',8,4)->default(0); $t->json('tax_details')->nullable();
-            $t->decimal('shipping_cost',12,2)->default(0); $t->decimal('total',12,2)->default(0);
+            $t->decimal('shipping_cost',12,2)->default(0); $t->decimal('payment_fee',10,2)->default(0); $t->decimal('total',12,2)->default(0);
             $t->decimal('tendered_amount',12,2)->nullable(); $t->decimal('change_amount',12,2)->nullable();
             $t->string('status')->default('pending'); $t->string('delivery_status')->nullable(); $t->string('fulfillment_status')->nullable();
             $t->string('payment_method')->nullable(); $t->string('payment_method_name')->nullable(); $t->string('payment_gateway')->nullable();
@@ -219,7 +220,7 @@ trait AdversarialHarness
             $t->string('type')->nullable(); $t->text('message')->nullable(); $t->string('related_model')->nullable();
             $t->unsignedBigInteger('related_model_id')->nullable(); $t->boolean('is_read')->default(false); $t->timestamps();
         });
-        Schema::create('token_blacklists', function (Blueprint $t) { $t->id(); $t->text('token'); $t->timestamps(); });
+        (require database_path('migrations/2026_12_31_000010_create_token_blacklists_table.php'))->up();
         Schema::create('user_payment_methods', function (Blueprint $t) {
             $t->id(); $t->unsignedBigInteger('user_id'); $t->string('stripe_payment_method_id');
             $t->string('brand')->nullable(); $t->string('last4')->nullable(); $t->boolean('is_default')->default(false);

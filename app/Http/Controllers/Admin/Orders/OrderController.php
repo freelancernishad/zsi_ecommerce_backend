@@ -239,6 +239,18 @@ class OrderController extends Controller
                 $discount = round(min((float) $request->get('discount', $order->discount), $newSubtotal + $shippingCost), 2);
                 // Before the items change: the old lines decide whether the tax changes at all.
                 $tax = app(\App\Services\OrderTaxService::class)->requote($order, $lines, $discount);
+                $total = max(0, round(round($newSubtotal, 2) + $tax['tax'] + $shippingCost + (float) $order->payment_fee - $discount, 2));
+
+                // Money was received for this total, so an edit may not change it.
+                $isPaid = in_array(strtolower((string) $order->payment_status), ['paid', 'partially_refunded', 'processing'], true);
+                $sameAmounts = count($lines) === $order->items->count()
+                    && $order->items->every(fn ($i) => isset($lines[$i->id]) && (int) $i->quantity === $lines[$i->id]['quantity']
+                        && abs((float) $i->price - $lines[$i->id]['price']) < 0.005)
+                    && abs($shippingCost - (float) $order->shipping_cost) < 0.005
+                    && abs($discount - (float) $order->discount) < 0.005;
+                if ($isPaid && !$sameAmounts && round(abs($total - (float) $order->total), 2) > 0.01) {
+                    throw new \DomainException('This order is already paid. Refund the difference or create a new order for extra items.');
+                }
 
                 $keptItemIds = [];
                 foreach ($request->items as $itemData) {
@@ -280,9 +292,8 @@ class OrderController extends Controller
 
                 // Recalculate Subtotal based on the updated items
                 $subtotal = round((float) $order->items()->sum(DB::raw('quantity * price')), 2);
-                $total = max(0, round($subtotal + $tax['tax'] + $shippingCost - $discount, 2));
 
-                $updatePayload = [
+                $updatePayload = $isPaid && $sameAmounts ? [] : [
                     'subtotal' => $subtotal,
                     'tax' => $tax['tax'],
                     'tax_rate' => $tax['rate'],
@@ -334,7 +345,7 @@ class OrderController extends Controller
         // M22: manually marking an order paid/refunded needs admin or super_admin.
         if ($request->filled('payment_status')
             && in_array(strtolower((string) $request->payment_status), ['paid', 'refunded', 'partially_refunded'], true)
-            && !in_array(optional(\Illuminate\Support\Facades\Auth::guard('admin')->user())->role ?? 'super_admin', ['admin', 'super_admin'], true)) {
+            && !\Illuminate\Support\Facades\Auth::guard('admin')->user()?->hasRole('admin', 'super_admin')) {
             return response()->json([
                 'status' => 'error',
                 'message' => 'Your role does not allow changing payment status.',
@@ -528,7 +539,7 @@ class OrderController extends Controller
     {
         // Serialize refunds per order: concurrent partial refunds must not
         // both read the same already-refunded amount and over-refund.
-        return \Illuminate\Support\Facades\Cache::lock('order-refund-' . $id, 30)
+        return \Illuminate\Support\Facades\Cache::lock('order-refund-' . \App\Services\TenantDatabaseManager::currentDatabase() . '-' . (int) $id, 30)
             ->block(10, fn () => $this->refundLocked($request, $id));
     }
 
@@ -538,6 +549,7 @@ class OrderController extends Controller
         $validated = $request->validate([
             'amount' => 'nullable|numeric|min:0.01',
             'reason' => 'nullable|string|max:255',
+            'manual' => 'nullable|boolean',
         ]);
 
         if (!in_array(strtolower((string) $order->payment_status), ['paid', 'partially_refunded'], true)) {
@@ -559,11 +571,23 @@ class OrderController extends Controller
         }
 
         $txId = (string) ($order->transaction_id ?? '');
+        $isStripe = $order->payment_gateway === 'stripe' && str_starts_with($txId, 'pi_');
+        $manual = $request->boolean('manual');
 
-        if ($order->payment_gateway === 'stripe' && str_starts_with($txId, 'pi_')) {
+        if ($manual && $isStripe) {
+            return response()->json(['status' => 'error', 'message' => 'This order was paid through Stripe. Use the normal refund.'], 422);
+        }
+        if ($manual && $refundAmount < 0.01) {
+            return response()->json(['status' => 'error', 'message' => 'Nothing is left to refund on this order.'], 422);
+        }
+
+        if ($manual) {
+            // The staff member sends the money back by hand; this only records it.
+            $refundId = null;
+        } elseif ($isStripe) {
             $stripeSecret = \App\Models\SiteSetting::where('key', 'stripe_secret_key')->value('value')
                 ?: config('services.stripe.secret')
-                ?: env('STRIPE_SECRET');
+                ?: config('services.stripe.env_secret');
 
             if (!$stripeSecret) {
                 return response()->json(['status' => 'error', 'message' => 'Stripe secret key is not configured.'], 422);
@@ -578,7 +602,7 @@ class OrderController extends Controller
         } else {
             return response()->json([
                 'status' => 'error',
-                'message' => 'Automatic refund is only available for Stripe orders. Refund manually via the gateway, then update the order.',
+                'message' => 'Automatic refund is only available for Stripe orders. Send the money back by hand, then record it as a manual refund.',
             ], 422);
         }
 
@@ -596,7 +620,10 @@ class OrderController extends Controller
                 'refund_amount' => $totalRefunded,
                 'refund_reason' => $validated['reason'] ?? 'Admin refund',
                 'refunded_at' => now()->toIso8601String(),
-            ]),
+            ], $manual ? [
+                'refund_manual' => true,
+                'refund_admin_id' => Auth::guard('admin')->id(),
+            ] : []),
         ]);
 
         if ($cancelOrder) {
@@ -608,7 +635,9 @@ class OrderController extends Controller
 
         $order->statusHistories()->create([
             'status' => $order->delivery_status ?: $order->status,
-            'description' => "Refund of \${$refundAmount} issued ({$refundId}).",
+            'description' => $manual
+                ? 'Refund of $' . number_format($refundAmount, 2) . ' sent back by hand and recorded by ' . (Auth::guard('admin')->user()?->name ?: 'admin') . '.'
+                : "Refund of \${$refundAmount} issued ({$refundId}).",
         ]);
 
         return response()->json([
@@ -866,6 +895,7 @@ class OrderController extends Controller
                             ]);
                         }
                     }
+                    \App\Models\Product::refreshStockTotals([$product->id]);
                 } else {
                     if ($product->continue_selling) {
                         \App\Models\Product::where('id', $product->id)

@@ -20,7 +20,3 @@ Route::prefix('admin/settings/amazon-sync')->middleware([AuthenticateAdmin::clas
     Route::post('/product-markup', [AmazonSyncSettingsController::class, 'updateProductMarkup']);
     Route::get('/logs', [AmazonSyncSettingsController::class, 'syncLogs']);
 });
-
-// Storefront Just-in-Time (JIT) On-Demand Amazon Sync Endpoint
-Route::post('/amazon-sync/jit-check', [AmazonSyncSettingsController::class, 'jitCheck'])
-    ->middleware('throttle:10,1');

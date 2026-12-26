@@ -70,7 +70,7 @@ class AdminReturnController extends Controller
 
         $return = OrderReturn::with(['order', 'orderItem'])->findOrFail($id);
         // Serialize return completion per order (refund cap race).
-        return \Illuminate\Support\Facades\Cache::lock('order-refund-' . $return->order_id, 30)
+        return \Illuminate\Support\Facades\Cache::lock('order-refund-' . \App\Services\TenantDatabaseManager::currentDatabase() . '-' . (int) $return->order_id, 30)
             ->block(10, fn () => $this->updateStatusLocked($request, $id, $validated));
     }
 
@@ -109,7 +109,7 @@ class AdminReturnController extends Controller
                 && str_starts_with((string) $order->transaction_id, 'pi_')) {
                 $stripeSecret = \App\Models\SiteSetting::where('key', 'stripe_secret_key')->value('value')
                     ?: config('services.stripe.secret')
-                    ?: env('STRIPE_SECRET');
+                    ?: config('services.stripe.env_secret');
                 if (!$stripeSecret) {
                     return response()->json(['status' => 'error', 'message' => 'Stripe secret key is not configured.'], 422);
                 }
@@ -143,6 +143,7 @@ class AdminReturnController extends Controller
                     if ($toRestock > 0) {
                         if ($item->variant_id) {
                             \App\Models\ProductVariant::whereKey($item->variant_id)->increment('available_quantity', $toRestock);
+                            \App\Models\Product::refreshStockTotals([$item->product_id]);
                         } else {
                             \App\Models\Product::whereKey($item->product_id)->increment('stock_quantity', $toRestock);
                         }

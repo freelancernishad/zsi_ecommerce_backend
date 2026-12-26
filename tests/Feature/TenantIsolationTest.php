@@ -133,7 +133,7 @@ class TenantIsolationTest extends TestCase
 
         TenantDatabaseManager::switchByDomainOrDatabase('bismillahfashionusa.com');
         $job = new SendBulkEmail(
-            [['email' => 'buyer@example.com', 'name' => 'Buyer']],
+            ['email' => 'buyer@example.com', 'name' => 'Buyer'],
             'Order Update',
             '<p>Hello {{name}}</p>',
             null
@@ -145,9 +145,15 @@ class TenantIsolationTest extends TestCase
         TenantDatabaseManager::switchToDatabase('goldenmarkstore_db');
         $this->assertSame('goldenmarkstore_db', Config::get('database.connections.mysql.database'));
 
-        $job->handle();
+        $usedDatabase = null;
+        EmailLog::creating(function () use (&$usedDatabase) {
+            $usedDatabase = Config::get('database.connections.mysql.database');
+        });
+        dispatch_sync($job);
 
-        $this->assertSame('mustgyyu_bismillahfashionusa_db', Config::get('database.connections.mysql.database'));
+        $this->assertSame('mustgyyu_bismillahfashionusa_db', $usedDatabase);
+        // The worker is back where it was: nothing of this store is left for the next job.
+        $this->assertSame('goldenmarkstore_db', Config::get('database.connections.mysql.database'));
         Mail::assertSent(\App\Mail\DynamicEmail::class);
         $this->assertSame(1, EmailLog::where('recipient', 'buyer@example.com')->count());
     }
@@ -172,8 +178,8 @@ class TenantIsolationTest extends TestCase
 
         $this->app->instance(CjImportService::class, $mockService);
 
-        $job->handle();
-        $this->assertSame('mustgyyu_ebsdeals', Config::get('database.connections.mysql.database'));
+        dispatch_sync($job);
+        $this->assertSame('goldenmarkstore_db', Config::get('database.connections.mysql.database'));
     }
 
     public function test_sync_stripe_cards_command_supports_tenant_option_and_rejects_unlisted(): void

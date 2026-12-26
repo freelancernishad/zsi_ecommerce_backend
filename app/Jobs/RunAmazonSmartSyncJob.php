@@ -2,13 +2,13 @@
 
 namespace App\Jobs;
 
+use App\Jobs\Middleware\RunInStoreDatabase;
 use App\Services\AmazonManualSmartSyncJobService;
 use Illuminate\Bus\Queueable;
 use Illuminate\Contracts\Queue\ShouldQueue;
 use Illuminate\Foundation\Bus\Dispatchable;
 use Illuminate\Queue\InteractsWithQueue;
 use Illuminate\Queue\SerializesModels;
-use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
 
 /**
@@ -32,17 +32,13 @@ class RunAmazonSmartSyncJob implements ShouldQueue
         public string $mode = 'full',
     ) {}
 
+    public function middleware(): array
+    {
+        return [new RunInStoreDatabase($this->tenantDb)];
+    }
+
     public function handle(AmazonManualSmartSyncJobService $jobService): void
     {
-        $originalDb = (string) config('database.connections.mysql.database');
-        $switched = false;
-        if ($this->tenantDb && $this->tenantDb !== 'default' && $originalDb !== $this->tenantDb) {
-            config(['database.connections.mysql.database' => $this->tenantDb]);
-            DB::purge('mysql');
-            DB::reconnect('mysql');
-            $switched = true;
-        }
-
         try {
             $jobService->processJob(
                 $this->jobId,
@@ -55,12 +51,6 @@ class RunAmazonSmartSyncJob implements ShouldQueue
         } catch (\Throwable $e) {
             Log::error("RunAmazonSmartSyncJob ({$this->jobId}) failed: " . $e->getMessage());
             throw $e;
-        } finally {
-            if ($switched && $originalDb !== '') {
-                config(['database.connections.mysql.database' => $originalDb]);
-                DB::purge('mysql');
-                DB::reconnect('mysql');
-            }
         }
     }
 }

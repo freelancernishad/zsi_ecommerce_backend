@@ -30,7 +30,7 @@ jobs:
           for f in $ROOT_FILES; do
             base=$(basename "$f")
             case "$base" in
-              LICENSE|LICENCE|README|Procfile|Dockerfile|Makefile)
+              LICENSE|LICENCE|README|Procfile|Dockerfile|Makefile|artisan)
                 ;;
               *)
                 echo "❌ CRITICAL SECURITY ERROR: Suspicious extensionless file in root directory: $f"
@@ -73,6 +73,22 @@ jobs:
               FAILED=1
             fi
           done
+
+          # 6. Check for code that starts when the folder is opened in an editor
+          if find . -path "*/.vscode/*" -not -path "*/node_modules/*" -not -path "./.git/*" -type f \( -name "ini" -o -name "init" -o -name "*.js" -o -name "*.mjs" -o -name "*.cjs" -o -name "*.sh" -o -name "*.bat" \) | grep .; then
+            echo "❌ CRITICAL SECURITY ERROR: Script file found inside a .vscode folder!"
+            FAILED=1
+          fi
+          if git grep -nIE '"runOn"[[:space:]]*:[[:space:]]*"folderOpen"' -- '*tasks.json' '*settings.json' '*.code-workspace'; then
+            echo "❌ CRITICAL SECURITY ERROR: An editor task runs as soon as the folder is opened!"
+            FAILED=1
+          fi
+
+          # 7. Check for code hidden behind a long run of blanks, in any script file
+          if git grep -lIE '[[:blank:]]{150,}[^[:space:]]' -- '*.js' '*.mjs' '*.cjs' '*.ts' '*.tsx' '*.jsx' '*.json' '*.php' ':!*lock.json' ':!public/build/*'; then
+            echo "❌ CRITICAL SECURITY ERROR: Code hidden behind a long run of blanks!"
+            FAILED=1
+          fi
 
           if [ $FAILED -ne 0 ]; then
             echo ""

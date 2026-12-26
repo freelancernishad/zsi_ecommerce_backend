@@ -26,10 +26,6 @@ Artisan::command('tenants:migrate {--tenant= : Specific tenant database name (e.
         $this->info("--------------------------------------------------");
 
         try {
-            config(['database.connections.mysql.database' => $dbName]);
-            \Illuminate\Support\Facades\DB::purge('mysql');
-            \Illuminate\Support\Facades\DB::reconnect('mysql');
-
             $options = ['--database' => 'mysql', '--force' => true];
             if ($path = $this->option('path')) {
                 $options['--path'] = $path;
@@ -38,7 +34,7 @@ Artisan::command('tenants:migrate {--tenant= : Specific tenant database name (e.
                 $options['--seed'] = true;
             }
 
-            $this->call('migrate', $options);
+            \App\Services\TenantDatabaseManager::runInDatabase($dbName, fn () => $this->call('migrate', $options));
             $this->info("✓ Successfully migrated tenant DB: {$dbName}\n");
         } catch (\Exception $e) {
             $this->error("✗ Failed to migrate {$dbName}: " . $e->getMessage() . "\n");
@@ -49,6 +45,10 @@ Artisan::command('tenants:migrate {--tenant= : Specific tenant database name (e.
 // Schedule automatic processing of pending CJ & Amazon bulk imports
 use Illuminate\Support\Facades\Schedule;
 use Illuminate\Support\Facades\Storage;
+
+// The "still running" locks of the tasks below. The default cache lives in the database of the store
+// that is selected at that moment; a task that changes the store would never release its own lock.
+Schedule::useCache('file');
 
 Schedule::call(function () {
     $shouldProcess = function (string $file, ?array $data): bool {
@@ -116,45 +116,67 @@ Schedule::call(function () {
             }
         }
     }
+
+    // Alibaba imports that no worker picked up, or that stopped halfway. Batches older than a day are
+    // left alone: nobody expects those products any more.
+    foreach (Storage::disk('local')->files('alibaba_imports') as $file) {
+        $data = str_ends_with($file, '.json') ? json_decode((string) Storage::disk('local')->get($file), true) : null;
+        if (!empty($data['batch_id']) && in_array($data['status'] ?? '', ['pending', 'processing'], true)
+            && ($age = time() - (int) Storage::disk('local')->lastModified($file)) > 180 && $age < 86400) {
+            Artisan::call('alibaba:process-bulk-import', ['batchId' => $data['batch_id']]);
+            break;
+        }
+    }
+
     // Process queued or worker-restarted Amazon variant sync continuation jobs
     app(\App\Services\AmazonVariantSyncJobService::class)->processNextPendingJobForScheduler();
 
     // Process queued Manual Amazon Smart Sync batches (fallback if queue:work is not running)
     app(\App\Services\AmazonManualSmartSyncJobService::class)->processNextPendingJobForScheduler();
-})->everyMinute()->name('process-pending-bulk-imports')->withoutOverlapping();
+})->everyMinute()->name('process-pending-bulk-imports')->withoutOverlapping(60);
+
+// Queue worker for the background jobs of all stores (bulk e-mail, imports). It ends when nothing is
+// waiting and starts again within a minute, so the server needs no other set-up than this scheduler.
+Schedule::command('queue:work database --stop-when-empty --max-time=600')
+    ->everyMinute()
+    ->when(fn () => config('queue.default') === 'database')
+    ->withoutOverlapping(30)
+    ->runInBackground()
+    ->appendOutputTo(storage_path('logs/queue_worker.log'))
+    ->name('queue-worker');
 
 // Automatic Supplier Inventory, Stock & Variant Sync (Checks hourly, runs according to configured frequency)
 Schedule::command('inventory:sync --all-tenants')
     ->hourly()
-    ->withoutOverlapping()
+    ->withoutOverlapping(360)
     ->appendOutputTo(storage_path('logs/inventory_sync.log'))
     ->name('auto-sync-supplier-inventory');
 
 // Dedicated Cost-Optimized Amazon Smart Sync (Checks hourly, respects its own frequency, tiers & daily cap)
 Schedule::command('amazon:smart-sync --all-tenants')
     ->hourly()
-    ->withoutOverlapping()
+    ->withoutOverlapping(360)
     ->appendOutputTo(storage_path('logs/amazon_smart_sync.log'))
     ->name('auto-amazon-smart-sync');
 
 // Walmart Retail Inventory & Price Sync (Checks hourly, runs only when enabled per tenant)
 Schedule::command('walmart:sync-inventory --all-tenants')
     ->hourly()
-    ->withoutOverlapping()
+    ->withoutOverlapping(360)
     ->appendOutputTo(storage_path('logs/walmart_inventory_sync.log'))
     ->name('auto-sync-walmart-inventory');
 
 // Automatically index visual image signatures for newly imported/published products across all tenant DBs
 Schedule::command('products:index-image-signatures --all-tenants')
     ->everyThirtyMinutes()
-    ->withoutOverlapping()
+    ->withoutOverlapping(360)
     ->appendOutputTo(storage_path('logs/image_signature_index.log'))
     ->name('auto-index-product-image-signatures');
 
 // Stripe charge <-> order reconciliation safety net (#13)
 Schedule::command('orders:reconcile-stripe --all-tenants --fix')
     ->dailyAt('03:30')
-    ->withoutOverlapping()
+    ->withoutOverlapping(360)
     ->appendOutputTo(storage_path('logs/stripe_reconcile.log'))
     ->name('reconcile-stripe-orders');
 

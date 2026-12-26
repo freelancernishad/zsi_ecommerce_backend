@@ -71,7 +71,7 @@ class AmazonContentSanitizer
         // Fix common Amazon OCR/source split-number typos (e.g. "60 0D oxford" -> "600D oxford")
         $cleaned = (string) preg_replace('/\b60\s+0D\b/i', '600D', $cleaned);
 
-        return trim($cleaned);
+        return trim(HtmlSanitizer::clean(trim($cleaned)));
     }
 
     /**
@@ -181,7 +181,7 @@ class AmazonContentSanitizer
         if ($this->isMismatchedProductDescription($productTitle, $cleaned)) {
             return '<p>' . e(trim($productTitle)) . '</p>';
         }
-        return $this->alignPackCountInDescription($cleaned, $productTitle);
+        return HtmlSanitizer::withImageAlt($this->alignPackCountInDescription($cleaned, $productTitle), $productTitle);
     }
 
     /**

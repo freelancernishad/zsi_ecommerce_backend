@@ -14,7 +14,8 @@ class SupportTicketApiController extends Controller
     // Get all support tickets for the authenticated user
     public function index()
     {
-        $tickets = SupportTicket::where('user_id', Auth::id())->orderBy('id', 'desc')->get();
+        $tickets = SupportTicket::where('user_id', Auth::id())->orderBy('id', 'desc')->get()
+            ->each->forCustomer();
         return response()->json($tickets, 200);
     }
 
@@ -71,7 +72,7 @@ class SupportTicketApiController extends Controller
             );
         }
 
-        return response()->json(['message' => 'Ticket created successfully.', 'ticket' => $ticket], 201);
+        return response()->json(['message' => 'Ticket created successfully.', 'ticket' => $ticket->forCustomer()], 201);
     }
 
     // Show a specific support ticket
@@ -83,7 +84,17 @@ class SupportTicketApiController extends Controller
             return response()->json(['message' => 'Unauthorized access.'], 403);
         }
 
-        return response()->json($ticket, 200);
+        return response()->json($ticket->forCustomer(), 200);
+    }
+
+    /** The file of the ticket, or of one of its replies: only for the customer who owns the ticket. */
+    public function attachment(SupportTicket $ticket, ?int $reply = null)
+    {
+        if ($ticket->user_id != Auth::id()) {
+            return response()->json(['message' => 'Unauthorized access.'], 403);
+        }
+
+        return ($reply ? $ticket->replies()->findOrFail($reply) : $ticket)->attachmentResponse();
     }
 
     // Update a support ticket (if needed)
@@ -103,6 +114,6 @@ class SupportTicketApiController extends Controller
             $ticket->saveAttachment($request->file('attachment'));
         }
 
-        return response()->json(['message' => 'Ticket updated successfully.', 'ticket' => $ticket], 200);
+        return response()->json(['message' => 'Ticket updated successfully.', 'ticket' => $ticket->forCustomer()], 200);
     }
 }

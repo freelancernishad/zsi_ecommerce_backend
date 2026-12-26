@@ -10,6 +10,7 @@ use App\Models\User;
 use App\Mail\DynamicEmail;
 use App\Jobs\SendBulkEmail;
 use Illuminate\Support\Facades\Mail;
+use Illuminate\Support\Facades\Queue;
 
 class EmailSenderController extends Controller
 {
@@ -71,7 +72,15 @@ class EmailSenderController extends Controller
 
         if (count($uniqueRecipients) > 1) {
             // Bulk sending via Queue
-            SendBulkEmail::dispatch($uniqueRecipients, $template->subject, $template->content_html, $template->id);
+            $jobs = array_map(
+                fn (array $recipient) => new SendBulkEmail($recipient, $template->subject, $template->content_html, $template->id),
+                $uniqueRecipients
+            );
+            // Few inserts for a long list, but each below the packet size MySQL accepts.
+            $perInsert = max(1, min(200, intdiv(400000, strlen((string) $template->content_html) + 2000)));
+            foreach (array_chunk($jobs, $perInsert) as $chunk) {
+                Queue::bulk($chunk);
+            }
             return response()->json(['isError' => false, 'Message' => 'Bulk emails have been queued for sending.']);
         } else {
             // Single sending

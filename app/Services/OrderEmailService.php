@@ -60,7 +60,7 @@ class OrderEmailService
             }
 
             Mail::to($recipientEmail)->send(new OrderConfirmationMail($freshOrder));
-            Log::info("Order confirmation email sent to {$recipientEmail} for Order #{$freshOrder->id} ({$freshOrder->order_number}).");
+            Log::info("Order confirmation email sent for Order #{$freshOrder->id} ({$freshOrder->order_number}).");
 
             return true;
         } catch (\Throwable $e) {

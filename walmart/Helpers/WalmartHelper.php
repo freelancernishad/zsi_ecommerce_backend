@@ -165,10 +165,7 @@ class WalmartHelper
             return '';
         }
 
-        $cleaned = preg_replace('#<(script|style|iframe|object|embed|form|meta|link)\b[^>]*>.*?</\1>#is', '', $html) ?? $html;
-        $cleaned = preg_replace('#<(script|style|iframe|object|embed|form|meta|link)\b[^>]*/?>#is', '', $cleaned) ?? $cleaned;
-        $cleaned = preg_replace('/\son\w+\s*=\s*(?:"[^"]*"|\'[^\']*\'|[^\s>]+)/i', '', $cleaned) ?? $cleaned;
-        $cleaned = preg_replace('/javascript\s*:/i', '', $cleaned) ?? $cleaned;
+        $cleaned = \App\Services\HtmlSanitizer::clean($html);
 
         $allowed = '<p><br><ul><ol><li><b><strong><i><em><h2><h3><h4><span><div><table><thead><tbody><tr><th><td>';
         return trim(strip_tags($cleaned, $allowed));

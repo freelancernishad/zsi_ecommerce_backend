@@ -2,8 +2,8 @@
 
 namespace Walmart\Jobs;
 
+use App\Jobs\Middleware\RunInStoreDatabase;
 use App\Services\TenantDatabaseManager;
-use App\Services\TenantSettingsLoader;
 use Illuminate\Bus\Queueable;
 use Illuminate\Contracts\Queue\ShouldQueue;
 use Illuminate\Foundation\Bus\Dispatchable;
@@ -29,13 +29,13 @@ class ProcessWalmartBulkImportJob implements ShouldQueue
         $this->tenantDatabase = $tenantDatabase ?: TenantDatabaseManager::currentDatabase();
     }
 
+    public function middleware(): array
+    {
+        return [new RunInStoreDatabase($this->tenantDatabase)];
+    }
+
     public function handle(): void
     {
-        if ($this->tenantDatabase) {
-            TenantDatabaseManager::switchByDomainOrDatabase(null, $this->tenantDatabase);
-            TenantSettingsLoader::applyForCurrentTenant();
-        }
-
         try {
             Artisan::call('walmart:process-bulk-import', ['batchId' => $this->batchId]);
         } catch (Throwable $e) {

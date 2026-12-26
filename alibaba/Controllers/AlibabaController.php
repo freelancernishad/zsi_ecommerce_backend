@@ -10,6 +10,7 @@ use Alibaba\Services\AlibabaService;
 use App\Http\Controllers\Controller;
 use App\Models\Order;
 use App\Models\Product;
+use App\Support\ImportBatchFile;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Storage;
@@ -315,23 +316,8 @@ class AlibabaController extends Controller
         Storage::disk('local')->put($filePath, json_encode($batchData, JSON_PRETTY_PRINT));
 
         if (!empty($validated['sync'])) {
-            $results = $this->importService->bulkImportProducts(
-                $items,
-                isset($validated['profit_margin_percent']) ? (float) $validated['profit_margin_percent'] : null,
-                isset($validated['category_id']) ? (int) $validated['category_id'] : null,
-                isset($validated['default_stock']) ? (int) $validated['default_stock'] : null,
-                $validated['status'] ?? null,
-                null,
-                $validated['markup_type'] ?? 'percentage'
-            );
-
-            $batchData['status'] = 'completed';
-            $batchData['processed_count'] = count($items);
-            $batchData['successful_count'] = count(array_filter($results, fn ($r) => ($r['status'] ?? '') === 'completed'));
-            $batchData['failed_count'] = count(array_filter($results, fn ($r) => ($r['status'] ?? '') === 'failed'));
-            $batchData['items'] = $results;
-            $batchData['completed_at'] = now()->toDateTimeString();
-            Storage::disk('local')->put($filePath, json_encode($batchData, JSON_PRETTY_PRINT));
+            ProcessAlibabaBulkImportJob::dispatchSync($batchId);
+            $batchData = json_decode((string) Storage::disk('local')->get($filePath), true) ?: $batchData;
 
             return response()->json([
                 'success' => true,
@@ -378,8 +364,8 @@ class AlibabaController extends Controller
 
     public function getBulkImportStatus(string $batchId): JsonResponse
     {
-        $filePath = "alibaba_imports/{$batchId}.json";
-        if (!Storage::disk('local')->exists($filePath)) {
+        $filePath = ImportBatchFile::path('alibaba_imports', $batchId);
+        if ($filePath === null) {
             return response()->json([
                 'success' => false,
                 'message' => 'Batch not found.',
@@ -394,12 +380,19 @@ class AlibabaController extends Controller
 
     public function processBatch(string $batchId): JsonResponse
     {
-        $filePath = "alibaba_imports/{$batchId}.json";
-        if (!Storage::disk('local')->exists($filePath)) {
+        $filePath = ImportBatchFile::path('alibaba_imports', $batchId);
+        if ($filePath === null) {
             return response()->json([
                 'success' => false,
                 'message' => 'Batch not found.',
             ], 404);
+        }
+
+        // A finished batch is opened again for the items that failed.
+        $batchData = json_decode((string) Storage::disk('local')->get($filePath), true) ?: [];
+        if (($batchData['status'] ?? '') !== 'processing') {
+            $batchData['status'] = 'pending';
+            Storage::disk('local')->put($filePath, json_encode($batchData, JSON_PRETTY_PRINT));
         }
 
         ProcessAlibabaBulkImportJob::dispatch($batchId);

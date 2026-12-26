@@ -42,11 +42,11 @@ class GeminiAIService
         }
 
         try {
-            $apiUrl = $this->baseUrl . '?key=' . $this->apiKey;
-            
+            // The key goes in a header: addresses end up in log files.
             $response = Http::withHeaders([
                 'Content-Type' => 'application/json',
-            ])->post($apiUrl, [
+                'x-goog-api-key' => $this->apiKey,
+            ])->post($this->baseUrl, [
                 'contents' => [
                     [
                         'parts' => [

@@ -19,29 +19,41 @@ class HomeController extends Controller
      */
     public function index(Request $request, RecommendationService $recommender)
     {
-        $sessionId = $request->get('session_id') ?: $request->header('X-Session-Id');
+        $sessionId = $request->input('session_id') ?: $request->header('X-Session-Id');
+        // Anything that is not a short text is no session number.
+        $sessionId = is_string($sessionId) && strlen($sessionId) <= 120 ? $sessionId : null;
         $userId = auth('user')->id();
-        $isAnonymousPublic = !$userId && !$sessionId && !$request->headers->has('Authorization');
 
-        if ($isAnonymousPublic) {
-            $cacheKey = 'home_public_v4_' . (TenantDatabaseManager::currentDatabase() ?: 'default');
-            $payload = Cache::store('file')->remember($cacheKey, 15, function () use ($recommender) {
-                return $this->buildHomePayload($recommender, null, null);
-            });
-
-            return response()->json([
-                'status' => 'success',
-                'data' => $payload,
-            ]);
+        // The same for everybody; only the recommendations are personal.
+        $payload = Cache::store('file')->remember(self::cacheKey(), 15, function () use ($recommender) {
+            return $this->buildHomePayload($recommender);
+        });
+        if ($userId || $sessionId) {
+            [$payload['sections']['browsing_history'], $payload['products']['recommended_for_you']]
+                = $this->recommendations($recommender, $userId, $sessionId, $this->cardFormatter());
         }
 
         return response()->json([
             'status' => 'success',
-            'data' => $this->buildHomePayload($recommender, $userId, $sessionId),
+            'data' => $payload,
         ]);
     }
 
-    private function buildHomePayload(RecommendationService $recommender, ?int $userId, ?string $sessionId): array
+    /** Name of the saved home page of the current store. */
+    public static function cacheKey(): string
+    {
+        return 'home_public_v4_' . (TenantDatabaseManager::currentDatabase() ?: 'default');
+    }
+
+    /** The recommendations for the two places on the home page that show them. */
+    private function recommendations(RecommendationService $recommender, ?int $userId, ?string $sessionId, \Closure $formatProduct): array
+    {
+        $products = collect($recommender->forUser($userId, $sessionId, [], [], 12));
+
+        return [$products->map($formatProduct)->values(), $products->map($formatProduct)->values()];
+    }
+
+    private function buildHomePayload(RecommendationService $recommender): array
     {
         // 1. Fetch Dynamic Sections from SiteSettings
         $defaultHero = [
@@ -229,10 +241,147 @@ class HomeController extends Controller
                 return $cat;
             });
 
+        $formatProduct = $this->cardFormatter();
+
+        // 3. Fetch Deal Of The Day / On Sale (Products with highest discount percentage)
+        $dealOfTheDay = Product::with($productWith)
+            ->withCount('variants')
+            ->where('status', 'published')
+            ->where('price', '>', 0)
+            ->where(function($query) {
+                $query->whereColumn('original_price', '>', 'price')
+                      ->orWhere(function($q) {
+                          $q->whereNotNull('sale_price')
+                            ->where('sale_price', '>', 0)
+                            ->whereColumn('price', '>', 'sale_price');
+                      });
+            })
+            ->orderByRaw('CASE 
+                WHEN original_price > price THEN (original_price - price) / original_price 
+                WHEN price > sale_price AND sale_price > 0 THEN (price - sale_price) / price 
+                ELSE 0 END DESC')
+            ->limit(10)
+            ->get()
+            ->map($formatProduct);
+
+        // 5. Fetch New Arrivals (Last 8 published products)
+        $newArrivals = Product::with($productWith)
+            ->withCount('variants')
+            ->where('status', 'published')
+            ->orderBy('created_at', 'desc')
+            ->limit(8)
+            ->get()
+            ->map($formatProduct);
+
+        $springFlingProducts = collect($springFlingProducts)->map($formatProduct)->filter()->values();
+        $brandSectionProducts = collect($brandSectionProducts)->map($formatProduct)->filter()->values();
+        $viralPick = $formatProduct($viralPick);
+
+        // Fetch Popular Products
+        $popularProducts = Product::with($productWith)
+            ->withCount('variants')
+            ->where('status', 'published')
+            ->orderBy('review_count', 'desc')
+            ->limit(6)
+            ->get()
+            ->map($formatProduct);
+            
+        // Fetch Exclusive Deals (Products with highest absolute discount amount)
+        $exclusiveDeals = Product::with($productWith)
+            ->withCount('variants')
+            ->where('status', 'published')
+            ->where('price', '>', 0)
+            ->where(function($query) {
+                $query->whereColumn('original_price', '>', 'price')
+                      ->orWhere(function($q) {
+                          $q->whereNotNull('sale_price')
+                            ->where('sale_price', '>', 0)
+                            ->whereColumn('price', '>', 'sale_price');
+                      });
+            })
+            ->orderByRaw('CASE 
+                WHEN original_price > price THEN (original_price - price) 
+                WHEN price > sale_price AND sale_price > 0 THEN (price - sale_price) 
+                ELSE 0 END DESC')
+            ->limit(6)
+            ->get()
+            ->map($formatProduct);
+
+        // Fetch Global Configs for Footer/PreFooter 
+        $preFooterConfig = SiteSetting::getValue('home_pre_footer', [
+            'title' => 'Shop with Ease: The Ultimate Shopping Experience',
+            'image' => null,
+            'features' => [
+                ['text' => 'Enjoy free shipping on all eligible orders!', 'icon_type' => 'shipping'],
+                ['text' => 'Quality support with 24/7 online assistance!', 'icon_type' => 'support'],
+                ['text' => 'Hassle-free returns & refunds within 30 days!', 'icon_type' => 'returns'],
+                ['text' => 'Special discounts when you shop online!', 'icon_type' => 'gift'],
+            ]
+        ]);
+
+        $footerConfig = SiteSetting::getValue('site_footer', [
+            'brand_name' => '',
+            'tagline' => '',
+            'phone' => '',
+            'email' => '',
+            'website' => '',
+            'copyright' => '',
+            'socials' => [
+                'facebook' => '',
+                'pinterest' => '',
+                'linkedin' => '',
+                'twitter' => ''
+            ],
+            'quick_links' => [],
+            'customer_services' => []
+        ]);
+
+        $siteNavigation = SiteSetting::getValue('site_navigation', []);
+        $siteLogo = SiteSetting::getValue('site_logo', null);
+
+        [$browsingHistory, $recommended] = $this->recommendations($recommender, null, null, $formatProduct);
+
+        return [
+                'site_navigation' => $siteNavigation,
+                'site_logo' => $siteLogo,
+                'settings' => [
+                    'pre_footer' => $preFooterConfig,
+                    'footer' => $footerConfig
+                ],
+                'sections' => [
+                    'hero' => $hero,
+                    'spring_fling' => $springFlingConfig,
+                    'spring_fling_products' => $springFlingProducts,
+                    'trends' => $trendsConfig,
+                    'brands' => $brands,
+                    'brand_section' => [
+                        'title' => $brandSectionConfig['title'],
+                        'brands' => $brands,
+                        'products' => $brandSectionProducts
+                    ],
+                    'viral_pick' => $viralPick,
+                    'browsing_history' => $browsingHistory
+                ],
+                'categories' => $featuredCategories,
+                'carousel_categories' => $carouselCategories,
+                'products' => [
+                    'new_arrivals' => $newArrivals,
+                    'deal_of_the_day' => $dealOfTheDay,
+                    'popular' => $popularProducts,
+                    'on_sale' => $dealOfTheDay->take(6),
+                    'exclusive_deals' => $exclusiveDeals,
+                    'recommended_for_you' => $recommended,
+                ]
+        ];
+    }
+
+    /** Turns a product into a card; one formatter avoids showing the same picture twice. */
+    private function cardFormatter(): \Closure
+    {
         $titleResolver = app(\App\Services\AmazonVariantTitleResolver::class);
         $usedCardImages = [];
         $usedCardSkus = [];
-        $formatProduct = function($product) use ($titleResolver, &$usedCardImages, &$usedCardSkus) {
+        return function($product) use ($titleResolver, &$usedCardImages, &$usedCardSkus) {
             if (!$product) return null;
 
             $rawImages = is_array($product)
@@ -369,146 +518,5 @@ class HomeController extends Controller
                 'category' => $category,
             ];
         };
-
-        // 3. Fetch Deal Of The Day / On Sale (Products with highest discount percentage)
-        $dealOfTheDay = Product::with($productWith)
-            ->withCount('variants')
-            ->where('status', 'published')
-            ->where('price', '>', 0)
-            ->where(function($query) {
-                $query->whereColumn('original_price', '>', 'price')
-                      ->orWhere(function($q) {
-                          $q->whereNotNull('sale_price')
-                            ->where('sale_price', '>', 0)
-                            ->whereColumn('price', '>', 'sale_price');
-                      });
-            })
-            ->orderByRaw('CASE 
-                WHEN original_price > price THEN (original_price - price) / original_price 
-                WHEN price > sale_price AND sale_price > 0 THEN (price - sale_price) / price 
-                ELSE 0 END DESC')
-            ->limit(10)
-            ->get()
-            ->map($formatProduct);
-
-        // 5. Fetch New Arrivals (Last 8 published products)
-        $newArrivals = Product::with($productWith)
-            ->withCount('variants')
-            ->where('status', 'published')
-            ->orderBy('created_at', 'desc')
-            ->limit(8)
-            ->get()
-            ->map($formatProduct);
-
-        $springFlingProducts = collect($springFlingProducts)->map($formatProduct)->filter()->values();
-        $brandSectionProducts = collect($brandSectionProducts)->map($formatProduct)->filter()->values();
-        $viralPick = $formatProduct($viralPick);
-
-        // Fetch Popular Products
-        $popularProducts = Product::with($productWith)
-            ->withCount('variants')
-            ->where('status', 'published')
-            ->orderBy('review_count', 'desc')
-            ->limit(6)
-            ->get()
-            ->map($formatProduct);
-            
-        // Fetch Exclusive Deals (Products with highest absolute discount amount)
-        $exclusiveDeals = Product::with($productWith)
-            ->withCount('variants')
-            ->where('status', 'published')
-            ->where('price', '>', 0)
-            ->where(function($query) {
-                $query->whereColumn('original_price', '>', 'price')
-                      ->orWhere(function($q) {
-                          $q->whereNotNull('sale_price')
-                            ->where('sale_price', '>', 0)
-                            ->whereColumn('price', '>', 'sale_price');
-                      });
-            })
-            ->orderByRaw('CASE 
-                WHEN original_price > price THEN (original_price - price) 
-                WHEN price > sale_price AND sale_price > 0 THEN (price - sale_price) 
-                ELSE 0 END DESC')
-            ->limit(6)
-            ->get()
-            ->map($formatProduct);
-
-        // Fetch Global Configs for Footer/PreFooter 
-        $preFooterConfig = SiteSetting::getValue('home_pre_footer', [
-            'title' => 'Shop with Ease: The Ultimate Shopping Experience',
-            'image' => null,
-            'features' => [
-                ['text' => 'Enjoy free shipping on all eligible orders!', 'icon_type' => 'shipping'],
-                ['text' => 'Quality support with 24/7 online assistance!', 'icon_type' => 'support'],
-                ['text' => 'Hassle-free returns & refunds within 30 days!', 'icon_type' => 'returns'],
-                ['text' => 'Special discounts when you shop online!', 'icon_type' => 'gift'],
-            ]
-        ]);
-
-        $footerConfig = SiteSetting::getValue('site_footer', [
-            'brand_name' => '',
-            'tagline' => '',
-            'phone' => '',
-            'email' => '',
-            'website' => '',
-            'copyright' => '',
-            'socials' => [
-                'facebook' => '',
-                'pinterest' => '',
-                'linkedin' => '',
-                'twitter' => ''
-            ],
-            'quick_links' => [],
-            'customer_services' => []
-        ]);
-
-        $siteNavigation = SiteSetting::getValue('site_navigation', []);
-        $siteLogo = SiteSetting::getValue('site_logo', null);
-
-        return [
-                'site_navigation' => $siteNavigation,
-                'site_logo' => $siteLogo,
-                'settings' => [
-                    'pre_footer' => $preFooterConfig,
-                    'footer' => $footerConfig
-                ],
-                'sections' => [
-                    'hero' => $hero,
-                    'spring_fling' => $springFlingConfig,
-                    'spring_fling_products' => $springFlingProducts,
-                    'trends' => $trendsConfig,
-                    'brands' => $brands,
-                    'brand_section' => [
-                        'title' => $brandSectionConfig['title'],
-                        'brands' => $brands,
-                        'products' => $brandSectionProducts
-                    ],
-                    'viral_pick' => $viralPick,
-                    'browsing_history' => collect($recommender->forUser(
-                        $userId,
-                        $sessionId,
-                        [],
-                        [],
-                        12
-                    ))->map($formatProduct)->values()
-                ],
-                'categories' => $featuredCategories,
-                'carousel_categories' => $carouselCategories,
-                'products' => [
-                    'new_arrivals' => $newArrivals,
-                    'deal_of_the_day' => $dealOfTheDay,
-                    'popular' => $popularProducts,
-                    'on_sale' => $dealOfTheDay->take(6),
-                    'exclusive_deals' => $exclusiveDeals,
-                    'recommended_for_you' => collect($recommender->forUser(
-                        $userId,
-                        $sessionId,
-                        [],
-                        [],
-                        12
-                    ))->map($formatProduct)->values(),
-                ]
-        ];
     }
 }

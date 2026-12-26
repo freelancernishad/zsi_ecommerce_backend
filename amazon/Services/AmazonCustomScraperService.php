@@ -5,6 +5,7 @@ namespace Amazon\Services;
 use App\Models\Product;
 use App\Models\ProductVariant;
 use App\Support\SyncClock;
+use App\Support\SyncPriceRule;
 use Exception;
 use GuzzleHttp\Client;
 use GuzzleHttp\Exception\ConnectException;
@@ -289,7 +290,10 @@ class AmazonCustomScraperService
             $query['fresh'] = 'true';
         }
 
-        return $this->requestGet('/products/details', $query, 35, 2);
+        $raw = $this->requestGet('/products/details', $query, 35, 2);
+        $raw['country'] ??= $query['country'] ?? null;
+
+        return $raw;
     }
 
     /**
@@ -343,6 +347,7 @@ class AmazonCustomScraperService
 
         $timeout = $includeVariationPrices ? $this->getTimeout() : max(30, min(45, $this->getTimeout()));
         $raw = $this->requestGet('/products/full', $query, $timeout, 2);
+        $raw['country'] ??= $query['country'] ?? null;
 
         if ($useCache) {
             Cache::put($cacheKey, $raw, now()->addHours(6));
@@ -1159,7 +1164,7 @@ class AmazonCustomScraperService
             : null;
         $listPriceRaw = $raw['pricing_summary']['list_price'] ?? $raw['price']['list_price'] ?? null;
         $listPrice = (is_numeric($listPriceRaw) && (float) $listPriceRaw > 0) ? round((float) $listPriceRaw, 2) : 0.0;
-        $currency = (string) ($raw['pricing_summary']['currency'] ?? $raw['price']['currency'] ?? 'USD');
+        $currency = $this->rowCurrency($raw) ?? 'USD';
 
         $stockSummary = is_array($raw['stock_summary'] ?? null) ? $raw['stock_summary'] : [];
         $availability = is_array($raw['availability'] ?? null) ? $raw['availability'] : [];
@@ -1581,6 +1586,18 @@ class AmazonCustomScraperService
         return implode("\n", $parts);
     }
 
+    /** Currency the API names; else that of the site or country, where one other than the store's own counts first. */
+    private function rowCurrency(array $raw, ?string $country = null): ?string
+    {
+        return AmazonMarketplace::currencyCode($raw['pricing_summary']['currency'] ?? null)
+            ?? AmazonMarketplace::currencyCode($raw['price']['currency'] ?? null)
+            ?? AmazonMarketplace::currencyCode($raw['currency'] ?? null)
+            ?? collect([
+                AmazonMarketplace::currencyForUrl($raw['link'] ?? null),
+                AmazonMarketplace::currencyForCountry($raw['country'] ?? null) ?? AmazonMarketplace::currencyForCountry($country),
+            ])->filter()->sortBy(fn (string $c) => $c === AmazonMarketplace::storeCurrency())->first();
+    }
+
     /**
      * Import a single product into the local database using GET /products/full
      * (or an already-normalized preview payload).
@@ -1603,6 +1620,7 @@ class AmazonCustomScraperService
 
         if ($prefetchedNormalized !== null && !empty($prefetchedNormalized['title'])) {
             $normalized = $prefetchedNormalized;
+            $normalized['currency'] ??= AmazonMarketplace::currencyForCountry($normalized['country'] ?? $options['country'] ?? null);
         } else {
             $raw = $this->fetchFullProduct($productOrAsin, $options['country'] ?? 'US', [
                 'postal_code' => $options['postal_code'] ?? null,
@@ -1613,6 +1631,8 @@ class AmazonCustomScraperService
             ]);
             $normalized = $this->normalizeFullProduct($raw, $defaultStock);
         }
+
+        AmazonMarketplace::assertStoreCurrency(AmazonMarketplace::currencyCode($normalized['currency'] ?? null));
 
         // Apply "No Direct Buy Box" unavailability rules & per-variant overrides
         if (!empty($normalized['variants']) && is_array($normalized['variants'])) {
@@ -1965,9 +1985,17 @@ class AmazonCustomScraperService
             ];
         }
 
+        AmazonMarketplace::assertStoreCurrency(AmazonMarketplace::currencyForCountry($country ?: 'US'));
+
         $bulk = $this->fetchPriceStock($targetAsins, $country, array_merge($options, [
             'fresh' => true,
         ]));
+        // Before the first save, so a refusal leaves every product as it was.
+        foreach ($bulk['results'] as $raw) {
+            if (is_array($raw) && empty($raw['error'])) {
+                AmazonMarketplace::assertStoreCurrency($this->rowCurrency($raw, $country));
+            }
+        }
         $now = SyncClock::nowForDb();
 
         $updatedProducts = 0;
@@ -2008,6 +2036,7 @@ class AmazonCustomScraperService
             }
 
             if ($product) {
+                $priceRule = SyncPriceRule::startForAmazon($product, [$asin => (float) $costPrice], (float) $costPrice);
                 $markupType = $product->sync_markup_type ?: 'percentage';
                 $markupValue = (float) ($product->sync_markup_value ?? 0);
                 $newStock = !$isInStock
@@ -2024,6 +2053,7 @@ class AmazonCustomScraperService
                         ? round(max(0.01, $costPrice + $markupValue), 2)
                         : round(max(0.01, $costPrice * (1 + ($markupValue / 100))), 2);
 
+                    $salePrice = $priceRule->check((float) $product->price, $salePrice, $costPrice, $asin);
                     $listCost = (float) ($raw['pricing_summary']['list_price'] ?? $raw['price']['list_price'] ?? 0);
                     $originalPrice = ($listCost > $costPrice)
                         ? ($markupType === 'fixed'
@@ -2038,7 +2068,10 @@ class AmazonCustomScraperService
                     $skippedNoPrice++;
                 }
 
-                $product->update($updateData);
+                $product->fill($updateData);
+                $priceRule->dropSaleBelowCost($product, 'sale_price', (float) $costPrice, $asin);
+                $priceRule->finish();
+                $product->save();
                 $updatedProducts++;
 
                 $syncedItems[] = [
@@ -2054,7 +2087,8 @@ class AmazonCustomScraperService
             }
 
             if ($variant) {
-                $parent = $variant->product;
+                $parent = $variant->product()->first();
+                $priceRule = $parent ? SyncPriceRule::startForAmazon($parent, [$asin => (float) $costPrice], 0.0) : null;
                 $markupType = $parent?->sync_markup_type ?: 'percentage';
                 $markupValue = (float) ($parent?->sync_markup_value ?? 0);
                 $vStock = !$isInStock
@@ -2070,10 +2104,16 @@ class AmazonCustomScraperService
                     $vUpdate['price'] = $markupType === 'fixed'
                         ? round(max(0.01, $costPrice + $markupValue), 2)
                         : round(max(0.01, $costPrice * (1 + ($markupValue / 100))), 2);
+                    if ($priceRule) {
+                        $vUpdate['price'] = $priceRule->check((float) $variant->price, $vUpdate['price'], $costPrice, $asin);
+                    }
                 }
 
-                $variant->update($vUpdate);
+                $variant->fill($vUpdate);
+                $priceRule?->dropSaleBelowCost($variant, 'discount_price', (float) $costPrice, $asin);
+                $variant->save();
                 if ($parent) {
+                    $priceRule->finish();
                     $parent->update(['amazon_synced_at' => $now]);
                     $parent->syncLowestVariantPrice();
                 }

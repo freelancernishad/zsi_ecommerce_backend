@@ -45,7 +45,7 @@ class OrderConfirmationMail extends Mailable
 
         $baseStoreUrl = rtrim($this->storeUrl !== '' ? $this->storeUrl : (string) config('app.url'), '/');
         $cleanOrderNumber = ltrim(trim((string) $order->order_number), '#');
-        $this->trackOrderUrl = $baseStoreUrl . '/track-order?order_number=' . urlencode($cleanOrderNumber) . '&email=' . urlencode((string) ($order->shipping_email ?? ''));
+        $this->trackOrderUrl = $baseStoreUrl . '/track-order?order_number=' . urlencode($cleanOrderNumber) . '#email=' . urlencode((string) ($order->shipping_email ?? ''));
         $this->myOrdersUrl = $baseStoreUrl . '/my-account/orders';
     }
 

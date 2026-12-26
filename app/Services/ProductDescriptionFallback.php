@@ -3,7 +3,7 @@ namespace App\Services;
 use Illuminate\Support\Str;
 class ProductDescriptionFallback {
     public static function ensure(string $title, ?string $description, array $facts = []): string {
-        $description = HtmlSanitizer::clean((string) $description);
+        $description = HtmlSanitizer::clean((string) $description, $title);
         if (self::textLength($description) >= 30) return $description;
         $title = trim(strip_tags($title));
         $factText = collect($facts)->map(fn ($f) => trim(strip_tags((string) $f)))

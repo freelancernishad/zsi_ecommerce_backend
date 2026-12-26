@@ -96,7 +96,7 @@ class TenantSitemapService
                 $candidate = rtrim(trim($explicit), '/');
                 $host = strtolower((string) parse_url($candidate, PHP_URL_HOST));
                 $allowed = [];
-                foreach ([$this->getConfiguredStoreUrl(), env('FRONTEND_URL')] as $u) {
+                foreach ([$this->getConfiguredStoreUrl(), config('app.frontend_url')] as $u) {
                     if (is_string($u) && parse_url($u, PHP_URL_HOST)) $allowed[] = strtolower((string) parse_url($u, PHP_URL_HOST));
                 }
                 $tenantDomain = TenantDatabaseManager::currentTenantDomain($request);
@@ -132,11 +132,10 @@ class TenantSitemapService
                 return 'http://localhost:3001';
             }
 
-            if ($cleanHost === 'ecommerce-admin-zsi.vercel.app') {
-                return 'https://goldenmarkstore.com';
+            // A Vercel address is the admin panel, never the shop.
+            if (!str_ends_with($cleanHost, '.vercel.app')) {
+                return 'https://' . $cleanHost;
             }
-
-            return 'https://' . $cleanHost;
         }
 
         // 3. Configured store URL in tenant site_settings
@@ -145,7 +144,7 @@ class TenantSitemapService
             return $configured;
         }
 
-        return rtrim((string) env('FRONTEND_URL', 'https://goldenmarkstore.com'), '/');
+        return rtrim((string) (config('app.frontend_url') ?: config('app.url')), '/');
     }
 
     private function getConfiguredStoreUrl(): ?string
@@ -508,8 +507,8 @@ class TenantSitemapService
                     ->where(fn ($q) => $q->whereIn('status',['active','1',1])->orWhereNull('status'))->count() : 0,
                 'products' => Schema::hasTable('products') ? Product::whereNotNull('slug')->where('slug','!=','')
                     ->whereIn('status',['active','published','1',1])->count() : 0,
-                'blog' => Schema::hasTable('blog_posts') ? BlogPost::whereNotNull('slug')->where('slug','!=','')
-                    ->whereIn('status',['published','active','1',1])->count() : 0,
+                'blog' => Schema::hasTable('blog_posts') ? BlogPost::live()->whereNotNull('slug')->where('slug','!=','')
+                    ->count() : 0,
                 'policies' => Schema::hasTable('pages') ? Page::whereNotNull('slug')->where('slug','!=','')
                     ->where(fn ($q) => $q->whereIn('status',['published','active','1',1])->orWhereNull('status'))->count() : 0,
                 default => 0,
@@ -645,16 +644,10 @@ class TenantSitemapService
         }
 
         if ($sectionId === 'blog' && Schema::hasTable('blog_posts')) {
-            $posts = BlogPost::query()
+            $posts = BlogPost::live()
                 ->select(['id', 'title', 'slug', 'updated_at', 'published_at'])
                 ->whereNotNull('slug')
                 ->where('slug', '!=', '')
-                ->where(function ($q) {
-                    $q->where('status', 'published')
-                      ->orWhere('status', 'active')
-                      ->orWhere('status', '1')
-                      ->orWhere('status', 1);
-                })
                 ->orderByDesc('published_at')
                 ->orderByDesc('updated_at')->orderBy('id')
                 ->offset($offset)->limit($limit)

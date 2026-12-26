@@ -96,20 +96,21 @@ class VerificationController extends Controller
             return response()->json(['error' => 'Invalid or expired OTP'], 400);
         }
 
-        $attemptKey = 'verify_otp_attempts:' . strtolower((string) $user->email);
-        $attempts = (int) \Illuminate\Support\Facades\Cache::get($attemptKey, 0);
-        if ($attempts >= 5) {
+        if (!\App\Support\OtpLimiter::mayGuess('email_verification', $user->email)) {
+            return response()->json(['error' => 'Too many invalid attempts. Please try again later.'], 429);
+        }
+
+        if (!Hash::check($request->otp, $user->otp) && \App\Support\OtpLimiter::wrong('email_verification', $user->email)) {
             $user->otp = null;
             $user->otp_expires_at = null;
             $user->otp_purpose = null;
             $user->save();
-            \Illuminate\Support\Facades\Cache::forget($attemptKey);
             return response()->json(['error' => 'Too many invalid attempts. Please request a new OTP.'], 429);
         }
 
         // Check if the provided OTP matches the stored OTP
         if (Hash::check($request->otp, $user->otp)) {
-            \Illuminate\Support\Facades\Cache::forget($attemptKey);
+            \App\Support\OtpLimiter::right('email_verification', $user->email);
             // One-time: burn the OTP in every branch (already-verified too),
             // so it can never be replayed as a login code.
             $user->otp = null;
@@ -167,7 +168,6 @@ class VerificationController extends Controller
             ], 200), 'user_token', $token, AuthCookie::userMinutes());
         }
 
-        \Illuminate\Support\Facades\Cache::put($attemptKey, $attempts + 1, now()->addMinutes(15));
         return response()->json(['error' => 'Invalid OTP'], 400);
     }
 
@@ -192,7 +192,7 @@ class VerificationController extends Controller
 
         // Build the new verification URL — always force store host (#61b)
         $branding = \App\Providers\AppServiceProvider::resolveEmailBranding();
-        $storeUrl = rtrim((string) ($branding['storeUrl'] ?? config('app.frontend_url', 'http://localhost:3000')), '/');
+        $storeUrl = rtrim((string) ($branding['storeUrl'] ?? (config('app.frontend_url') ?: 'http://localhost:3000')), '/');
         $verify_url = $storeUrl . \App\Support\SafeUrl::safePath($request->verify_url);
 
         // Resend the verification email
@@ -210,6 +210,10 @@ class VerificationController extends Controller
             ? User::find($AuthUser->id)
             : User::where('email', strtolower(trim((string) $request->input('email'))))->first();
         if (!$user || $user->hasVerifiedEmail()) {
+            return response()->json(['message' => 'If an account exists with that email and is not verified, a new OTP has been sent.'], 200);
+        }
+
+        if (!\App\Support\OtpLimiter::mayIssue('email_verification', $user->email)) {
             return response()->json(['message' => 'If an account exists with that email and is not verified, a new OTP has been sent.'], 200);
         }
 

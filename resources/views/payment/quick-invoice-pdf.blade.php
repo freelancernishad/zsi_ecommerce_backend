@@ -260,7 +260,7 @@
             </td>
             <td class="thanks-note">
                 Thank you for your business!<br>
-                GoldenMark Store Official Receipt
+                {{ \App\Services\PageSeoSyncService::resolveTenantBranding()['storeName'] }} Official Receipt
             </td>
         </tr>
     </table>

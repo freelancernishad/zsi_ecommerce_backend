@@ -83,6 +83,7 @@ class SecurityAndRegressionFixesTest extends TestCase
             $table->string('name');
             $table->string('email')->unique();
             $table->string('password');
+            $table->string('role')->nullable();
             $table->timestamp('email_verified_at')->nullable();
             $table->string('otp')->nullable();
             $table->timestamp('otp_expires_at')->nullable();
@@ -265,6 +266,7 @@ class SecurityAndRegressionFixesTest extends TestCase
             $table->decimal('tax_rate', 8, 4)->default(0);
             $table->json('tax_details')->nullable();
             $table->decimal('shipping_cost', 10, 2)->default(0);
+            $table->decimal('payment_fee', 10, 2)->default(0);
             $table->decimal('total', 10, 2)->default(0);
             $table->string('status')->default('pending');
             $table->string('delivery_status')->nullable();
@@ -385,7 +387,8 @@ class SecurityAndRegressionFixesTest extends TestCase
         // Invalid signature -> 401
         $badSigReq = Request::create('/api/payment/zsipay/webhook', 'POST', [], [], [], [
             'CONTENT_TYPE' => 'application/json',
-            'HTTP_X_ZSI_SIGNATURE' => 'deadbeef',
+            'HTTP_ZSI_PAY_WEBHOOK_TIMESTAMP' => (string) now()->getTimestampMs(),
+            'HTTP_ZSI_PAY_WEBHOOK_SIGNATURE' => 'deadbeef',
         ], $rawBody);
         $this->assertSame(401, $controller->webhook($badSigReq)->getStatusCode());
 
@@ -393,10 +396,12 @@ class SecurityAndRegressionFixesTest extends TestCase
         $this->assertSame('pending', $order->payment_status);
 
         // Valid signature -> 200 and order marked paid
-        $validSig = hash_hmac('sha256', $rawBody, $secret);
+        $timestamp = (string) now()->getTimestampMs();
+        $validSig = hash_hmac('sha256', $timestamp . '.' . $rawBody, $secret);
         $goodReq = Request::create('/api/payment/zsipay/webhook', 'POST', [], [], [], [
             'CONTENT_TYPE' => 'application/json',
-            'HTTP_X_ZSI_SIGNATURE' => 'sha256=' . $validSig,
+            'HTTP_ZSI_PAY_WEBHOOK_TIMESTAMP' => $timestamp,
+            'HTTP_ZSI_PAY_WEBHOOK_SIGNATURE' => $validSig,
         ], $rawBody);
         $this->assertSame(200, $controller->webhook($goodReq)->getStatusCode());
 
@@ -438,6 +443,7 @@ class SecurityAndRegressionFixesTest extends TestCase
             'name' => 'Admin',
             'email' => 'admin@example.com',
             'password' => Hash::make('Password123!'),
+            'role' => 'super_admin',
         ]);
         $token = JWTAuth::customClaims([
             'guard' => 'admin',

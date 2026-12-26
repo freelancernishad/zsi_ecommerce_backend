@@ -122,6 +122,9 @@ return [
         'name' => env('MAIL_FROM_NAME', 'Example'),
     ],
 
+    // Contact messages and account deletion requests go here (empty = the "from" address).
+    'admin_address' => env('ADMIN_EMAIL'),
+
     'fallback' => [
         'mailer' => env('DEFAULT_MAIL_MAILER', 'smtp'),
         'host' => env('DEFAULT_MAIL_HOST', 'mail.privateemail.com'),

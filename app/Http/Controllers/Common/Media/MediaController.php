@@ -3,7 +3,8 @@
 namespace App\Http\Controllers\Common\Media;
 
 
-use Illuminate\Support\Str;
+use App\Support\UploadType;
+use App\Support\SafeRemoteImage;
 use Illuminate\Http\Request;
 use App\Models\Media\MediaFile;
 use App\Helpers\HelpersFunctions;
@@ -11,7 +12,6 @@ use Tymon\JWTAuth\Facades\JWTAuth;
 use Illuminate\Support\Facades\Log;
 use App\Http\Controllers\Controller;
 use Illuminate\Support\Facades\Auth;
-use Illuminate\Support\Facades\Http;
 use App\Models\Media\MediaFileVersion;
 use Illuminate\Support\Facades\Storage;
 use App\Http\Resources\MediaFileResource;
@@ -85,22 +85,23 @@ public function index(Request $request)
     // Sorting
     if ($request->filled('sort_by') && in_array($request->sort_by, ['name', 'size', 'dimensions'])) {
         $sortBy = $request->sort_by;
+        $direction = $request->input('sort_order') === 'desc' ? 'desc' : 'asc';
 
         if ($sortBy === 'name') {
-            $query->orderBy('name', $request->input('sort_order', 'asc'));
+            $query->orderBy('name', $direction);
         } else {
             // Sorting by size or dimensions from original version
             $query->join('media_file_versions as v', function ($join) {
                 $join->on('media_files.id', '=', 'v.media_file_id');
             });
 
-            $query->orderBy('v.' . $sortBy, $request->input('sort_order', 'asc'))
+            $query->orderBy('v.' . $sortBy, $direction)
                   ->select('media_files.*');
         }
     }
 
     // Dynamic per_page, default 20
-    $perPage = $request->input('per_page', 20);
+    $perPage = max(1, min(100, (int) $request->input('per_page', 20)));
     $mediaFiles = $query->paginate($perPage);
 
     if($request->res=='v2'){
@@ -154,74 +155,40 @@ public function show($id)
     // Determine file source
     if ($request->hasFile('file')) {
         $file = $request->file('file');
-        $extension = strtolower($file->getClientOriginalExtension());
         $originalName = pathinfo($file->getClientOriginalName(), PATHINFO_FILENAME);
     } else {
-        // Handle remote file with SSRF protection
-        $parsedUrl = parse_url((string) $request->file_url);
-        $scheme = strtolower($parsedUrl['scheme'] ?? '');
-        $host = $parsedUrl['host'] ?? '';
-
-        if (!in_array($scheme, ['http', 'https'], true) || $host === '') {
-            return response()->json(['message' => 'Invalid URL scheme or host'], 422);
+        // SafeRemoteImage refuses private addresses, too large files and everything that is not a picture.
+        try {
+            $remote = app(SafeRemoteImage::class)->fetch((string) $request->file_url, 10 * 1024 * 1024, 10);
+        } catch (\Throwable $e) {
+            $remote = null;
+        }
+        if ($remote === null) {
+            return response()->json(['message' => 'No picture could be loaded from this address.'], 422);
         }
 
-        // Resolve IPv4 + IPv6 and reject any private/reserved addresses (#42)
-        $resolvedIps = [];
-        foreach ((dns_get_record($host, DNS_A + DNS_AAAA) ?: []) as $record) {
-            if (!empty($record['ip']))   $resolvedIps[] = $record['ip'];
-            if (!empty($record['ipv6'])) $resolvedIps[] = $record['ipv6'];
-        }
-        if (filter_var($host, FILTER_VALIDATE_IP)) {
-            $resolvedIps[] = $host;
-        }
-        $resolvedIps = array_values(array_unique($resolvedIps));
-        if (empty($resolvedIps)) {
-            return response()->json(['message' => 'Could not resolve remote host'], 422);
-        }
-        foreach ($resolvedIps as $ip) {
-            if (!filter_var($ip, FILTER_VALIDATE_IP, FILTER_FLAG_NO_PRIV_RANGE | FILTER_FLAG_NO_RES_RANGE)) {
-                return response()->json(['message' => 'Remote URL resolves to a restricted network address'], 422);
-            }
-        }
-
-        // Pin resolved IP to prevent DNS rebinding (TOCTOU) (#42)
-        $port = $parsedUrl['port'] ?? ($scheme === 'https' ? 443 : 80);
-        $pinnedIp = $resolvedIps[0];
-        $response = Http::timeout(10)->withOptions([
-            'allow_redirects' => false,
-            'curl' => [
-                CURLOPT_RESOLVE => [strtolower($host) . ':' . $port . ':' . $pinnedIp],
-            ],
-        ])->get($request->file_url);
-
-        if (!$response->successful()) {
-            return response()->json(['message' => 'Failed to fetch image from URL'], 400);
-        }
-
-        // Guess extension from content-type
-        $contentType = $response->header('Content-Type');
-        $extension = match ($contentType) {
-            'image/jpeg' => 'jpg',
-            'image/png' => 'png',
-            'image/webp' => 'webp',
-            default => 'jpg',
-        };
-
-        $originalName = pathinfo(parse_url($request->file_url, PHP_URL_PATH), PATHINFO_FILENAME);
-        $tempPath = storage_path('app/temp_' . Str::random(10) . '.' . $extension);
-        file_put_contents($tempPath, $response->body());
-
-        // Create UploadedFile instance from temp file
-        $file = new \Illuminate\Http\UploadedFile(
-            $tempPath,
-            basename($tempPath),
-            $contentType,
-            null,
-            true
-        );
+        $originalName = pathinfo((string) parse_url($request->file_url, PHP_URL_PATH), PATHINFO_FILENAME);
+        $tempPath = tempnam(sys_get_temp_dir(), 'media');
+        file_put_contents($tempPath, $remote['bytes']);
+        $file = new \Illuminate\Http\UploadedFile($tempPath, basename($tempPath), $remote['mime'], null, true);
     }
 
+    try {
+        $extension = UploadType::IMAGES[$file->getMimeType()] ?? null;
+        if ($extension === null || !SafeRemoteImage::fitsPixelLimit((string) $file->getContent())) {
+            return response()->json(['message' => 'Please use a JPG, PNG, WebP or GIF picture of a normal size.'], 422);
+        }
+
+        return $this->storeMedia($file, $extension, (string) $originalName);
+    } finally {
+        if (isset($tempPath)) {
+            @unlink($tempPath);
+        }
+    }
+}
+
+private function storeMedia(\Illuminate\Http\UploadedFile $file, string $extension, string $originalName)
+{
     $filename = uniqid() . '.' . $extension;
 
     // Track old uploader fields
@@ -308,11 +275,6 @@ public function show($id)
             'type' => $file->getMimeType(),
             'dimensions' => $width . 'x' . $height,
         ]);
-    }
-
-    // Clean up temp file if URL used
-    if (isset($tempPath)) {
-        @unlink($tempPath);
     }
 
     $media->load('versions');

@@ -757,7 +757,7 @@ class ProductController extends Controller
             $product = Product::create([
                 'name'                  => $request->name,
                 'slug'                  => Str::slug($request->name) . '-' . time(),
-                'description'           => \App\Services\HtmlSanitizer::clean($request->description),
+                'description'           => \App\Services\HtmlSanitizer::clean($request->description, $request->name),
                 'short_description'      => \App\Services\HtmlSanitizer::clean($request->short_description),
                 'price'                 => $request->price,
                 'sale_price'            => $request->sale_price,
@@ -848,6 +848,10 @@ class ProductController extends Controller
             'quantity' => 'nullable|integer|min:0',
             'stock_quantity' => 'nullable|integer|min:0',
             'images.*' => 'nullable|image|mimes:jpeg,png,jpg,webp|max:2048',
+            'deleted_image_ids' => 'nullable|array|max:200',
+            'deleted_image_ids.*' => 'integer',
+            'primary_image_id' => 'nullable|integer',
+            'primary_new_image' => 'nullable|integer|min:0',
             'variant_images.*' => 'nullable|image|mimes:jpeg,png,jpg,webp,gif|max:4096',
             'variant_combinations.*.image_file' => 'nullable|image|mimes:jpeg,png,jpg,webp,gif|max:4096',
         ]);
@@ -864,20 +868,25 @@ class ProductController extends Controller
         return DB::transaction(function () use ($request, $product) {
             $data = $request->except([
                 'images',
+                'deleted_image_ids',
+                'primary_image_id',
+                'primary_new_image',
                 'variant_combinations',
                 'variant_combinations_json',
                 'variant_images',
                 'sync_variants',
                 'variant_options',
                 'size_guide',
-                // Sync-owned stamp; never settable from an admin payload.
+                // Sync-owned stamps; never settable from an admin payload.
+                'keep_offline',
+                'sync_hidden_at',
                 'supplier_unavailable_at',
                 'supplier_unavailable_supplier',
                 'supplier_unavailable_reason',
             ]);
 
             foreach (['description','short_description','shipping_policy','return_policy'] as $richField) {
-                if (array_key_exists($richField, $data)) $data[$richField] = \App\Services\HtmlSanitizer::clean($data[$richField]);
+                if (array_key_exists($richField, $data)) $data[$richField] = \App\Services\HtmlSanitizer::clean($data[$richField], $richField === 'description' ? (string) ($data['name'] ?? $product->name) : null);
             }
             if (!array_key_exists('status', $data) || $data['status'] === '' || $data['status'] === null) {
                 unset($data['status']); // preserve existing (incl. draft)
@@ -929,6 +938,16 @@ class ProductController extends Controller
 
             $product->update($data);
 
+            // "Save to Draft" on a product that a sync has already hidden: the status does not change,
+            // but from now on the admin keeps it offline and no sync may publish it again.
+            if ($request->boolean('keep_offline') && $newStatus !== 'published') {
+                if (Product::hasSyncHiddenColumn()) {
+                    $product->sync_hidden_at = null;
+                }
+                $product->save();
+                $product->clearSupplierUnavailable();
+            }
+
             // Manual republish overrides a supplier-unavailable stamp.
             if ($newStatus === 'published' && !empty($product->supplier_unavailable_at)) {
                 $product->clearSupplierUnavailable();
@@ -942,20 +961,7 @@ class ProductController extends Controller
                 }
             }
 
-            // Handle Images (Append new ones)
-            // If the user wants to delete images, we need a separate API endpoint or a deleted_images array
-            if ($request->hasFile('images')) {
-                // If appending, we just add them. If replacing, we'd delete old ones first. 
-                // Let's assume we are appending for now. Unsetting primary if new primary is uploaded.
-                foreach ($request->file('images') as $index => $image) {
-                    $path = $this->fileUploadService->uploadFileToS3($image, 'products/images');
-                    ProductImage::create([
-                        'product_id' => $product->id,
-                        'image_path' => $path,
-                        'is_primary' => $product->images()->count() === 0 && $index === 0,
-                    ]);
-                }
-            }
+            $this->syncImages($request, $product);
 
             // Handle Dynamic / Nested Variant Combinations using shared import-grade sync logic
             if ($variantInput !== null) {
@@ -992,6 +998,37 @@ class ProductController extends Controller
 
             return response()->json(['status' => 'success', 'data' => $this->revealProductForAdmin($product->load(['images', 'variants', 'categories']))]);
         });
+    }
+
+    /** Removes, adds and chooses the main photo. Ids of other products are ignored. */
+    private function syncImages(Request $request, Product $product): void
+    {
+        $deleted = (array) $request->input('deleted_image_ids', []);
+        if ($deleted) {
+            $product->images()->whereIn('id', $deleted)->delete();
+        }
+
+        $primaryId = $request->filled('primary_image_id')
+            ? $product->images()->whereKey($request->input('primary_image_id'))->value('id')
+            : null;
+
+        foreach ((array) $request->file('images', []) as $index => $image) {
+            $created = ProductImage::create([
+                'product_id' => $product->id,
+                'image_path' => $this->fileUploadService->uploadFileToS3($image, 'products/images'),
+                'is_primary' => false,
+            ]);
+            if ($request->filled('primary_new_image') && (int) $request->input('primary_new_image') === (int) $index) {
+                $primaryId = $created->id;
+            }
+        }
+
+        // A product with photos always has exactly one main photo.
+        $primaryId ??= $product->images()->orderByDesc('is_primary')->orderBy('id')->value('id');
+        if ($primaryId) {
+            $product->images()->whereKeyNot($primaryId)->where('is_primary', true)->update(['is_primary' => false]);
+            $product->images()->whereKey($primaryId)->update(['is_primary' => true]);
+        }
     }
 
     private function extractVariantSyncInput(Request $request): ?array
@@ -1165,9 +1202,20 @@ class ProductController extends Controller
                     $bulkUpdate['supplier_unavailable_supplier'] = null;
                     $bulkUpdate['supplier_unavailable_reason'] = null;
                 }
+                if (Product::hasSyncHiddenColumn()) {
+                    $bulkUpdate['sync_hidden_at'] = null;
+                }
                 Product::whereIn('id', $request->product_ids)->where('price', '>', 0)->update($bulkUpdate);
             } else {
-                Product::whereIn('id', $request->product_ids)->update(['status' => $request->status]);
+                // The admin takes the product offline: no stamp may let a later sync publish it again.
+                $bulkUpdate = ['status' => $request->status];
+                if (Product::hasSupplierUnavailableColumns()) {
+                    $bulkUpdate['supplier_unavailable_at'] = null;
+                }
+                if (Product::hasSyncHiddenColumn()) {
+                    $bulkUpdate['sync_hidden_at'] = null;
+                }
+                Product::whereIn('id', $request->product_ids)->update($bulkUpdate);
             }
         $this->clearHomePublicCache();
 

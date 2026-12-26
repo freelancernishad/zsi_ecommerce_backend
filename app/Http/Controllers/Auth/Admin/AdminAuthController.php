@@ -7,6 +7,7 @@ use App\Models\Admin;
 use App\Mail\VerifyEmail;
 use Illuminate\Support\Str;
 use App\Support\AuthCookie;
+use App\Support\LoginToken;
 use Illuminate\Http\Request;
 use App\Mail\OtpNotification;
 use Tymon\JWTAuth\Facades\JWTAuth;
@@ -39,6 +40,7 @@ public function register(AdminRegisterRequest $request)
 
     // Generate JWT token
     try {
+        JWTAuth::factory()->setTTL(LoginToken::minutes('admin'));
         $token = JWTAuth::customClaims([
             'guard' => 'admin',
             'tenant_db' => \App\Services\TenantDatabaseManager::currentDatabase(),
@@ -56,7 +58,7 @@ public function register(AdminRegisterRequest $request)
         $admin->email_verification_sent_at = now();
         $admin->save();
         $branding = \App\Providers\AppServiceProvider::resolveEmailBranding();
-        $storeUrl = rtrim((string) ($branding['storeUrl'] ?? config('app.frontend_url', 'http://localhost:3000')), '/');
+        $storeUrl = rtrim((string) ($branding['storeUrl'] ?? (config('app.frontend_url') ?: 'http://localhost:3000')), '/');
         $safeVerifyUrl = $storeUrl . \App\Support\SafeUrl::safePath((string) $request->verify_url);
         try {
             Mail::to($admin->email)->send(new VerifyEmail($admin, $safeVerifyUrl, $verificationToken));
@@ -87,7 +89,7 @@ public function register(AdminRegisterRequest $request)
         'admin' => [
             'email' => $admin->email,
             'name' => $admin->name,
-            'role' => $admin->role ?? 'super_admin',
+            'role' => $admin->roleName(),
             'email_verified' => !is_null($admin->email_verified_at),
         ],
         'message' => $emailMessage,
@@ -112,7 +114,7 @@ public function register(AdminRegisterRequest $request)
 
         try {
             // In JWT guard, attempt() returns the token string on success or false on failure.
-            if ($token = Auth::guard('admin')->claims([
+            if ($token = Auth::guard('admin')->setTTL(LoginToken::minutes('admin'))->claims([
                 'guard' => 'admin',
                 'tenant_db' => \App\Services\TenantDatabaseManager::currentDatabase(),
             ])->attempt($credentials)) {
@@ -123,7 +125,7 @@ public function register(AdminRegisterRequest $request)
                 $payload = [
                     'email' => $admin->email,
                     'name' => $admin->name,
-                    'role' => $admin->role ?? 'super_admin',
+                    'role' => $admin->roleName(),
                     'email_verified' => !is_null($admin->email_verified_at),
                 ];
 
@@ -150,7 +152,7 @@ public function register(AdminRegisterRequest $request)
      */
     public function me(Request $request)
     {
-        return response()->json(Auth::guard('admin')->user());
+        return LoginToken::renewCookie($request, response()->json(Auth::guard('admin')->user()), 'admin');
     }
 
     /**
@@ -185,14 +187,14 @@ public function register(AdminRegisterRequest $request)
     public function logout(Request $request)
     {
         try {
-            $token = JWTAuth::getToken();
-            if ($token) {
-                JWTAuth::invalidate($token);
-            }
-        } catch (JWTException $e) {
-            // Already invalid/expired/blacklisted — logout must still
-            // clear the cookie instead of trapping the user in the dashboard.
-            Log::warning('Admin logout token invalidation failed: ' . $e->getMessage());
+            LoginToken::end($request->bearerToken() ?? $request->cookie('admin_token'));
+        } catch (\Throwable $e) {
+            Log::error('Admin logout failed: ' . $e->getMessage());
+
+            return AuthCookie::detachAll(response()->json([
+                'success' => false,
+                'message' => 'You are signed out in this browser, but the login could not be ended on the server. Please try again.'
+            ], 500), 'admin_token');
         }
 
         return AuthCookie::detachAll(response()->json([
@@ -255,8 +257,7 @@ public function register(AdminRegisterRequest $request)
             if (!$token) {
                 return response()->json(['message' => 'Token not provided.'], 401);
             }
-            $payload = JWTAuth::manager()->setRefreshFlow()
-                ->decode(new \Tymon\JWTAuth\Token($token));
+            $payload = LoginToken::decodeForRefresh($token);
             $currentDb = \App\Services\TenantDatabaseManager::currentDatabase();
             if ($payload->get('guard') !== 'admin' || $payload->get('impersonation')
                 || !$payload->get('tenant_db') || ($currentDb && $payload->get('tenant_db') !== $currentDb)) {
@@ -265,7 +266,7 @@ public function register(AdminRegisterRequest $request)
                     'admin_token'
                 );
             }
-            $newToken = JWTAuth::setToken($token)->refresh();
+            $newToken = LoginToken::refresh($token, 'admin');
             return AuthCookie::attachFresh(
                 response()->json(['success' => true], 200),
                 'admin_token',
@@ -321,7 +322,7 @@ public function register(AdminRegisterRequest $request)
 
             return response()->json([
                 "message" => "Token is valid",
-                "role" => $admin->role ?? 'super_admin',
+                "role" => $admin->roleName(),
             ], 200);
         } catch (\Tymon\JWTAuth\Exceptions\TokenExpiredException $e) {
             return AuthCookie::detachAll(

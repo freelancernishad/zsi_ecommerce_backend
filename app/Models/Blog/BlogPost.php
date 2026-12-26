@@ -32,6 +32,21 @@ class BlogPost extends Model
     ];
 
     /**
+     * What the public may see: published posts, and scheduled posts whose date has come.
+     * The date is a day in the time zone of the store.
+     */
+    public function scopeLive($query)
+    {
+        $zone = \App\Models\SiteSetting::where('key', 'timezone')->value('value');
+        $tomorrow = now(in_array($zone, timezone_identifiers_list(), true) ? $zone : null)->addDay()->toDateString();
+
+        return $query->where(fn ($q) => $q
+            ->where(fn ($p) => $p->where('status', 'published')
+                ->where(fn ($d) => $d->whereNull('published_at')->orWhere('published_at', '<', $tomorrow)))
+            ->orWhere(fn ($p) => $p->where('status', 'scheduled')->where('published_at', '<', $tomorrow)));
+    }
+
+    /**
      * Many-to-many with BlogCategory
      */
     public function categories()

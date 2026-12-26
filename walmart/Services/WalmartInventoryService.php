@@ -7,6 +7,7 @@ use App\Models\Product;
 use App\Models\ProductImage;
 use App\Models\SiteSetting;
 use App\Services\InventorySyncService;
+use App\Support\SyncPriceRule;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
 use Throwable;
@@ -188,6 +189,13 @@ class WalmartInventoryService
                 $totalVariantStock = 0;
                 $minInStockPrice = null;
                 $minPrice = null;
+                $minInStockCost = 0.0;
+                $minCost = 0.0;
+                $priceRule = SyncPriceRule::start($product, $localVariants->map(fn ($v) => [
+                    'price' => (float) $v->price,
+                    'effective' => (float) $v->discount_price > 0 ? (float) $v->discount_price : (float) $v->price,
+                    'cost' => (float) ($dtoVariantsById[$v->walmart_variant_id]->price ?? 0),
+                ])->all());
 
                 foreach ($localVariants as $lVar) {
                     $oldVarStock = (int) ($lVar->stock ?? $lVar->available_quantity ?? 0);
@@ -208,6 +216,8 @@ class WalmartInventoryService
                         $priceDecreaseAction,
                         $walmartCfg
                     );
+                    $varCost = (float) ($matched?->price ?? 0);
+                    $newVarPrice = $priceRule->check($oldVarPrice, $newVarPrice, $varCost, (string) $lVar->combination_label);
 
                     if ($newVarStock !== $oldVarStock) {
                         $stockChanged = true;
@@ -219,6 +229,7 @@ class WalmartInventoryService
                     $lVar->stock = $newVarStock;
                     $lVar->available_quantity = $newVarStock;
                     $lVar->price = $newVarPrice;
+                    $priceRule->dropSaleBelowCost($lVar, 'discount_price', $varCost, (string) $lVar->combination_label);
                     if ($matched && !empty($matched->image)) {
                         $mImg = trim((string) $matched->image);
                         if (str_starts_with($mImg, 'https://') && ($lVar->image !== $mImg || empty($lVar->image))) {
@@ -228,10 +239,16 @@ class WalmartInventoryService
                     $lVar->save();
 
                     $totalVariantStock += $newVarStock;
-                    if ($newVarPrice > 0) {
-                        $minPrice = $minPrice === null ? $newVarPrice : min($minPrice, $newVarPrice);
-                        if ($newVarStock > 0) {
-                            $minInStockPrice = $minInStockPrice === null ? $newVarPrice : min($minInStockPrice, $newVarPrice);
+                    // The product shows the price and the cost of the same option.
+                    $effectivePrice = (float) $lVar->discount_price > 0 ? (float) $lVar->discount_price : $newVarPrice;
+                    if ($effectivePrice > 0) {
+                        if ($minPrice === null || $effectivePrice < $minPrice) {
+                            $minPrice = $effectivePrice;
+                            $minCost = $varCost;
+                        }
+                        if ($newVarStock > 0 && ($minInStockPrice === null || $effectivePrice < $minInStockPrice)) {
+                            $minInStockPrice = $effectivePrice;
+                            $minInStockCost = $varCost;
                         }
                     }
 
@@ -247,6 +264,10 @@ class WalmartInventoryService
 
                 $newStock = $totalVariantStock;
                 $newPrice = $minInStockPrice ?? $minPrice ?? $oldPrice;
+                $newCost = $minInStockPrice !== null ? $minInStockCost : $minCost;
+                if (abs($newPrice - $oldPrice) > 0.001) {
+                    $priceChanged = true;
+                }
             } else {
                 $newStock = $this->resolveSyncedStock(
                     $dto->stock,
@@ -254,6 +275,8 @@ class WalmartInventoryService
                     $oldStock,
                     (int) ($walmartCfg['default_stock'] ?? 0)
                 );
+                $newCost = (float) ($dto->price ?? 0);
+                $priceRule = SyncPriceRule::start($product, [], $newCost);
                 $newPrice = $this->resolveSyncedPrice(
                     $product,
                     $dto->price,
@@ -262,6 +285,7 @@ class WalmartInventoryService
                     $priceDecreaseAction,
                     $walmartCfg
                 );
+                $newPrice = $priceRule->check($oldPrice, $newPrice, $newCost, 'product');
 
                 if ($newStock !== $oldStock) {
                     $stockChanged = true;
@@ -278,6 +302,7 @@ class WalmartInventoryService
                     if ($newPrice > 0) {
                         $def->price = $newPrice;
                     }
+                    $priceRule->dropSaleBelowCost($def, 'discount_price', $newCost, 'Default');
                     $def->save();
                 }
             }
@@ -307,15 +332,8 @@ class WalmartInventoryService
             }
 
             $isOutOfStock = $newStock <= 0;
-            $newStatus = $oldStatus;
             $wasSupplierUnavailable = !empty($product->supplier_unavailable_at);
-            if ($isOutOfStock) {
-                $newStatus = $stockOutAction === 'unpublish_product'
-                    ? 'draft'
-                    : ($wasSupplierUnavailable ? 'published' : $oldStatus);
-            } elseif ($oldStatus === 'draft' && ($autoRestock || $wasSupplierUnavailable) && $newPrice > 0) {
-                $newStatus = 'published';
-            }
+            $newStatus = $product->statusAfterSync(!$isOutOfStock, $stockOutAction === 'unpublish_product', $autoRestock, $newPrice > 0);
             if ($wasSupplierUnavailable && Product::hasSupplierUnavailableColumns()) {
                 $product->supplier_unavailable_at = null;
                 $product->supplier_unavailable_supplier = null;
@@ -325,18 +343,20 @@ class WalmartInventoryService
             $product->stock_quantity = $newStock;
             if ($newPrice > 0) {
                 $product->price = $newPrice;
+                $priceRule->dropSaleBelowCost($product, 'sale_price', $newCost, 'product');
                 if ($product->sale_price === null && (float) ($product->original_price ?? 0) < $newPrice) {
                     $product->original_price = $newPrice;
                 }
             }
-            if ($dto->price !== null && $dto->price > 0) {
-                $product->cost_per_item = $dto->price;
+            if ($newCost > 0) {
+                $product->cost_per_item = $newCost;
             }
+            $priceNotes = $priceRule->finish();
             $product->status = $newStatus;
             $product->walmart_synced_at = now();
             $product->save();
 
-            $changesDetected = $stockChanged || $priceChanged || ($oldStatus !== $newStatus);
+            $changesDetected = $stockChanged || $priceChanged || $priceNotes !== [] || ($oldStatus !== $newStatus);
 
             InventorySyncLog::create([
                 'product_id' => $product->id,
@@ -358,7 +378,7 @@ class WalmartInventoryService
                     'stock_available' => $dto->stock !== null,
                     'price_available' => $dto->price !== null,
                     'variants' => $variantLogs,
-                ],
+                ] + $priceNotes,
             ]);
 
             return [

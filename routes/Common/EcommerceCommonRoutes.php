@@ -16,9 +16,9 @@ Route::prefix('ecommerce')->group(function () {
     Route::get('products/filters', [ProductController::class, 'getFilters']);
     Route::get('recommendations/for-you', [ProductController::class, 'recommendedForYou']);
     Route::get('products/{slug}/recommendations', [ProductController::class, 'recommendations']);
-    Route::get('products/{slug}/options', [ProductController::class, 'options']);
+    Route::get('products/{slug}/options', [ProductController::class, 'options'])->middleware('throttle:60,1');
     Route::get('products/{slug}', [ProductController::class, 'show']);
-    Route::post('products/{slug}/view-sync', [ProductController::class, 'syncOnDetailView']);
+    Route::post('products/{slug}/view-sync', [ProductController::class, 'syncOnDetailView'])->middleware('throttle:60,1');
     Route::get('products/{id}/reviews', [ReviewController::class, 'productReviews']);
     Route::post('reviews', [\App\Http\Controllers\Common\ReviewController::class, 'store'])->middleware(\App\Http\Middleware\AuthenticateUser::class);
     Route::get('my-reviews', [\App\Http\Controllers\Common\ReviewController::class, 'index'])->middleware(\App\Http\Middleware\AuthenticateUser::class);

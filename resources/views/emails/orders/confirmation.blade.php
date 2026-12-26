@@ -88,6 +88,12 @@
                 <td class="value">${{ number_format((float) $order->tax, 2) }}</td>
             </tr>
             @endif
+            @if((float) $order->payment_fee > 0)
+            <tr>
+                <td class="label">Cash on Delivery fee</td>
+                <td class="value">${{ number_format((float) $order->payment_fee, 2) }}</td>
+            </tr>
+            @endif
             <tr style="border-top: 1px solid #e2e8f0;">
                 <td class="label" style="padding-top: 12px; font-size: 15px; color: #0f172a;">Total</td>
                 <td class="value" style="padding-top: 12px; font-size: 18px; color: #2b59ff;">${{ number_format((float) $order->total, 2) }}</td>

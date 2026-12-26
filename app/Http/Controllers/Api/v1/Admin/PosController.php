@@ -322,6 +322,60 @@ class PosController extends Controller
         ]);
     }
 
+    /** Tax and total of the cart on the till, before it is paid. Nothing is saved. */
+    public function taxPreview(Request $request)
+    {
+        $data = $request->validate([
+            'items' => 'required|array|min:1|max:200',
+            'items.*.product_id' => 'required|integer|min:1',
+            'items.*.variant_id' => 'nullable|integer|min:0',
+            'items.*.price' => 'required|numeric|min:0|max:1000000',
+            'items.*.quantity' => 'required|integer|min:1|max:' . (int) config('cart.max_quantity', 1000),
+            'discount' => 'nullable|numeric|min:0',
+        ]);
+        $lines = array_map(fn ($i) => ['product_id' => (int) $i['product_id'], 'variant_id' => ($i['variant_id'] ?? 0) ?: null,
+            'price' => round((float) $i['price'], 2), 'quantity' => (int) $i['quantity']], $data['items']);
+        $subtotal = array_sum(array_map(fn ($l) => round($l['price'] * $l['quantity'], 2), $lines));
+        $discount = round((float) ($data['discount'] ?? 0), 2);
+        [$tax] = $this->storeTax($lines, $discount);
+
+        return response()->json(['status' => 'success', 'data' => [
+            'tax' => $tax['tax'],
+            'rate' => $tax['rate'],
+            'total' => round(max(0, $subtotal - $discount + $tax['tax']), 2),
+        ]]);
+    }
+
+    /**
+     * A till sale is taxed at the store's own address, by the same rules as every other order.
+     *
+     * @return array{0: array, 1: ?array} the tax and the store address
+     */
+    private function storeTax(array $lines, float $discount): array
+    {
+        $address = \App\Support\StoreAddress::get();
+
+        try {
+            $quote = app(\App\Services\OrderTaxService::class)->quote($address ?? [], $lines, $discount);
+        } catch (\DomainException $e) {
+            throw ValidationException::withMessages([
+                'tax' => ['The tax could not be calculated, so nothing was saved. Check the store address in the general settings and try again.'],
+            ]);
+        }
+
+        // Taxable goods, but no address to tax them at: only fine in a store that has no tax set up.
+        if (!$address && $quote['source'] !== 'rules'
+            && (config('services.stripe.secret')
+                || \App\Models\SiteSetting::where('key', 'stripe_secret_key')->value('value')
+                || DB::table('taxes')->where('tax_rate', '>', 0)->exists())) {
+            throw ValidationException::withMessages([
+                'tax' => ['The tax cannot be calculated: enter the store address with city, state, ZIP code and country in the general settings.'],
+            ]);
+        }
+
+        return [$quote, $address];
+    }
+
     /**
      * Create POS Order & instantly deduct stock.
      */
@@ -341,6 +395,7 @@ class PosController extends Controller
             'tendered_amount' => 'nullable|numeric|min:0',
             'change_amount' => 'nullable|numeric|min:0',
             'discount_amount' => 'nullable|numeric|min:0',
+            // Accepted from older tills, never used: the server calculates the tax.
             'tax_amount' => 'nullable|numeric|min:0',
             'customer_name' => 'nullable|string',
             'customer_phone' => 'nullable|string',
@@ -387,6 +442,7 @@ class PosController extends Controller
                             'items' => ["Insufficient stock for variant '{$variant->combination_label}'."],
                         ]);
                     }
+                    Product::refreshStockTotals([$productId]);
                     $pName = $variant->product->name;
                     $vLabel = $variant->combination_label;
                     $sku = $variant->sku;
@@ -452,7 +508,6 @@ class PosController extends Controller
             }
 
             $discount = round((float) ($validated['discount_amount'] ?? 0), 2);
-            $tax = round((float) ($validated['tax_amount'] ?? 0), 2);
 
             // M14: discount can never exceed the (item-discounted) subtotal.
             if ($discount > $subtotal + 0.005) {
@@ -462,16 +517,16 @@ class PosController extends Controller
             }
 
             // M14 + M22 (RBAC, other part): total discount above 10% of gross
-            // needs admin/super_admin. Before M22 lands there is no role column,
-            // so role is null and existing admins count as super_admin.
+            // needs admin/super_admin.
             $totalDiscount = $itemDiscountTotal + $discount;
-            $cashierRole = optional(Auth::guard('admin')->user())->role ?? 'super_admin';
             if ($grossSubtotal > 0
                 && $totalDiscount > $grossSubtotal * 0.10 + 0.005
-                && !in_array($cashierRole, ['admin', 'super_admin'], true)) {
+                && !Auth::guard('admin')->user()?->hasRole('admin', 'super_admin')) {
                 abort(403, 'A discount above 10% requires an admin.');
             }
 
+            [$taxQuote, $storeAddress] = $this->storeTax(array_map(fn ($i) => $i + ['name' => $i['product_name']], $itemsToCreate), $discount);
+            $tax = $taxQuote['tax'];
             $total = round(max(0, $subtotal - $discount + $tax), 2);
 
             // M15 + M16: tendered/change are server rules, never client values.
@@ -518,6 +573,8 @@ class PosController extends Controller
                 'subtotal' => round($subtotal, 2),
                 'discount' => $discount,
                 'tax' => $tax,
+                'tax_rate' => $taxQuote['rate'],
+                'tax_details' => $taxQuote['details'],
                 'shipping_cost' => 0,
                 'total' => $total,
                 'tendered_amount' => $tendered,
@@ -537,6 +594,9 @@ class PosController extends Controller
                 'shipping_email' => $validated['customer_email'] ?? 'walkin@store.local',
                 'shipping_street_address' => 'Over the Counter Sale',
                 'shipping_city' => 'In-Store',
+                // For the tax report by state.
+                'shipping_state' => $storeAddress['state'] ?? null,
+                'shipping_country' => $storeAddress['country'] ?? null,
             ]);
 
             foreach ($itemsToCreate as &$it) {

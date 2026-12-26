@@ -45,15 +45,25 @@ class CategoryController extends Controller
             },
         ];
 
-        if (!$request->boolean('lite')) {
-            $relations['products'] = function ($query) {
-                $query->where('status', 'published')->with('images');
-            };
-        }
-
         $category = Category::where('slug', $slug)
+            ->where('status', 'active')
             ->with($relations)
             ->firstOrFail();
+
+        if (!$request->boolean('lite')) {
+            $products = $category->products()
+                ->where('status', 'published')
+                ->with('images')
+                ->orderBy('id')
+                ->paginate(max(1, min(100, $request->integer('per_page', 50))));
+            $category->setRelation('products', $products->getCollection());
+            $category->setAttribute('products_pagination', [
+                'current_page' => $products->currentPage(),
+                'last_page' => $products->lastPage(),
+                'per_page' => $products->perPage(),
+                'total' => $products->total(),
+            ]);
+        }
 
         return response()->json([
             'status' => 'success',

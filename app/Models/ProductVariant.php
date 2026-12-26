@@ -76,8 +76,20 @@ class ProductVariant extends Model
         return $this->hasMany(OrderItem::class, 'variant_id');
     }
 
+    /** available_quantity is the one real number; the older stock column only counts when it is not loaded. */
+    public function getStockAttribute($value)
+    {
+        return $this->attributes['available_quantity'] ?? $value;
+    }
+
     protected static function booted()
     {
+        static::saving(function ($variant) {
+            if ($variant->isDirty('available_quantity') && array_key_exists('stock', $variant->getAttributes())) {
+                $variant->stock = $variant->available_quantity;
+            }
+        });
+
         static::deleting(function ($variant) {
             Cart::where('variant_id', $variant->id)->delete();
         });

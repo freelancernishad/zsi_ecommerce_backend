@@ -39,6 +39,15 @@ return [
         'key' => env('STRIPE_KEY'),
         'secret' => env('STRIPE_SECRET'),
         'webhook' => env('STRIPE_WEBHOOK_SECRET'),
+        // Same .env values, never replaced by a store's saved settings.
+        'env_secret' => env('STRIPE_SECRET'),
+        'env_webhook' => env('STRIPE_WEBHOOK_SECRET'),
+    ],
+
+    'zsi_pay' => [
+        // Used when the store has no own value in its payment settings.
+        'base_url' => env('NEXT_PUBLIC_ZSI_PAY_BASE_URL', 'https://api-pay.zsi.ai/v1/payments'),
+        'webhook_secret' => env('ZSI_PAY_WEBHOOK_SECRET'),
     ],
 
     'abstractapi' => [
@@ -47,6 +56,19 @@ return [
 
     'gemini' => [
         'key' => env('GEMINI_API_KEY'),
+    ],
+
+    'image_search' => [
+        // AI requests per store and day; after that the picture search works without AI. 0 = never use AI.
+        'ai_daily_limit' => (int) env('IMAGE_SEARCH_AI_DAILY_LIMIT', 500),
+    ],
+
+    'groq' => [
+        'key' => env('GROQ_API_KEY'),
+    ],
+
+    'openrouter' => [
+        'key' => env('OPENROUTER_API_KEY'),
     ],
 
     'cj' => [

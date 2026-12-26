@@ -30,7 +30,8 @@ class AppServiceProvider extends ServiceProvider
     {
         // Load settings during console/queue boot; HTTP requests load tenant-scoped settings
         // in SwitchTenantDatabase after resolving the tenant database.
-        if ($this->app->runningInConsole()) {
+        // Not while the config cache is written: the cache is shared by every store.
+        if ($this->app->runningInConsole() && !$this->app->runningConsoleCommand('config:cache', 'optimize')) {
             TenantSettingsLoader::applyForCurrentTenant();
         }
 
@@ -74,8 +75,7 @@ class AppServiceProvider extends ServiceProvider
         // Auto-clear storefront public home cache whenever catalog or settings change
         $clearHomeCache = function () {
             try {
-                $db = TenantDatabaseManager::currentDatabase() ?: 'default';
-                Cache::store('file')->forget('home_public_v3_' . $db);
+                Cache::store('file')->forget(\App\Http\Controllers\Api\HomeController::cacheKey());
             } catch (\Throwable $e) {
                 // Ignore cache clear failures during CLI/setup
             }

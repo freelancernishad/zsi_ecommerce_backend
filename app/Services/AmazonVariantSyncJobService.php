@@ -8,7 +8,6 @@ use App\Models\Product;
 use App\Models\ProductVariant;
 use App\Support\SyncClock;
 use Illuminate\Support\Facades\Cache;
-use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Storage;
 use Illuminate\Support\Str;
@@ -444,12 +443,11 @@ class AmazonVariantSyncJobService
 
             if ($isQueued || $isStaleRunning) {
                 $tenantDb = (string) ($data['tenant_db'] ?? '');
-                if ($tenantDb !== '' && $tenantDb !== 'default' && $tenantDb !== $this->tenantDb()) {
-                    config(['database.connections.mysql.database' => $tenantDb]);
-                    DB::purge('mysql');
-                    DB::reconnect('mysql');
-                }
-                $this->processNextBatch((int) $data['product_id'], $tenantDb ?: null, 15, 25.0);
+                TenantDatabaseManager::runInDatabase(
+                    $tenantDb,
+                    fn () => $this->processNextBatch((int) $data['product_id'], $tenantDb ?: null, 15, 25.0),
+                    true
+                );
                 return true;
             }
         }

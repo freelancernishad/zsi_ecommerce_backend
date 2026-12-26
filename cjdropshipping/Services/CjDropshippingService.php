@@ -16,7 +16,7 @@ class CjDropshippingService
     {
         return \App\Models\SiteSetting::where('key', 'cj_base_url')->value('value')
             ?: config('cj.base_url')
-            ?: env('CJ_BASE_URL', 'https://developers.cjdropshipping.com/api2.0/v1');
+            ?: 'https://developers.cjdropshipping.com/api2.0/v1';
     }
 
     /**
@@ -28,8 +28,7 @@ class CjDropshippingService
 
         return Cache::remember("cj_access_token_{$dbName}", 3000, function () {
             $apiKey = \App\Models\SiteSetting::where('key', 'cj_api_key')->value('value')
-                ?: config('cj.api_key')
-                ?: env('CJ_API_KEY');
+                ?: config('cj.api_key');
 
             if (!$apiKey) {
                 throw new Exception('CJ_API_KEY is not configured in Admin Settings or .env');
@@ -356,17 +355,20 @@ class CjDropshippingService
      */
     public function calculateShipping(string $endCountryCode, string $vid, int $quantity = 1, string $startCountryCode = 'CN'): array
     {
+        return $this->shippingOptions($endCountryCode, [['quantity' => $quantity, 'vid' => $vid]], $startCountryCode);
+    }
+
+    /**
+     * Shipping methods for several options sent together.
+     */
+    public function shippingOptions(string $endCountryCode, array $products, string $startCountryCode = 'CN'): array
+    {
         $token = $this->getAccessToken();
 
         $payload = [
             'startCountryCode' => $startCountryCode,
             'endCountryCode' => $endCountryCode,
-            'products' => [
-                [
-                    'quantity' => $quantity,
-                    'vid' => $vid,
-                ],
-            ],
+            'products' => $products,
         ];
 
         $response = Http::withHeaders([

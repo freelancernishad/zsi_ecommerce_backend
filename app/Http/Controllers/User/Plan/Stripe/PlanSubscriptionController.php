@@ -200,9 +200,8 @@ class PlanSubscriptionController extends Controller
                 'final_price' => $discountedPrice,
             ]);
         } catch (\Exception $e) {
-            Log::error("Purchase failed: " . $e->getMessage());
             return response()->json([
-                'error' => 'Unable to create Stripe checkout session: ' . $e->getMessage()
+                'error' => \App\Support\PublicError::text($e, 'The payment could not be started. Please try again.')
             ], 500);
         }
     }
@@ -237,7 +236,7 @@ class PlanSubscriptionController extends Controller
 
         } catch (\Exception $e) {
             return response()->json([
-                'error' => $e->getMessage(),
+                'error' => \App\Support\PublicError::text($e, 'The subscription could not be canceled. Please try again.'),
             ], 400);
         }
     }

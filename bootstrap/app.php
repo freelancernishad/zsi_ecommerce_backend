@@ -43,6 +43,11 @@ $app = Application::configure(basePath: dirname(__DIR__))
             '2400:cb00::/32', '2606:4700::/32', '2803:f800::/32', '2405:b500::/32',
             '2405:8100::/32', '2a06:98c0::/29', '2c0f:f248::/32',
         ], headers: \Illuminate\Http\Request::HEADER_X_FORWARDED_FOR);
+        // The login comes before the record is looked up: a visitor cannot learn which ids exist.
+        foreach ([\App\Http\Middleware\AuthenticateAdmin::class, \App\Http\Middleware\AuthenticateUser::class] as $login) {
+            $middleware->prependToPriorityList(\Illuminate\Routing\Middleware\SubstituteBindings::class, $login);
+        }
+
         $middleware->alias([
             'throttle' => \App\Http\Middleware\ThrottleRequestsPerRoute::class,
             'admin.role' => \App\Http\Middleware\RequireAdminRole::class,

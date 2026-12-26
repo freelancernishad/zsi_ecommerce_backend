@@ -3,6 +3,7 @@
 namespace AliExpress\Controllers;
 
 use App\Http\Controllers\Controller;
+use App\Support\ImportBatchFile;
 use AliExpress\Services\AliExpressService;
 use AliExpress\Services\AliExpressImportService;
 use Illuminate\Http\Request;
@@ -390,8 +391,8 @@ class AliExpressController extends Controller
      */
     public function getBulkImportStatus($batchId)
     {
-        $filePath = "aliexpress_imports/{$batchId}.json";
-        if (!Storage::disk('local')->exists($filePath)) {
+        $filePath = ImportBatchFile::path('aliexpress_imports', (string) $batchId);
+        if ($filePath === null) {
             return response()->json([
                 'success' => false,
                 'message' => 'Batch not found',
@@ -411,8 +412,8 @@ class AliExpressController extends Controller
      */
     public function processBatch($batchId)
     {
-        $filePath = "aliexpress_imports/{$batchId}.json";
-        if (!Storage::disk('local')->exists($filePath)) {
+        $filePath = ImportBatchFile::path('aliexpress_imports', (string) $batchId);
+        if ($filePath === null) {
             return response()->json([
                 'success' => false,
                 'message' => 'Batch file not found',

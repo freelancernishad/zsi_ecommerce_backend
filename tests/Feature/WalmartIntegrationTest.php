@@ -838,6 +838,15 @@ class WalmartIntegrationTest extends TestCase
         $this->assertCount(2, $product->variants);
         $this->assertSame(12, (int) $product->variants->firstWhere('walmart_variant_id', '21314309401')->stock);
         $this->assertSame(12, (int) $product->variants->firstWhere('walmart_variant_id', '21362815600')->stock);
+
+        // Audit issue 25: importing again removes sale prices below the supplier cost and keeps the others.
+        $product->update(['sale_price' => 1]);
+        $product->variants()->where('walmart_variant_id', '21314309401')->update(['price' => 9, 'discount_price' => 5]);
+        $product->variants()->where('walmart_variant_id', '21362815600')->update(['price' => 9, 'discount_price' => 4.12]);
+        $again = $importService->importProduct('21362815600', ['markup_type' => 'percentage', 'markup_value' => 50])['product']->fresh('variants');
+        $this->assertNull($again->sale_price);
+        $this->assertNull($again->variants->firstWhere('walmart_variant_id', '21314309401')->discount_price);
+        $this->assertEquals(4.12, (float) $again->variants->firstWhere('walmart_variant_id', '21362815600')->discount_price);
     }
 
     public function test_walmart_jit_sync_on_detail_view_cart_and_checkout(): void

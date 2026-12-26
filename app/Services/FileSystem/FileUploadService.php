@@ -2,10 +2,11 @@
 
 namespace App\Services\FileSystem;
 
+use App\Support\UploadType;
 use Illuminate\Http\UploadedFile;
+use Illuminate\Support\Str;
 use Illuminate\Support\Facades\Storage;
 use Illuminate\Support\Facades\Log;
-use Symfony\Component\HttpFoundation\StreamedResponse;
 
 class FileUploadService
 {
@@ -24,10 +25,12 @@ class FileUploadService
             throw new \Exception('Invalid file upload');
         }
 
-        $fileName = time() . '_' . $file->getClientOriginalName();
+        // The visitor's file name and type are not used: a page saved as "photo.html" must stay unusable.
+        ['ext' => $extension, 'mime' => $mime] = UploadType::of($file);
+        $fileName = Str::uuid() . '.' . $extension;
 
         try {
-            $filePath = $file->storeAs($directory, $fileName, 's3');
+            $filePath = $file->storeAs($directory, $fileName, ['disk' => 's3', 'ContentType' => $mime]);
 
             if ($filePath === false) {
                 Log::error('S3 file upload failed');
@@ -70,46 +73,12 @@ class FileUploadService
 
             Log::info('File content uploaded to S3', ['file_path' => $path]);
 
-            return config('AWS_FILE_LOAD_BASE') . $path;
+            $baseUrl = config('AWS_FILE_LOAD_BASE') ?: Storage::disk('s3')->url('/');
+
+            return rtrim($baseUrl, '/') . '/' . ltrim($path, '/');
         } catch (\Exception $e) {
             Log::error('Error uploading content to S3: ' . $e->getMessage());
             throw $e;
         }
-    }
-
-    /**
-     * Upload a file to the 'protected' disk.
-     *
-     * @param UploadedFile $file
-     * @param string $directory
-     * @return string
-     * @throws \Exception
-     */
-    public function uploadFileToProtected(UploadedFile $file, string $directory = 'uploads'): string
-    {
-        if (!$file->isValid()) {
-            throw new \Exception('Invalid file upload');
-        }
-
-        return $file->store($directory, 'protected');
-    }
-
-    /**
-     * Read a file from the 'protected' disk.
-     *
-     * @param string $filename
-     * @param string $directory
-     * @return StreamedResponse
-     * @throws \Exception
-     */
-    public function readFileFromProtected(string $filename, string $directory = 'uploads'): StreamedResponse
-    {
-        $filePath = "{$directory}/{$filename}";
-
-        if (!Storage::disk('protected')->exists($filePath)) {
-            throw new \Exception('File not found');
-        }
-
-        return Storage::disk('protected')->download($filePath);
     }
 }

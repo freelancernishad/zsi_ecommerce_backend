@@ -99,6 +99,7 @@ class OrderStockService
                 }
             }
 
+            $this->refreshProductTotals($variantIds);
             $locked->update(['stock_deducted' => true]);
             $order->stock_deducted = true;
             return true;
@@ -124,6 +125,7 @@ class OrderStockService
             foreach ($agg['products'] as $productId => $qty) {
                 Product::whereKey($productId)->increment('stock_quantity', $qty);
             }
+            $this->refreshProductTotals(array_keys($agg['variants']));
             foreach ($locked->items as $item) {
                 if ((int) ($item->restocked_qty ?? 0) < (int) $item->quantity) {
                     $item->update(['restocked_qty' => (int) $item->quantity]);
@@ -166,6 +168,7 @@ class OrderStockService
             } else {
                 ProductVariant::whereKey($variantId)->increment('available_quantity', -$delta);
             }
+            $this->refreshProductTotals([$variantId]);
             return;
         }
 
@@ -186,6 +189,14 @@ class OrderStockService
             }
         } else {
             Product::whereKey($productId)->increment('stock_quantity', -$delta);
+        }
+    }
+
+    /** The product's own stock number is the sum of its variants. */
+    private function refreshProductTotals(array $variantIds): void
+    {
+        if ($variantIds) {
+            Product::refreshStockTotals(ProductVariant::whereIn('id', $variantIds)->pluck('product_id'));
         }
     }
 }

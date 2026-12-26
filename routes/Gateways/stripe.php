@@ -16,8 +16,8 @@ use Illuminate\Support\Facades\Route;
 Route::post('/webhook', [StripeWebhookController::class, 'handle']); 
 Route::post('/calculate-tax', [StripeController::class, 'calculateTax'])->middleware('throttle:30,1');
 Route::middleware([\App\Http\Middleware\OptionalAuthenticateUser::class])->group(function () {
-    Route::post('/checkout', [StripeController::class, 'checkout']);
-    Route::post('/payment-intent', [StripeController::class, 'paymentIntent']);
+    Route::post('/checkout', [StripeController::class, 'checkout'])->middleware('throttle:10,1');
+    Route::post('/payment-intent', [StripeController::class, 'paymentIntent'])->middleware('throttle:10,1');
 });
 
 Route::middleware([AuthenticateUser::class])->group(function () {

@@ -6,7 +6,9 @@ use App\Http\Controllers\Controller;
 use App\Models\SiteSetting;
 use App\Models\SystemSetting;
 use App\Services\TenantSettingsLoader;
+use App\Support\SettingKeys;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Validator;
 use Illuminate\Support\Str;
 
@@ -43,6 +45,11 @@ class AdminSiteSettingController extends Controller
         return preg_match(self::SECRET_KEY_PATTERN, $k) === 1;
     }
 
+    private static function isBlank(mixed $value): bool
+    {
+        return is_array($value) ? $value === [] : trim((string) ($value ?? '')) === '';
+    }
+
     private const EMAIL_SETTING_MAP = [
         'mail_mailer' => 'MAIL_MAILER',
         'mail_host' => 'MAIL_HOST',
@@ -66,6 +73,10 @@ class AdminSiteSettingController extends Controller
         // Transform to key-value object for easier frontend consumption, masking secrets (F4)
         $formattedSettings = [];
         foreach ($settings as $setting) {
+            // Flags an older admin panel sent back and stored by mistake (issue 146).
+            if (str_starts_with((string) $setting->key, 'has_')) {
+                continue;
+            }
             if ($group === 'walmart' && in_array($setting->key, [
                 'walmart_client_secret',
                 'walmart_access_token',
@@ -127,15 +138,31 @@ class AdminSiteSettingController extends Controller
      */
     public function update(Request $request)
     {
-        $settingsData = $request->input('settings');
+        $clearSecrets = $request->input('clear_secrets', []);
+        $settingsData = $request->input('settings', $request->has('clear_secrets') ? [] : null);
         $group = $request->input('group', 'general');
 
-        if (!is_array($settingsData) || !is_string($group) || trim($group) === '' || strlen($group) > 100) {
+        if (!is_array($settingsData) || !is_array($clearSecrets) || !is_string($group) || trim($group) === '' || strlen($group) > 100) {
             return response()->json([
                 'success' => false,
                 'message' => 'Invalid settings payload or group.',
             ], 422);
         }
+
+        // Only known settings are stored. has_* are our own "a secret is saved" flags.
+        $knownKeys = array_flip(SettingKeys::forSiteGroup($group));
+        $ignoredKeys = array_values(array_filter(
+            array_keys(array_diff_key($settingsData, $knownKeys)),
+            fn ($key) => !str_starts_with((string) $key, 'has_')
+        ));
+        if ($ignoredKeys) {
+            Log::warning('Unknown site settings were not saved.', ['group' => $group, 'keys' => $ignoredKeys]);
+        }
+        $settingsData = array_intersect_key($settingsData, $knownKeys);
+        $clearSecrets = array_values(array_filter(
+            $clearSecrets,
+            fn ($key) => is_string($key) && isset($knownKeys[$key]) && self::isSecretKey($key)
+        ));
 
         // #38: never persist placeholder example or malformed Apple redirect URI.
         if (is_array($settingsData) && array_key_exists('apple_redirect_uri', $settingsData)) {
@@ -171,9 +198,13 @@ class AdminSiteSettingController extends Controller
             }
         }
 
+        foreach ($clearSecrets as $key) {
+            SiteSetting::where('key', $key)->first()?->update(['value' => '']);
+        }
+
         foreach ($settingsData as $key => $value) {
             // F4: Never overwrite stored secrets with blank values when masking is active
-            if (self::isSecretKey((string) $key) && trim((string) ($value ?? '')) === '') {
+            if (self::isSecretKey((string) $key) && self::isBlank($value)) {
                 continue;
             }
             SiteSetting::updateOrCreate(
@@ -184,8 +215,11 @@ class AdminSiteSettingController extends Controller
 
         if ($group === 'email') {
             foreach (self::EMAIL_SETTING_MAP as $siteKey => $sysKey) {
+                if (in_array($siteKey, $clearSecrets, true)) {
+                    SystemSetting::where('key', $sysKey)->update(['value' => '']);
+                }
                 if (array_key_exists($siteKey, $settingsData)) {
-                    if (self::isSecretKey($siteKey) && trim((string) ($settingsData[$siteKey] ?? '')) === '') {
+                    if (self::isSecretKey($siteKey) && self::isBlank($settingsData[$siteKey])) {
                         continue;
                     }
                     SystemSetting::updateOrCreate(

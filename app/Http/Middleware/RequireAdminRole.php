@@ -16,8 +16,8 @@ use Illuminate\Support\Facades\Auth;
  *                                       writes (POST/PUT/PATCH/DELETE) super_admin only
  *
  * Must run after AuthenticateAdmin (or auth:admin). A missing role
- * (pre-migration row) is treated as super_admin so existing admins
- * are never locked out.
+ * counts as cashier, the lowest one. The migration 2026_12_31_000011 gives
+ * existing admins without a role the one they had until then (super_admin).
  */
 class RequireAdminRole
 {
@@ -34,9 +34,8 @@ class RequireAdminRole
         }
 
         $admin = Auth::guard('admin')->user();
-        $role = $admin?->role ?? 'super_admin';
 
-        if (!$admin || !in_array($role, $roles, true)) {
+        if (!$admin || !$admin->hasRole(...$roles)) {
             return response()->json(['message' => 'Forbidden. Your role does not allow this action.'], 403);
         }
 

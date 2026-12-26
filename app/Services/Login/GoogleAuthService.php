@@ -37,7 +37,7 @@ class GoogleAuthService
                 $redirectUri = $request->redirect_uri;
                 
                 if (!$redirectUri) {
-                    $frontendUrl = env('FRONTEND_URL', 'http://localhost:3001');
+                    $frontendUrl = config('app.frontend_url') ?: 'http://localhost:3001';
                     $path = $request->header('referer') ? parse_url($request->header('referer'), PHP_URL_PATH) : '/register';
                     $redirectUri = rtrim($frontendUrl, '/') . $path;
                 }

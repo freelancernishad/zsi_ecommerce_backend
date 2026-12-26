@@ -53,6 +53,8 @@ class AlibabaImportService
 
             $product = Product::where('alibaba_product_id', $alibabaId)->first();
             $isNew = !$product;
+            // Importing again never publishes a product that an admin took offline.
+            if (!$isNew && $product->status) $productStatus = $product->status;
             if ($isNew) \App\Services\ProductDuplicateGuard::assertNotDuplicate((string) ($detail['title'] ?? ''), 'alibaba_product_id', $alibabaId);
             if (\App\Services\ProductDuplicateGuard::isPlaceholderName($detail['title'] ?? '') || $sellingPrice <= 0) $productStatus = 'draft';
 
@@ -88,6 +90,7 @@ class AlibabaImportService
                 'alibaba_moq' => $detail['moq'] ?? 1,
             ]);
             $product->save();
+            \App\Support\SyncPriceRule::dropSaleAfterImport($product, 'alibaba', (string) $alibabaId);
 
             // Images
             $images = (array) ($detail['images'] ?? []);
@@ -105,15 +108,15 @@ class AlibabaImportService
             // Variants
             $variants = (array) ($detail['variants'] ?? []);
             if (!empty($variants)) {
-                ProductVariant::where('product_id', $product->id)->delete();
+                $rows = [];
                 foreach ($variants as $vIdx => $variantData) {
                     $vSkuId = (string) ($variantData['sku_id'] ?? ('v-' . ($vIdx + 1)));
                     $vCost = (float) ($variantData['price'] ?? $basePrice);
                     $vPrice = $this->applyMargin($vCost, $margin, $resolvedMarkupType);
                     $vStock = max(0, (int) ($variantData['stock'] ?? $stockFallback));
 
-                    ProductVariant::create([
-                        'product_id' => $product->id,
+                    $rows[] = [
+                        'generated_sku' => empty($variantData['sku_id']),
                         'combination_label' => (string) ($variantData['title'] ?? 'Option ' . ($vIdx + 1)),
                         'price' => $vPrice,
                         'supplier_shipping_cost' => round((float) ($variantData['shipping_fee'] ?? $detail['shipping_fee'] ?? 0), 2),
@@ -123,8 +126,9 @@ class AlibabaImportService
                         'image' => $variantData['image'] ?? ($images[0] ?? null),
                         'alibaba_sku_id' => $vSkuId,
                         'alibaba_variant_sku' => (string) ($variantData['sku_code'] ?? $vSkuId),
-                    ]);
+                    ];
                 }
+                \App\Services\ImportedVariantWriter::save($product, $rows, 'alibaba_sku_id');
             } elseif ($product->variants()->count() === 0) {
                 ProductVariant::create([
                     'product_id' => $product->id,
