@@ -154,8 +154,27 @@ class HomeController extends Controller
         $trendsConfig = SiteSetting::getValue('home_trends', [
             'title' => 'Top Trends: Must-Have Categories & Global Favorites',
             'viral_title' => 'Viral Pick – Grab Now!',
-            'viral_pick_id' => null
+            'viral_pick_id' => null,
+            'category_ids' => [],
         ]);
+        if (!is_array($trendsConfig)) {
+            $trendsConfig = [
+                'title' => 'Top Trends: Must-Have Categories & Global Favorites',
+                'viral_title' => 'Viral Pick – Grab Now!',
+                'viral_pick_id' => null,
+                'category_ids' => [],
+            ];
+        }
+        $trendsConfig['category_ids'] = is_array($trendsConfig['category_ids'] ?? null)
+            ? array_values(array_unique(array_filter(array_map('intval', $trendsConfig['category_ids']))))
+            : [];
+
+        $carouselConfig = SiteSetting::getValue('home_carousel_categories', [
+            'category_ids' => [],
+        ]);
+        $carouselCategoryIds = (is_array($carouselConfig) && is_array($carouselConfig['category_ids'] ?? null))
+            ? array_values(array_unique(array_filter(array_map('intval', $carouselConfig['category_ids']))))
+            : [];
 
         $viralPick = null;
         if (!empty($trendsConfig['viral_pick_id'])) {
@@ -225,21 +244,70 @@ class HomeController extends Controller
                 return $cat;
             });
 
-        // 2b. Fetch Filtered Categories - For Carousel Tabs (Show only if published products exist in branch)
-        $carouselCategories = Category::where('show_on_home', true)
-            ->where(function($query) {
-                $query->whereHas('products', fn($q) => $q->where('status', 'published'))
-                      ->orWhereHas('children.products', fn($q) => $q->where('status', 'published'))
-                      ->orWhereHas('children.children.products', fn($q) => $q->where('status', 'published'));
-            })
-            ->orderBy('home_order', 'asc')
-            ->get()
-            ->map(function($cat) {
-                if ($cat->image && !str_starts_with($cat->image, 'http')) {
-                    $cat->image = asset('storage/' . $cat->image);
-                }
-                return $cat;
-            });
+        // 2a. Fetch Top Trends Categories (configured via home_trends.category_ids; fallback to show_on_home)
+        $trendsCategories = collect();
+        $trendIds = $trendsConfig['category_ids'] ?? [];
+        if (!empty($trendIds)) {
+            $trendRows = Category::where('status', 'active')
+                ->whereIn('id', $trendIds)
+                ->get()
+                ->keyBy('id');
+
+            $trendsCategories = collect($trendIds)
+                ->map(fn($id) => $trendRows->get($id))
+                ->filter()
+                ->values()
+                ->map(function($cat) {
+                    if ($cat->image && !str_starts_with($cat->image, 'http')) {
+                        $cat->image = asset('storage/' . $cat->image);
+                    }
+                    return $cat;
+                });
+        }
+        if ($trendsCategories->isEmpty()) {
+            $trendsCategories = $featuredCategories;
+        }
+
+        // 2b. Fetch Filtered Categories - For Carousel Tabs (configured via home_carousel_categories.category_ids; fallback to show_on_home with published products)
+        $carouselCategories = collect();
+        if (!empty($carouselCategoryIds)) {
+            $carouselRows = Category::where('status', 'active')
+                ->whereIn('id', $carouselCategoryIds)
+                ->where(function($query) {
+                    $query->whereHas('products', fn($q) => $q->where('status', 'published'))
+                          ->orWhereHas('children.products', fn($q) => $q->where('status', 'published'))
+                          ->orWhereHas('children.children.products', fn($q) => $q->where('status', 'published'));
+                })
+                ->get()
+                ->keyBy('id');
+
+            $carouselCategories = collect($carouselCategoryIds)
+                ->map(fn($id) => $carouselRows->get($id))
+                ->filter()
+                ->values()
+                ->map(function($cat) {
+                    if ($cat->image && !str_starts_with($cat->image, 'http')) {
+                        $cat->image = asset('storage/' . $cat->image);
+                    }
+                    return $cat;
+                });
+        }
+        if ($carouselCategories->isEmpty()) {
+            $carouselCategories = Category::where('show_on_home', true)
+                ->where(function($query) {
+                    $query->whereHas('products', fn($q) => $q->where('status', 'published'))
+                          ->orWhereHas('children.products', fn($q) => $q->where('status', 'published'))
+                          ->orWhereHas('children.children.products', fn($q) => $q->where('status', 'published'));
+                })
+                ->orderBy('home_order', 'asc')
+                ->get()
+                ->map(function($cat) {
+                    if ($cat->image && !str_starts_with($cat->image, 'http')) {
+                        $cat->image = asset('storage/' . $cat->image);
+                    }
+                    return $cat;
+                });
+        }
 
         $formatProduct = $this->cardFormatter();
 
@@ -363,6 +431,7 @@ class HomeController extends Controller
                     'browsing_history' => $browsingHistory
                 ],
                 'categories' => $featuredCategories,
+                'trends_categories' => $trendsCategories,
                 'carousel_categories' => $carouselCategories,
                 'products' => [
                     'new_arrivals' => $newArrivals,
