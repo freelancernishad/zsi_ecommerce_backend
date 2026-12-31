@@ -275,8 +275,11 @@ class HomeController extends Controller
                 ->whereIn('id', $carouselCategoryIds)
                 ->where(function($query) {
                     $query->whereHas('products', fn($q) => $q->where('status', 'published'))
+                          ->orWhereHas('allProducts', fn($q) => $q->where('status', 'published'))
                           ->orWhereHas('children.products', fn($q) => $q->where('status', 'published'))
-                          ->orWhereHas('children.children.products', fn($q) => $q->where('status', 'published'));
+                          ->orWhereHas('children.allProducts', fn($q) => $q->where('status', 'published'))
+                          ->orWhereHas('children.children.products', fn($q) => $q->where('status', 'published'))
+                          ->orWhereHas('children.children.allProducts', fn($q) => $q->where('status', 'published'));
                 })
                 ->get()
                 ->keyBy('id');
