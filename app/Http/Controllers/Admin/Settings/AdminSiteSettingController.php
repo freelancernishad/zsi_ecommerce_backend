@@ -258,6 +258,10 @@ class AdminSiteSettingController extends Controller
             }
         }
 
+        if ($group === 'homepage') {
+            \Illuminate\Support\Facades\Cache::store('file')->forget(\App\Http\Controllers\Api\HomeController::cacheKey());
+        }
+
         if (in_array($group, ['sitemap', 'robots'], true)) {
             app(\App\Services\TenantSitemapService::class)->clearCache();
         }

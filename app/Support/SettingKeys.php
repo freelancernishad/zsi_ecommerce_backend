@@ -22,7 +22,7 @@ class SettingKeys
         'announcement' => ['store_notice', 'store_notice_enabled'],
         'homepage' => [
             'home_hero', 'home_spring_fling', 'home_trends', 'home_trends_title', 'home_viral_pick_id',
-            'home_brand_section', 'home_brands', 'site_navigation',
+            'home_carousel_categories', 'home_brand_section', 'home_brands', 'site_navigation',
         ],
         'footer' => ['home_pre_footer', 'site_footer'],
         'font_family' => ['heading_font', 'body_font', 'base_font_size', 'custom_font_name', 'custom_font_file_url', 'custom_font_file_name'],
